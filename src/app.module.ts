@@ -1,0 +1,58 @@
+import { Module } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { LoggerModule } from 'nestjs-pino';
+import { ConfigService } from '@nestjs/config';
+import { AllExceptionsFilter } from './common/filters/http-exception.filter';
+import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import { RolesGuard } from './common/guards/roles.guard';
+import { ConfigModule } from './config/config.module';
+import { PrismaModule } from './prisma/prisma.module';
+import { WhatsAppModule } from './whatsapp/whatsapp.module';
+import { AuthModule } from './auth/auth.module';
+import { OrganizationsModule } from './organizations/organizations.module';
+import { UsersModule } from './users/users.module';
+import { WhatsAppNumbersModule } from './whatsapp-numbers/whatsapp-numbers.module';
+import { ConversationsModule } from './conversations/conversations.module';
+import { MessagesModule } from './messages/messages.module';
+import { AssignmentsModule } from './assignments/assignments.module';
+import { RealtimeModule } from './realtime/realtime.module';
+import { QueuesModule } from './queues/queues.module';
+import { WebhooksModule } from './webhooks/webhooks.module';
+import type { Env } from './config/env.schema';
+
+@Module({
+  imports: [
+    ConfigModule,
+    LoggerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService<Env, true>) => ({
+        pinoHttp: {
+          level: config.get('NODE_ENV', { infer: true }) === 'production' ? 'info' : 'debug',
+          transport:
+            config.get('NODE_ENV', { infer: true }) === 'development'
+              ? { target: 'pino-pretty', options: { singleLine: true } }
+              : undefined,
+          redact: ['req.headers.authorization'],
+        },
+      }),
+    }),
+    PrismaModule,
+    WhatsAppModule,
+    QueuesModule,
+    AuthModule,
+    OrganizationsModule,
+    UsersModule,
+    WhatsAppNumbersModule,
+    ConversationsModule,
+    MessagesModule,
+    AssignmentsModule,
+    RealtimeModule,
+    WebhooksModule,
+  ],
+  providers: [
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: RolesGuard },
+    { provide: APP_FILTER, useClass: AllExceptionsFilter },
+  ],
+})
+export class AppModule {}

@@ -1,0 +1,129 @@
+import {
+  ConversationStatus,
+  MessageDirection,
+  MessageStatus,
+  MessageType,
+  PrismaClient,
+  Role,
+} from '@prisma/client';
+import * as argon2 from 'argon2';
+
+const prisma = new PrismaClient();
+
+async function main(): Promise<void> {
+  const passwordHash = await argon2.hash('password123');
+
+  const org = await prisma.organization.upsert({
+    where: { slug: 'acme' },
+    create: { name: 'Acme Inc', slug: 'acme' },
+    update: {},
+  });
+
+  const owner = await prisma.user.upsert({
+    where: { email: 'owner@acme.test' },
+    create: { email: 'owner@acme.test', name: 'Olivia Owner', passwordHash },
+    update: { passwordHash },
+  });
+  const agent = await prisma.user.upsert({
+    where: { email: 'agent@acme.test' },
+    create: { email: 'agent@acme.test', name: 'Alex Agent', passwordHash },
+    update: { passwordHash },
+  });
+
+  await prisma.membership.upsert({
+    where: { organizationId_userId: { organizationId: org.id, userId: owner.id } },
+    create: { organizationId: org.id, userId: owner.id, role: Role.OWNER },
+    update: { role: Role.OWNER },
+  });
+  await prisma.membership.upsert({
+    where: { organizationId_userId: { organizationId: org.id, userId: agent.id } },
+    create: { organizationId: org.id, userId: agent.id, role: Role.AGENT },
+    update: { role: Role.AGENT },
+  });
+
+  const number = await prisma.whatsAppNumber.upsert({
+    where: { phoneNumberId: 'demo-phone-number-id' },
+    create: {
+      organizationId: org.id,
+      phoneNumberId: 'demo-phone-number-id',
+      wabaId: 'demo-waba-id',
+      displayPhone: '+14155550123',
+      displayName: 'Acme Support',
+      accessToken: 'demo-access-token',
+    },
+    update: {},
+  });
+
+  await prisma.numberAssignment.upsert({
+    where: { whatsappNumberId_userId: { whatsappNumberId: number.id, userId: agent.id } },
+    create: { organizationId: org.id, whatsappNumberId: number.id, userId: agent.id },
+    update: {},
+  });
+
+  const demoContacts = [
+    { waId: '14151234567', name: 'Jane Customer' },
+    { waId: '14157654321', name: 'John Buyer' },
+  ];
+
+  for (const c of demoContacts) {
+    const contact = await prisma.contact.upsert({
+      where: { organizationId_waId: { organizationId: org.id, waId: c.waId } },
+      create: { organizationId: org.id, waId: c.waId, name: c.name, profileName: c.name },
+      update: {},
+    });
+
+    const conversation = await prisma.conversation.upsert({
+      where: { whatsappNumberId_contactId: { whatsappNumberId: number.id, contactId: contact.id } },
+      create: {
+        organizationId: org.id,
+        whatsappNumberId: number.id,
+        contactId: contact.id,
+        status: ConversationStatus.OPEN,
+        lastMessagePreview: 'Hi there!',
+        lastMessageAt: new Date(),
+        unreadCount: 1,
+      },
+      update: {},
+    });
+
+    await prisma.message.createMany({
+      data: [
+        {
+          organizationId: org.id,
+          conversationId: conversation.id,
+          direction: MessageDirection.INBOUND,
+          type: MessageType.TEXT,
+          text: 'Hi there! I have a question about my order.',
+          status: MessageStatus.DELIVERED,
+          waMessageId: `wamid.seed.${contact.id}.in`,
+        },
+        {
+          organizationId: org.id,
+          conversationId: conversation.id,
+          direction: MessageDirection.OUTBOUND,
+          type: MessageType.TEXT,
+          text: 'Hi! Happy to help — what\'s your order number?',
+          status: MessageStatus.SENT,
+          sentByUserId: owner.id,
+          waMessageId: `wamid.seed.${contact.id}.out`,
+        },
+      ],
+      skipDuplicates: true,
+    });
+  }
+
+  // eslint-disable-next-line no-console
+  console.log('Seeded:');
+  // eslint-disable-next-line no-console
+  console.log('  owner@acme.test / password123   (OWNER)');
+  // eslint-disable-next-line no-console
+  console.log('  agent@acme.test / password123   (AGENT)');
+}
+
+main()
+  .catch((e) => {
+    // eslint-disable-next-line no-console
+    console.error(e);
+    process.exit(1);
+  })
+  .finally(() => prisma.$disconnect());

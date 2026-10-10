@@ -1,0 +1,165 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { InviteStatus, Role } from '@prisma/client';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { AuthService } from 'src/auth/auth.service';
+import type { Env } from 'src/config/env.schema';
+import type { AuthenticatedUser } from 'src/common/types/request.types';
+import type {
+  CreatedInviteDto,
+  InviteDto,
+  InviteMemberDto,
+  MemberDto,
+  UpdateMemberRoleDto,
+  UpdateProfileDto,
+} from './dto/user.dto';
+
+@Injectable()
+export class UsersService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auth: AuthService,
+    private readonly config: ConfigService<Env, true>,
+  ) {}
+
+  async listMembers(organizationId: string): Promise<MemberDto[]> {
+    const memberships = await this.prisma.membership.findMany({
+      where: { organizationId },
+      include: { user: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    return memberships.map((m) => ({
+      id: m.id,
+      userId: m.userId,
+      email: m.user.email,
+      name: m.user.name,
+      avatarUrl: m.user.avatarUrl,
+      role: m.role,
+      createdAt: m.createdAt,
+    }));
+  }
+
+  async getMe(user: AuthenticatedUser): Promise<MemberDto> {
+    const membership = await this.prisma.membership.findUnique({
+      where: { id: user.membershipId },
+      include: { user: true },
+    });
+    if (!membership) throw new NotFoundException('Membership not found');
+    return {
+      id: membership.id,
+      userId: membership.userId,
+      email: membership.user.email,
+      name: membership.user.name,
+      avatarUrl: membership.user.avatarUrl,
+      role: membership.role,
+      createdAt: membership.createdAt,
+    };
+  }
+
+  async updateProfile(user: AuthenticatedUser, dto: UpdateProfileDto): Promise<MemberDto> {
+    await this.prisma.user.update({
+      where: { id: user.userId },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.avatarUrl !== undefined ? { avatarUrl: dto.avatarUrl } : {}),
+      },
+    });
+    return this.getMe(user);
+  }
+
+  async invite(
+    actor: AuthenticatedUser,
+    dto: InviteMemberDto,
+  ): Promise<CreatedInviteDto> {
+    if (dto.role === Role.OWNER) throw new BadRequestException('Cannot invite another OWNER');
+    const { token, expiresAt, email, role } = await this.auth.createInvite({
+      organizationId: actor.organizationId,
+      invitedById: actor.userId,
+      email: dto.email,
+      role: dto.role,
+    });
+    const invite = await this.prisma.invite.findFirstOrThrow({
+      where: { organizationId: actor.organizationId, email, status: InviteStatus.PENDING },
+      orderBy: { createdAt: 'desc' },
+    });
+    const frontendUrl = this.config.get('FRONTEND_URL', { infer: true });
+    return {
+      id: invite.id,
+      email,
+      role,
+      status: invite.status,
+      expiresAt,
+      createdAt: invite.createdAt,
+      token,
+      acceptUrl: `${frontendUrl}/accept-invite?token=${encodeURIComponent(token)}`,
+    };
+  }
+
+  async listInvites(organizationId: string): Promise<InviteDto[]> {
+    const invites = await this.prisma.invite.findMany({
+      where: { organizationId },
+      orderBy: { createdAt: 'desc' },
+    });
+    return invites.map((i) => ({
+      id: i.id,
+      email: i.email,
+      role: i.role,
+      status: i.status,
+      expiresAt: i.expiresAt,
+      createdAt: i.createdAt,
+    }));
+  }
+
+  async revokeInvite(organizationId: string, inviteId: string): Promise<void> {
+    const invite = await this.prisma.invite.findUnique({ where: { id: inviteId } });
+    if (!invite || invite.organizationId !== organizationId) throw new NotFoundException();
+    if (invite.status !== InviteStatus.PENDING) throw new BadRequestException('Invite not pending');
+    await this.prisma.invite.update({
+      where: { id: inviteId },
+      data: { status: InviteStatus.REVOKED },
+    });
+  }
+
+  async updateRole(
+    actor: AuthenticatedUser,
+    membershipId: string,
+    dto: UpdateMemberRoleDto,
+  ): Promise<MemberDto> {
+    const membership = await this.prisma.membership.findUnique({ where: { id: membershipId } });
+    if (!membership || membership.organizationId !== actor.organizationId) {
+      throw new NotFoundException();
+    }
+    if (membership.role === Role.OWNER) throw new ForbiddenException('Cannot change the OWNER role');
+    if (dto.role === Role.OWNER) throw new ForbiddenException('Only one OWNER allowed');
+
+    await this.prisma.membership.update({ where: { id: membershipId }, data: { role: dto.role } });
+    const updated = await this.prisma.membership.findUniqueOrThrow({
+      where: { id: membershipId },
+      include: { user: true },
+    });
+    return {
+      id: updated.id,
+      userId: updated.userId,
+      email: updated.user.email,
+      name: updated.user.name,
+      avatarUrl: updated.user.avatarUrl,
+      role: updated.role,
+      createdAt: updated.createdAt,
+    };
+  }
+
+  async removeMember(actor: AuthenticatedUser, membershipId: string): Promise<void> {
+    const membership = await this.prisma.membership.findUnique({ where: { id: membershipId } });
+    if (!membership || membership.organizationId !== actor.organizationId) {
+      throw new NotFoundException();
+    }
+    if (membership.role === Role.OWNER) throw new ForbiddenException('Cannot remove the OWNER');
+    if (membership.userId === actor.userId) throw new BadRequestException('Use leave endpoint');
+    await this.prisma.membership.delete({ where: { id: membershipId } });
+  }
+}

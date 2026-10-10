@@ -1,0 +1,51 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Role } from '@prisma/client';
+import { IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+
+export class MemberDto {
+  @ApiProperty() id!: string; // membership id
+  @ApiProperty() userId!: string;
+  @ApiProperty() email!: string;
+  @ApiProperty() name!: string;
+  @ApiPropertyOptional() avatarUrl?: string | null;
+  @ApiProperty({ enum: Role }) role!: Role;
+  @ApiProperty() createdAt!: Date;
+}
+
+export class InviteMemberDto {
+  @ApiProperty()
+  @IsEmail()
+  email!: string;
+
+  @ApiProperty({ enum: Role, default: Role.AGENT })
+  @IsEnum(Role)
+  role!: Role;
+}
+
+export class UpdateMemberRoleDto {
+  @ApiProperty({ enum: Role })
+  @IsEnum(Role)
+  role!: Role;
+}
+
+export class InviteDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() email!: string;
+  @ApiProperty({ enum: Role }) role!: Role;
+  @ApiProperty() status!: string;
+  @ApiProperty() expiresAt!: Date;
+  @ApiProperty() createdAt!: Date;
+}
+
+export class CreatedInviteDto extends InviteDto {
+  @ApiProperty({ description: 'Single-use invite link token (shown only once)' })
+  token!: string;
+
+  @ApiProperty({ description: 'Full acceptance URL for the frontend' })
+  acceptUrl!: string;
+}
+
+export class UpdateProfileDto {
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) @MaxLength(120) name?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) avatarUrl?: string;
+}
