@@ -5,8 +5,17 @@ export const QUEUE_NAMES = {
 
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
 
-export interface WebhookJobData {
-  // Opaque Meta payload. Processor parses + persists.
-  payload: unknown;
-  receivedAt: string;
-}
+export type WebhookJobData =
+  | {
+      kind?: 'meta';
+      // Opaque Meta payload. Processor parses + persists.
+      payload: unknown;
+      receivedAt: string;
+    }
+  | {
+      kind: 'unofficial';
+      sessionId: string;
+      event: string;
+      payload: unknown;
+      receivedAt: string;
+    };

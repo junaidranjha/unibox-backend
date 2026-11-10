@@ -14,6 +14,9 @@ export interface PublicConfigDto {
   threeSixtyDialog: {
     enabled: boolean;
   };
+  unofficial: {
+    enabled: boolean;
+  };
 }
 
 @ApiTags('config')
@@ -35,6 +38,12 @@ export class ConfigController {
       },
       threeSixtyDialog: {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),
+      },
+      unofficial: {
+        // Available once the self-hosted gateway is configured, or when the dev stub is on.
+        enabled:
+          !!this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }) ||
+          this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }),
       },
     };
   }

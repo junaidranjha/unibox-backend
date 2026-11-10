@@ -8,9 +8,12 @@ import type {
   WhatsAppNumberDto,
 } from './dto/whatsapp-number.dto';
 
-export interface CreateNumberInput extends CreateWhatsAppNumberDto {
+export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId'> {
   provider?: WhatsAppProvider;
   externalId?: string;
+  wabaId?: string | null; // optional: UNOFFICIAL numbers have no WABA
+  engine?: string | null; // UNOFFICIAL gateway engine hint (BAILEYS | WWEBJS)
+  isActive?: boolean; // UNOFFICIAL numbers start inactive until the session reaches ready
 }
 
 @Injectable()
@@ -107,6 +110,11 @@ export class WhatsAppNumbersService {
       select: { id: true },
     });
     return !!assignment;
+  }
+
+  /** Public accessor: fetch an org-owned number or throw. Used by the unofficial onboarding service. */
+  getEntity(organizationId: string, id: string): Promise<WhatsAppNumber> {
+    return this.getOrThrow(organizationId, id);
   }
 
   private async getOrThrow(organizationId: string, id: string): Promise<WhatsAppNumber> {

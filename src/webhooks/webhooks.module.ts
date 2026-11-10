@@ -6,6 +6,7 @@ import { RealtimeModule } from 'src/realtime/realtime.module';
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { WebhooksController } from './webhooks.controller';
 import { WebhookProcessor } from './webhooks.processor';
+import { UnofficialWebhookController } from './unofficial-webhook.controller';
 
 @Module({
   imports: [
@@ -14,7 +15,7 @@ import { WebhookProcessor } from './webhooks.processor';
     AssignmentsModule,
     RealtimeModule,
   ],
-  controllers: [WebhooksController],
+  controllers: [WebhooksController, UnofficialWebhookController],
   providers: [WebhookProcessor],
 })
 export class WebhooksModule {}

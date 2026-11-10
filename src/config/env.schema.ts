@@ -47,6 +47,29 @@ export const envSchema = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // ---------- Unofficial self-hosted gateway (OpenWA; Baileys/wwebjs) ----------
+  // Base URL of the OpenWA gateway tier, e.g. http://wa-gateway.internal:3000. Empty => stub mode:
+  // UnofficialProvider returns a fake message id so local dev works offline (mirrors the Meta stub).
+  UNOFFICIAL_GATEWAY_URL: z.string().optional().default(''),
+  // Operator-role API key Unibox uses to manage gateway sessions (create/start/qr/pairing/logout)
+  // and to send. Stored per-number in accessToken at connect time. Day one this is one shared key;
+  // per-session scoped keys are the Chapter 3 hardening follow-up.
+  UNOFFICIAL_GATEWAY_API_KEY: z.string().optional().default(''),
+  // HMAC-SHA256 secret(s) the gateway signs inbound webhooks with (header: x-unibox-gateway-signature).
+  // Comma-separated to accept multiple during a rotation window; empty => gateway webhooks are rejected.
+  UNOFFICIAL_GATEWAY_WEBHOOK_SECRET: z.string().optional().default(''),
+  // URL the OpenWA gateway should POST events to, as reachable FROM the gateway container.
+  // In Docker that's http://backend:4000/webhooks/unofficial; in a local-process setup that's
+  // http://host.docker.internal:4000/... Set this and the backend will auto-register a webhook
+  // against every new unofficial session.
+  UNOFFICIAL_GATEWAY_INBOUND_URL: z.string().optional().default(''),
+  // Dev-only: run the unofficial connect flow WITHOUT a real gateway — serves a placeholder QR and
+  // flips to "ready" after a few polls so the QR UI can be exercised locally. Never enable in prod.
+  UNOFFICIAL_GATEWAY_STUB: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 });
 

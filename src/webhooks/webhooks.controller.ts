@@ -54,9 +54,10 @@ export class WebhooksController {
   async receive(
     @Req() req: RawBodyRequest<Request>,
     @Headers('x-hub-signature-256') signature: string | undefined,
+    @Headers('x-unibox-gateway-signature') gatewaySignature: string | undefined,
   ): Promise<{ ok: true }> {
     const raw = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}));
-    if (!this.whatsapp.verifyWebhookSignature(raw, signature)) {
+    if (!this.whatsapp.verifyWebhookSignature(raw, signature, gatewaySignature)) {
       throw new UnauthorizedException('Invalid signature');
     }
     if (!req.body) throw new BadRequestException('Empty payload');

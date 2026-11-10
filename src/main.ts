@@ -19,7 +19,7 @@ async function bootstrap(): Promise<void> {
   const corsOrigins = config.get('CORS_ORIGINS', { infer: true }).split(',').map((s) => s.trim());
   app.enableCors({ origin: corsOrigins, credentials: true });
 
-  app.setGlobalPrefix('api', { exclude: ['webhooks/whatsapp'] });
+  app.setGlobalPrefix('api', { exclude: ['webhooks/whatsapp', 'webhooks/unofficial'] });
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
 
   app.useGlobalPipes(

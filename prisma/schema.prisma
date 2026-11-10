@@ -19,6 +19,7 @@ enum Role {
 enum WhatsAppProvider {
   META
   THREESIXTYDIALOG
+  UNOFFICIAL // self-hosted OpenWA gateway (Baileys/wwebjs); see docs/providers/unofficial-wa-provider.spec.md
 }
 
 enum InviteStatus {
@@ -65,28 +66,28 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  memberships      Membership[]
-  invites          Invite[]
-  whatsappNumbers  WhatsAppNumber[]
-  conversations    Conversation[]
-  messages         Message[]
-  contacts         Contact[]
-  numberAssignments NumberAssignment[]
+  memberships             Membership[]
+  invites                 Invite[]
+  whatsappNumbers         WhatsAppNumber[]
+  conversations           Conversation[]
+  messages                Message[]
+  contacts                Contact[]
+  numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
 }
 
 model User {
-  id             String   @id @default(cuid())
-  email          String   @unique
-  passwordHash   String
-  name           String
-  avatarUrl      String?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  id               String   @id @default(cuid())
+  email            String   @unique
+  passwordHash     String
+  name             String
+  avatarUrl        String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
   refreshTokenHash String?
 
   memberships             Membership[]
-  invitesSent             Invite[]              @relation("InvitesSent")
+  invitesSent             Invite[]                 @relation("InvitesSent")
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
 }
@@ -126,20 +127,23 @@ model Invite {
 }
 
 model WhatsAppNumber {
-  id              String           @id @default(cuid())
-  organizationId  String
-  provider        WhatsAppProvider @default(META)
-  phoneNumberId   String           @unique // Meta's phone_number_id
-  wabaId          String // WhatsApp Business Account ID
-  displayPhone    String // e.g. +14155551234
-  displayName     String
-  accessToken     String // Meta token OR 360dialog D360-API-KEY; TODO encrypt at rest
-  externalId      String? // provider-specific id (e.g. 360dialog channel id)
-  isActive        Boolean          @default(true)
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  id             String           @id @default(cuid())
+  organizationId String
+  provider       WhatsAppProvider @default(META)
+  phoneNumberId  String           @unique // Meta's phone_number_id
+  wabaId         String? // WhatsApp Business Account ID (Meta/360dialog); NULL for UNOFFICIAL — no WABA exists
+  displayPhone   String // e.g. +14155551234
+  displayName    String
+  accessToken    String // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key; TODO encrypt at rest
+  externalId     String? // provider-specific id (e.g. 360dialog channel id, or OpenWA gateway session id)
+  // UNOFFICIAL only: which gateway engine this number runs on. BAILEYS | WWEBJS (reserved, not used
+  // day one). NULL = provider default (resolved by the gateway's env default, Baileys day one).
+  engine         String?          @db.VarChar(32)
+  isActive       Boolean          @default(true)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
 
-  organization  Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization  Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   assignments   NumberAssignment[]
   conversations Conversation[]
 
@@ -179,20 +183,20 @@ model Contact {
 }
 
 model Conversation {
-  id                String             @id @default(cuid())
-  organizationId    String
-  whatsappNumberId  String
-  contactId         String
-  status            ConversationStatus @default(OPEN)
-  lastMessageAt     DateTime?
+  id                 String             @id @default(cuid())
+  organizationId     String
+  whatsappNumberId   String
+  contactId          String
+  status             ConversationStatus @default(OPEN)
+  lastMessageAt      DateTime?
   lastMessagePreview String?
-  unreadCount       Int                @default(0)
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
+  unreadCount        Int                @default(0)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
 
-  organization   Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  whatsappNumber WhatsAppNumber           @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
-  contact        Contact                  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organization   Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber          @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+  contact        Contact                 @relation(fields: [contactId], references: [id], onDelete: Cascade)
   messages       Message[]
   assignment     ConversationAssignment?
 

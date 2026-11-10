@@ -44,9 +44,11 @@ export interface MetaMessageStatus {
 }
 
 export interface SendTextRequest {
-  provider: 'META' | 'THREESIXTYDIALOG';
+  provider: 'META' | 'THREESIXTYDIALOG' | 'UNOFFICIAL';
+  // Meta phone_number_id; 360dialog phone_number_id; or, for UNOFFICIAL, the OpenWA gateway session id
+  // (equal to the number's synthesized phoneNumberId — one key for both send routing and inbound).
   phoneNumberId: string;
-  accessToken: string; // Meta token OR 360dialog D360-API-KEY
+  accessToken: string; // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key
   to: string; // E.164 without the +
   body: string;
 }

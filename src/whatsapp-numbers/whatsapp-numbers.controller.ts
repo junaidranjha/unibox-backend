@@ -6,13 +6,18 @@ import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { EmbeddedSignupService } from './embedded-signup.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
+import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import {
   AssignUsersDto,
+  ConnectionStatusDto,
   CreateWhatsAppNumberDto,
   EmbeddedSignupDto,
   ThreeSixtyConnectDto,
   ThreeSixtyOnboardingUrlDto,
+  UnofficialConnectDto,
+  UnofficialPairingCodeRequestDto,
+  UnofficialPairingCodeResponseDto,
   UpdateWhatsAppNumberDto,
   WhatsAppNumberDto,
 } from './dto/whatsapp-number.dto';
@@ -24,6 +29,7 @@ export class WhatsAppNumbersController {
     private readonly numbers: WhatsAppNumbersService,
     private readonly embeddedSignup: EmbeddedSignupService,
     private readonly threeSixty: ThreeSixtyDialogOnboardingService,
+    private readonly unofficial: UnofficialOnboardingService,
   ) {}
 
   @Get()
@@ -89,6 +95,54 @@ export class WhatsAppNumbersController {
       organizationId: user.organizationId,
       channelId: dto.channelId,
     });
+  }
+
+  // ---------- Unofficial (OpenWA gateway) QR / pairing-code onboarding ----------
+
+  /** Create an unofficial number and start a gateway session; poll `GET :id/connection` for the QR. */
+  @Post('unofficial/connect')
+  @Roles(Role.OWNER, Role.ADMIN)
+  connectViaUnofficial(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UnofficialConnectDto,
+  ): Promise<WhatsAppNumberDto> {
+    return this.unofficial.connect({
+      organizationId: user.organizationId,
+      displayName: dto.displayName,
+      displayPhone: dto.displayPhone,
+      engine: dto.engine,
+    });
+  }
+
+  /** Poll link state: returns the QR to scan while `qr_ready`, and flips the number active on `ready`. */
+  @Get(':id/connection')
+  @Roles(Role.OWNER, Role.ADMIN)
+  unofficialConnectionStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): Promise<ConnectionStatusDto> {
+    return this.unofficial.getConnectionStatus(user.organizationId, id);
+  }
+
+  /** Alternative to QR: request an 8-char pairing code for the given phone number. */
+  @Post(':id/pairing-code')
+  @Roles(Role.OWNER, Role.ADMIN)
+  unofficialPairingCode(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: UnofficialPairingCodeRequestDto,
+  ): Promise<UnofficialPairingCodeResponseDto> {
+    return this.unofficial.requestPairingCode(user.organizationId, id, dto.phoneNumber);
+  }
+
+  /** Log the gateway session out and mark the number inactive (re-link required to restore). */
+  @Post(':id/disconnect')
+  @Roles(Role.OWNER, Role.ADMIN)
+  unofficialDisconnect(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): Promise<WhatsAppNumberDto> {
+    return this.unofficial.disconnect(user.organizationId, id);
   }
 
   @Put(':id/assignments')
