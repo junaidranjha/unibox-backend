@@ -1,0 +1,293 @@
+// Unibox — Prisma schema
+// Multi-tenant: every tenant-scoped table carries organizationId with an index.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  AGENT
+}
+
+enum WhatsAppProvider {
+  META
+  THREESIXTYDIALOG
+  UNOFFICIAL // self-hosted OpenWA gateway (Baileys/wwebjs); see docs/providers/unofficial-wa-provider.spec.md
+}
+
+/// Live link state of an UNOFFICIAL (OpenWA gateway) number. Meta/360dialog numbers are stateless
+/// (no socket), so their rows stay `LINKING` right up to `READY` on create — the enum is still
+/// the source of truth for liveness across all providers, replacing the legacy `isActive` boolean.
+/// See docs/providers/unofficial-wa-provider.spec.md Chapter 7 and unibox-completion-plan.md P0-1.
+enum WhatsAppSessionStatus {
+  LINKING // onboarding in progress (QR, pairing code, initializing)
+  READY // live socket; the row is sendable and receives inbound
+  DISCONNECTED // transient — gateway is trying to reconnect
+  LOGGED_OUT // remote force-logout; re-link required
+  RESTRICTED // WhatsApp account restriction (reachout_timelock, tos_block, etc.)
+  FAILED // engine crashed or the stuck-auth recovery budget is spent
+}
+
+/// Lifecycle of an UNOFFICIAL number's one-time historical backfill.
+/// See docs/providers/unofficial-wa-provider.spec.md Chapter 9 req 7.
+enum WhatsAppHistoryBackfillStatus {
+  NOT_STARTED
+  PENDING // enqueued but not picked up by a worker yet
+  RUNNING
+  COMPLETE
+  FAILED
+  CANCELLED
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  LOCATION
+  TEMPLATE
+  SYSTEM
+}
+
+enum ConversationStatus {
+  OPEN
+  RESOLVED
+  SNOOZED
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships             Membership[]
+  invites                 Invite[]
+  whatsappNumbers         WhatsAppNumber[]
+  conversations           Conversation[]
+  messages                Message[]
+  contacts                Contact[]
+  numberAssignments       NumberAssignment[]
+  conversationAssignments ConversationAssignment[]
+}
+
+model User {
+  id               String   @id @default(cuid())
+  email            String   @unique
+  passwordHash     String
+  name             String
+  avatarUrl        String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  refreshTokenHash String?
+
+  memberships             Membership[]
+  invitesSent             Invite[]                 @relation("InvitesSent")
+  numberAssignments       NumberAssignment[]
+  conversationAssignments ConversationAssignment[]
+}
+
+model Membership {
+  id             String   @id @default(cuid())
+  organizationId String
+  userId         String
+  role           Role     @default(AGENT)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+model Invite {
+  id             String       @id @default(cuid())
+  organizationId String
+  email          String
+  role           Role         @default(AGENT)
+  tokenHash      String       @unique
+  status         InviteStatus @default(PENDING)
+  expiresAt      DateTime
+  invitedById    String
+  createdAt      DateTime     @default(now())
+  acceptedAt     DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User         @relation("InvitesSent", fields: [invitedById], references: [id])
+
+  @@index([organizationId])
+  @@index([email])
+}
+
+model WhatsAppNumber {
+  id             String           @id @default(cuid())
+  organizationId String
+  provider       WhatsAppProvider @default(META)
+  phoneNumberId  String           @unique // Meta's phone_number_id
+  wabaId         String? // WhatsApp Business Account ID (Meta/360dialog); NULL for UNOFFICIAL — no WABA exists
+  displayPhone   String // e.g. +14155551234
+  displayName    String
+  accessToken    String // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key; TODO encrypt at rest
+  externalId     String? // provider-specific id (e.g. 360dialog channel id, or OpenWA gateway session id)
+  // UNOFFICIAL only: which gateway engine this number runs on. BAILEYS | WWEBJS (reserved, not used
+  // day one). NULL = provider default (resolved by the gateway's env default, Baileys day one).
+  engine         String?          @db.VarChar(32)
+  // DEPRECATED: use `sessionStatus` instead. Kept for one release so existing UI consumers keep
+  // compiling; the DTO mapper now derives this from `sessionStatus`. Writes still land for back-compat
+  // but the enum is authoritative. Remove after the FE migrates to `sessionStatus`.
+  isActive       Boolean          @default(true)
+
+  // ---------- Session lifecycle (Chapter 7 / completion-plan P0-1) ----------
+  /// Live state of the (OpenWA) socket. Meta/360dialog rows move to READY on create.
+  sessionStatus          WhatsAppSessionStatus @default(LINKING)
+  /// Verbatim provider detail for RESTRICTED (e.g. "reachout_timelock:A-001") — never formatted,
+  /// so operators can grep by the gateway's own code.
+  sessionStatusDetail    String?
+  sessionStatusUpdatedAt DateTime              @default(now())
+
+  // ---------- Historical chat/message backfill (Chapter 9 / completion-plan P0-2) ----------
+  historyBackfillStatus           WhatsAppHistoryBackfillStatus @default(NOT_STARTED)
+  historyBackfillStartedAt        DateTime?
+  historyBackfillCompletedAt      DateTime?
+  historyBackfillChatsTotal       Int?
+  historyBackfillChatsDone        Int                           @default(0)
+  historyBackfillMessagesImported Int                           @default(0)
+  historyBackfillError            String?
+  /// Set by the cancel endpoint; the worker polls it between chats and exits cooperatively.
+  historyBackfillCancelRequested  Boolean                       @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization  Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  assignments   NumberAssignment[]
+  conversations Conversation[]
+
+  @@index([organizationId])
+}
+
+model NumberAssignment {
+  id               String   @id @default(cuid())
+  organizationId   String
+  whatsappNumberId String
+  userId           String
+  createdAt        DateTime @default(now())
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([whatsappNumberId, userId])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+model Contact {
+  id             String   @id @default(cuid())
+  organizationId String
+  waId           String // WhatsApp wa_id (phone without +)
+  name           String?
+  profileName    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@unique([organizationId, waId])
+  @@index([organizationId])
+}
+
+model Conversation {
+  id                 String             @id @default(cuid())
+  organizationId     String
+  whatsappNumberId   String
+  contactId          String
+  status             ConversationStatus @default(OPEN)
+  lastMessageAt      DateTime?
+  lastMessagePreview String?
+  unreadCount        Int                @default(0)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  organization   Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber          @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+  contact        Contact                 @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  messages       Message[]
+  assignment     ConversationAssignment?
+
+  @@unique([whatsappNumberId, contactId])
+  @@index([organizationId])
+  @@index([organizationId, status])
+  @@index([whatsappNumberId])
+}
+
+model ConversationAssignment {
+  id             String   @id @default(cuid())
+  organizationId String
+  conversationId String   @unique
+  userId         String
+  assignedAt     DateTime @default(now())
+  assignedById   String?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([userId])
+}
+
+model Message {
+  id             String           @id @default(cuid())
+  organizationId String
+  conversationId String
+  direction      MessageDirection
+  type           MessageType      @default(TEXT)
+  text           String?
+  mediaUrl       String?
+  waMessageId    String?          @unique // provider id (from Meta / gateway)
+  status         MessageStatus    @default(PENDING)
+  errorMessage   String?
+  sentByUserId   String? // null for inbound, null for historical outbound sent from the user's phone
+  metadata       Json?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([conversationId, createdAt])
+}

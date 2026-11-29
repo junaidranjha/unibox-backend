@@ -1,0 +1,32 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "demo-waba-id",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+14155550123",
+              "phone_number_id": "demo-phone-number-id"
+            },
+            "contacts": [
+              { "wa_id": "14151234567", "profile": { "name": "Jane Customer" } }
+            ],
+            "messages": [
+              {
+                "from": "14151234567",
+                "id": "wamid.test.inbound.1",
+                "timestamp": "1700000000",
+                "type": "text",
+                "text": { "body": "Hi from the webhook fixture!" }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: unibox-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: unibox
+      POSTGRES_PASSWORD: unibox
+      POSTGRES_DB: unibox
+    ports:
+      - "5432:5432"
+    volumes:
+      - unibox-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U unibox"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: unibox-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - unibox-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    container_name: unibox-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      APP_URL: http://localhost:4000
+      FRONTEND_URL: http://localhost:3000
+      # Docker DNS: "postgres" and "redis" resolve to the sibling services
+      DATABASE_URL: postgresql://unibox:unibox@postgres:5432/unibox?schema=public
+      PG_HOST: postgres                # used by docker-entrypoint.sh
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ""
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      JWT_ACCESS_TTL: 15m
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      JWT_REFRESH_TTL: 7d
+      META_WEBHOOK_VERIFY_TOKEN: ${META_WEBHOOK_VERIFY_TOKEN:-local-verify}
+      WHATSAPP_PROVIDER: meta
+      # Talk to the gateway sibling. Docker DNS resolves "gateway" to the service below.
+      UNOFFICIAL_GATEWAY_URL: http://host.docker.internal:2785/api
+      UNOFFICIAL_GATEWAY_API_KEY: unibox-local-dev-key-9d7f2a3b1c4e8f6a
+      UNOFFICIAL_GATEWAY_WEBHOOK_SECRET: unibox-local-dev-webhook-secret-32chars-ok
+      UNOFFICIAL_GATEWAY_INBOUND_URL: http://host.docker.internal:4000/webhooks/unofficial
+      UNOFFICIAL_GATEWAY_STUB: "false"
+      # Chapter 9 defaults
+      UNOFFICIAL_HISTORY_SYNC_ENABLED: "true"
+      BAILEYS_HISTORY_PAGE_SIZE: "500"
+      HISTORY_INSERT_BATCH_SIZE: "500"
+      HISTORY_RPS: "2"
+      HISTORY_SYNC_CONCURRENCY: "3"
+      CORS_ORIGINS: http://localhost:3000
+      RUN_SEED: "true"                 # entrypoint seeds on first boot; flip false after
+    ports:
+      - "4000:4000"
+    volumes:
+      # Live-reload: mount the source so nest start --watch picks up changes.
+      # Remove these three lines for an immutable production-style image.
+      - ./src:/app/src
+      - ./prisma:/app/prisma
+      - /app/node_modules
+
+
+volumes:
+  unibox-postgres:
+  unibox-redis:
