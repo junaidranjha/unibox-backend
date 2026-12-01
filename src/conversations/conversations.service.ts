@@ -272,6 +272,70 @@ export class ConversationsService {
     });
   }
 
+  /**
+   * Record a historical message pulled from a gateway's stored history (idempotent on waMessageId).
+   * Handles both directions and preserves the original timestamp. Does not touch unreadCount —
+   * backfilled history should not inflate the unread badge. Returns null if the row already existed.
+   */
+  async recordHistoricalMessage(params: {
+    conversationId: string;
+    organizationId: string;
+    waMessageId: string;
+    direction: MessageDirection;
+    type: MessageType;
+    text?: string;
+    mediaUrl?: string;
+    timestamp: Date;
+    metadata?: Prisma.InputJsonValue;
+  }): Promise<Message | null> {
+    const existing = await this.prisma.message.findUnique({
+      where: { waMessageId: params.waMessageId },
+      select: { id: true, mediaUrl: true },
+    });
+    if (existing) {
+      // Already imported — but backfill media onto it if a prior run stored it without one.
+      if (params.mediaUrl && !existing.mediaUrl) {
+        await this.prisma.message.update({
+          where: { id: existing.id },
+          data: { mediaUrl: params.mediaUrl },
+        });
+      }
+      return null;
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const message = await tx.message.create({
+        data: {
+          organizationId: params.organizationId,
+          conversationId: params.conversationId,
+          direction: params.direction,
+          type: params.type,
+          text: params.text,
+          mediaUrl: params.mediaUrl,
+          status:
+            params.direction === MessageDirection.OUTBOUND
+              ? MessageStatus.SENT
+              : MessageStatus.DELIVERED,
+          waMessageId: params.waMessageId,
+          metadata: params.metadata,
+          createdAt: params.timestamp,
+        },
+      });
+      // Advance the conversation's last-message pointer only when this historical row is newer.
+      await tx.conversation.updateMany({
+        where: {
+          id: params.conversationId,
+          OR: [{ lastMessageAt: null }, { lastMessageAt: { lt: params.timestamp } }],
+        },
+        data: {
+          lastMessageAt: params.timestamp,
+          lastMessagePreview: previewOf(params.type, params.text),
+        },
+      });
+      return message;
+    });
+  }
+
   async recordOutboundPlaceholder(params: {
     conversationId: string;
     organizationId: string;

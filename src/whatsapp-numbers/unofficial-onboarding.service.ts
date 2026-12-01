@@ -9,6 +9,7 @@ import { WhatsAppProvider } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import type { Env } from 'src/config/env.schema';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
+import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { buildStubQr } from './stub-qr';
 import type {
   ConnectionStatusDto,
@@ -62,6 +63,7 @@ export class UnofficialOnboardingService {
   constructor(
     private readonly config: ConfigService<Env, true>,
     private readonly numbers: WhatsAppNumbersService,
+    private readonly historySync: UnofficialHistorySyncService,
   ) {}
 
   private get stubMode(): boolean {
@@ -209,7 +211,12 @@ export class UnofficialOnboardingService {
       return false;
     }
 
-    if (!alreadyActive) await this.numbers.update(organizationId, numberId, { isActive: true });
+    if (!alreadyActive) {
+      await this.numbers.update(organizationId, numberId, { isActive: true });
+      // First time this number goes ready: backfill history in the background. The wwebjs engine
+      // needs time after link to index chats in WhatsApp Web, so give it a generous head start.
+      setTimeout(() => this.historySync.syncInBackground(organizationId, numberId), 45_000).unref();
+    }
     return true;
   }
 

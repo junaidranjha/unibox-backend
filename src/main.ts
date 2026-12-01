@@ -19,6 +19,10 @@ async function bootstrap(): Promise<void> {
   const corsOrigins = config.get('CORS_ORIGINS', { infer: true }).split(',').map((s) => s.trim());
   app.enableCors({ origin: corsOrigins, credentials: true });
 
+  // Serve downloaded chat media (backfilled history images/video/audio) at /media/*.
+  const mediaDir = config.get('MEDIA_STORAGE_DIR', { infer: true });
+  app.useStaticAssets(mediaDir, { prefix: '/media/' });
+
   app.setGlobalPrefix('api', { exclude: ['webhooks/whatsapp', 'webhooks/unofficial'] });
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
 

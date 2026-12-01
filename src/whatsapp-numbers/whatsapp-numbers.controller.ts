@@ -7,6 +7,7 @@ import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { EmbeddedSignupService } from './embedded-signup.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
+import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import {
   AssignUsersDto,
@@ -30,6 +31,7 @@ export class WhatsAppNumbersController {
     private readonly embeddedSignup: EmbeddedSignupService,
     private readonly threeSixty: ThreeSixtyDialogOnboardingService,
     private readonly unofficial: UnofficialOnboardingService,
+    private readonly historySync: UnofficialHistorySyncService,
   ) {}
 
   @Get()
@@ -143,6 +145,20 @@ export class WhatsAppNumbersController {
     @Param('id') id: string,
   ): Promise<WhatsAppNumberDto> {
     return this.unofficial.disconnect(user.organizationId, id);
+  }
+
+  /**
+   * Backfill this number's previous chats from the gateway. With many chats this takes a while, so
+   * it runs in the background and returns immediately; imported conversations stream into the inbox.
+   */
+  @Post(':id/sync-history')
+  @Roles(Role.OWNER, Role.ADMIN)
+  unofficialSyncHistory(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): { started: true } {
+    this.historySync.syncInBackground(user.organizationId, id);
+    return { started: true };
   }
 
   @Put(':id/assignments')

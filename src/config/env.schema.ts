@@ -63,6 +63,11 @@ export const envSchema = z.object({
   // http://host.docker.internal:4000/... Set this and the backend will auto-register a webhook
   // against every new unofficial session.
   UNOFFICIAL_GATEWAY_INBOUND_URL: z.string().optional().default(''),
+  // How many messages to pull per chat when backfilling history from the gateway. Raise for deeper
+  // history (whatsapp-web.js supports up to 2000); higher = slower sync.
+  UNOFFICIAL_HISTORY_MESSAGES_PER_CHAT: z.coerce.number().int().positive().default(200),
+  // Where downloaded chat media (images/video/audio/docs) is stored and served from under /media.
+  MEDIA_STORAGE_DIR: z.string().default('/app/media'),
   // Dev-only: run the unofficial connect flow WITHOUT a real gateway — serves a placeholder QR and
   // flips to "ready" after a few polls so the QR UI can be exercised locally. Never enable in prod.
   UNOFFICIAL_GATEWAY_STUB: z
