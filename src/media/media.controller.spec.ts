@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaController } from './media.controller';
+import { MediaStorageService } from './media-storage.service';
 import { MediaUrlService } from './media-url.service';
 import { redactMediaUrl } from './redact-media-url';
 
@@ -42,6 +43,7 @@ describe('media endpoint', () => {
       controllers: [MediaController],
       providers: [
         MediaUrlService,
+        MediaStorageService,
         { provide: ConfigService, useValue: { get: (k: string) => env[k] } },
         {
           provide: PrismaService,

@@ -68,7 +68,9 @@ databaseSuite('deleting data on a real database', () => {
   beforeAll(async () => {
     db = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
     dir = await mkdtemp(join(tmpdir(), 'unibox-media-'));
-    const storage = new MediaStorageService({ get: () => dir } as never);
+    const storage = new MediaStorageService({
+      get: (name: string) => (name === 'MEDIA_STORAGE_DIR' ? dir : ''),
+    } as never);
     files = new FileCleanupService(db as never, storage, queue as never);
     numbers = new WhatsAppNumbersService(db as never, live as never, {} as never, files);
     orgs = new OrganizationsService(db as never, auth as never, phones as never, files, sessions as never);

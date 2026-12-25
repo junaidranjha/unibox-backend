@@ -14,10 +14,13 @@ import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { extname, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { Public } from 'src/common/decorators/public.decorator';
 import type { Env } from 'src/config/env.schema';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { MediaStorageService } from './media-storage.service';
 import { MediaUrlService } from './media-url.service';
+import type { S3Files } from './s3-files';
 import { storedFilename } from './stored-filename';
 
 /**
@@ -52,6 +55,7 @@ export class MediaController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mediaUrls: MediaUrlService,
+    private readonly storage: MediaStorageService,
     private readonly config: ConfigService<Env, true>,
   ) {}
 
@@ -79,7 +83,7 @@ export class MediaController {
     if (!filename) throw new NotFoundException();
 
     const inlineType = INLINE_TYPES[extname(filename).toLowerCase()];
-    await this.sendFile(res, filename, {
+    const headers = {
       'Content-Type': inlineType ?? 'application/octet-stream',
       'Content-Disposition': disposition(
         inlineType ? 'inline' : 'attachment',
@@ -87,7 +91,32 @@ export class MediaController {
       ),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': `private, max-age=${maxAge}`,
-    });
+    };
+    if (this.storage.s3) await this.sendFromS3(this.storage.s3, req, res, filename, headers);
+    else await this.sendFile(res, filename, headers);
+  }
+
+  /** S3 handles Range and conditional requests; its answer is passed on as it arrives. */
+  private async sendFromS3(
+    s3: S3Files,
+    req: Request,
+    res: Response,
+    filename: string,
+    headers: Record<string, string>,
+  ): Promise<void> {
+    const file = await s3.open(filename, req.headers.range, req.headers['if-none-match']);
+    if (file.status === HttpStatus.NOT_FOUND) throw new NotFoundException();
+    if (file.status === HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE) {
+      throw new HttpException('Range not satisfiable', file.status);
+    }
+    res.status(file.status).set({ ...headers, ...file.headers });
+    if (!file.body || req.method === 'HEAD') {
+      file.body?.destroy();
+      res.end();
+      return;
+    }
+    // The only failure left is a broken transfer, often a closed tab. It also closes the S3 side.
+    await pipeline(file.body, res).catch(() => undefined);
   }
 
   /** Express handles Range and conditional requests. Headers are set only once the file is found. */

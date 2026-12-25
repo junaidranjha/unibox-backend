@@ -133,6 +133,9 @@ const envFields = z.object({
   UNOFFICIAL_HISTORY_MESSAGES_PER_CHAT: z.coerce.number().int().positive().default(200),
   // Where downloaded chat media (images/video/audio/docs) is stored and served from under /media.
   MEDIA_STORAGE_DIR: z.string().default('/app/media'),
+  // Set to keep those files in this private S3 bucket instead, under media/. AWS_REGION is then needed
+  // too. The access rights come from the server's role or the usual AWS_* variables.
+  MEDIA_S3_BUCKET: z.string().optional().default(''),
   // Dev-only: run the unofficial connect flow WITHOUT a real gateway — serves a placeholder QR and
   // flips to "ready" after a few polls so the QR UI can be exercised locally. Ignored in production.
   UNOFFICIAL_GATEWAY_STUB: z
