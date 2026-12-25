@@ -5,19 +5,16 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { WebhookEventData, WebhookJobData } from 'src/queues/queue.constants';
 import { WebhookInboxService } from 'src/webhooks/webhook-inbox.service';
 import { WebhookProcessor } from 'src/webhooks/webhooks.processor';
+import { databaseSuite, testDatabaseUrl } from './test-database';
 
-/** On a real PostgreSQL and Redis. Skipped unless TEST_DATABASE_URL and TEST_REDIS_PORT are set. */
-const url = process.env.TEST_DATABASE_URL;
-if (url && !/\/[^/?]*test[^/?]*(\?|$)/.test(url)) {
-  throw new Error('TEST_DATABASE_URL must name a test database');
-}
+/** Also needs a real Redis: skipped unless TEST_REDIS_PORT is set too. */
 const port = Number(process.env.TEST_REDIS_PORT);
-const suite = url && port ? describe : describe.skip;
+const suite = port ? databaseSuite : describe.skip;
 
 const event = { kind: 'meta', source: 'META', payload: { object: 'x' }, receivedAt: '' } as WebhookEventData;
 
 suite('webhook inbox', () => {
-  const prisma = new PrismaClient({ datasources: { db: { url } } });
+  const prisma = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
   const connection = { host: '127.0.0.1', port };
   const name = `inbox-test-${Date.now()}`;
   const queue = new Queue<WebhookJobData>(name, {
