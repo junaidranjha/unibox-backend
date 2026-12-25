@@ -8,6 +8,7 @@ import { WhatsAppNumbersModule } from 'src/whatsapp-numbers/whatsapp-numbers.mod
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { WebhooksController } from './webhooks.controller';
 import { MediaProcessor } from './media.processor';
+import { WebhookInboxService } from './webhook-inbox.service';
 import { WebhookProcessor } from './webhooks.processor';
 import { UnofficialWebhookController } from './unofficial-webhook.controller';
 
@@ -21,6 +22,6 @@ import { UnofficialWebhookController } from './unofficial-webhook.controller';
     WhatsAppNumbersModule,
   ],
   controllers: [WebhooksController, UnofficialWebhookController],
-  providers: [WebhookProcessor, MediaProcessor],
+  providers: [WebhookInboxService, WebhookProcessor, MediaProcessor],
 })
 export class WebhooksModule {}

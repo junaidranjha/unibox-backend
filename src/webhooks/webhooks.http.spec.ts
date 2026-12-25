@@ -1,4 +1,3 @@
-import { getQueueToken } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
@@ -6,9 +5,9 @@ import { createHmac } from 'node:crypto';
 import request from 'supertest';
 import type { Env } from 'src/config/env.schema';
 import { setUpHttp } from 'src/http-setup';
-import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import { UnofficialWebhookController } from './unofficial-webhook.controller';
+import { WebhookInboxService } from './webhook-inbox.service';
 import { WebhooksController } from './webhooks.controller';
 
 const META_SECRET = 'meta-app-secret';
@@ -19,7 +18,7 @@ const sign = (secret: string, body: string) =>
 
 describe('webhook routes over HTTP', () => {
   let app: NestExpressApplication;
-  const queue = { add: jest.fn() };
+  const inbox = { accept: jest.fn() };
 
   async function start(values: Partial<Env>) {
     const env: Partial<Env> = { NODE_ENV: 'production', UNOFFICIAL_ENABLED: true, ...values };
@@ -27,7 +26,7 @@ describe('webhook routes over HTTP', () => {
     const module = await Test.createTestingModule({
       controllers: [WebhooksController, UnofficialWebhookController],
       providers: [
-        { provide: getQueueToken(QUEUE_NAMES.WEBHOOK), useValue: queue },
+        { provide: WebhookInboxService, useValue: inbox },
         { provide: ConfigService, useValue: config },
         {
           provide: WhatsAppService,
@@ -46,7 +45,7 @@ describe('webhook routes over HTTP', () => {
       .set({ 'Content-Type': 'application/json', ...headers })
       .send(body);
 
-  beforeEach(() => queue.add.mockClear());
+  beforeEach(() => inbox.accept.mockReset());
   afterEach(() => app.close());
 
   describe.each(['', '/v1'])('under "%s/webhooks"', (prefix) => {
@@ -66,7 +65,7 @@ describe('webhook routes over HTTP', () => {
         .expect(200, '42');
     });
 
-    it('queues signed events with the authenticated source', async () => {
+    it('saves signed events with the authenticated source', async () => {
       // Odd spacing proves the raw bytes are verified, not re-serialised JSON.
       const cloud = '{ "object":"whatsapp_business_account",  "entry":[] }';
       const gateway = '{ "event":"message.received",  "sessionId":"s1" }';
@@ -79,7 +78,7 @@ describe('webhook routes over HTTP', () => {
       await post(`${prefix}/webhooks/unofficial`, gateway, {
         'X-OpenWA-Signature': sign(GATEWAY_SECRET, gateway),
       }).expect(200);
-      expect(queue.add.mock.calls.map(([, data]) => data.source)).toEqual([
+      expect(inbox.accept.mock.calls.map(([data]) => data.source)).toEqual([
         'META',
         'THREESIXTYDIALOG',
         'UNOFFICIAL',
@@ -91,13 +90,20 @@ describe('webhook routes over HTTP', () => {
       await post(`${prefix}/webhooks/unofficial`, body, {
         'X-OpenWA-Signature': sign(GATEWAY_SECRET, body),
       }).expect(200);
-      expect(queue.add.mock.calls[0][1].payload.text).toBe('ab');
+      expect(inbox.accept.mock.calls[0][0].payload.text).toBe('ab');
+    });
+
+    it('does not confirm an event it could not save, so the provider sends it again', async () => {
+      inbox.accept.mockRejectedValue(new Error('database is down'));
+      await post(`${prefix}/webhooks/whatsapp`, '{}', {
+        'X-Hub-Signature-256': sign(META_SECRET, '{}'),
+      }).expect(500);
     });
 
     it('rejects unsigned events', async () => {
       await post(`${prefix}/webhooks/whatsapp`, '{}').expect(401);
       await post(`${prefix}/webhooks/unofficial`, '{"sessionId":"s1"}').expect(401);
-      expect(queue.add).not.toHaveBeenCalled();
+      expect(inbox.accept).not.toHaveBeenCalled();
     });
   });
 
@@ -107,6 +113,6 @@ describe('webhook routes over HTTP', () => {
     await post('/webhooks/unofficial', body, {
       'X-OpenWA-Signature': sign(GATEWAY_SECRET, body),
     }).expect(401);
-    expect(queue.add).not.toHaveBeenCalled();
+    expect(inbox.accept).not.toHaveBeenCalled();
   });
 });

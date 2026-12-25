@@ -368,3 +368,16 @@ model SavedReply {
 
   @@index([organizationId])
 }
+
+/// A provider event (webhook) that is not handled yet. Saved before we confirm it, deleted once its
+/// messages are stored. Not tied to an organization: which one it is for is found while handling it.
+model WebhookEvent {
+  id         String   @id @default(cuid())
+  data       Json
+  failures   Int      @default(0) // how often the queue gave up on it
+  receivedAt DateTime @default(now())
+  nextTryAt  DateTime
+
+  @@index([nextTryAt])
+  @@index([receivedAt])
+}

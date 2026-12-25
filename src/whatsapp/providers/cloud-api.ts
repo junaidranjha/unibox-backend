@@ -120,15 +120,28 @@ export async function fetchFile(
     signal: AbortSignal.timeout(FILE_TIMEOUT_MS),
   });
   if (!res.ok || !res.body) throw new Error(`Media download failed (${res.status})`);
-  const chunks: Uint8Array[] = [];
+  const tooLarge = (): Error => new Error('Media download failed: file is too large');
+  const announced = Number(res.headers.get('content-length')) || 0;
+  if (announced > maxBytes) {
+    await res.body.cancel();
+    throw tooLarge();
+  }
+  // With the size known, fill one buffer: joining pieces at the end would need the memory twice.
+  let data = Buffer.allocUnsafe(announced || 64 * 1024);
   let size = 0;
   for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-    size += chunk.byteLength;
-    if (size > maxBytes) throw new Error('Media download failed: file is too large');
-    chunks.push(chunk);
+    const end = size + chunk.byteLength;
+    if (end > maxBytes) throw tooLarge();
+    if (end > data.length) {
+      const bigger = Buffer.allocUnsafe(Math.min(maxBytes, Math.max(end, data.length * 2)));
+      data.copy(bigger, 0, 0, size);
+      data = bigger;
+    }
+    data.set(chunk, size);
+    size = end;
   }
   return {
-    data: Buffer.concat(chunks),
+    data: data.subarray(0, size),
     mimeType: res.headers.get('content-type') ?? 'application/octet-stream',
   };
 }

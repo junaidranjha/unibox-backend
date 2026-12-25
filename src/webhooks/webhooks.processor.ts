@@ -20,12 +20,14 @@ import type { Env } from 'src/config/env.schema';
 import {
   QUEUE_NAMES,
   type MediaJobData,
+  type WebhookEventData,
   type WebhookJobData,
   type WebhookSource,
 } from 'src/queues/queue.constants';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
 import { explainCloudError } from 'src/whatsapp/send-error';
 import type { MetaInboundMessage, MetaWebhookPayload } from 'src/whatsapp/whatsapp.types';
+import { WebhookInboxService } from './webhook-inbox.service';
 
 /** A message from a provider, before we store it. */
 interface IncomingContent {
@@ -56,19 +58,37 @@ export class WebhookProcessor extends WorkerHost {
     private readonly storage: MediaStorageService,
     private readonly credentials: CredentialsService,
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
+    private readonly inbox: WebhookInboxService,
   ) {
     super();
   }
 
   async process(job: Job<WebhookJobData>): Promise<void> {
-    // An earlier attempt may have stored a message and then failed, so a retry finishes its work.
-    const isRetry = job.attemptsMade > 0;
-    if (job.data.kind === 'unofficial') {
-      await this.processUnofficial(job.data, isRetry);
+    if (!('eventId' in job.data)) return this.handle(job.data, job.attemptsMade > 0);
+
+    const { eventId, again } = job.data;
+    const event = await this.inbox.load(eventId);
+    if (!event) return;
+    try {
+      await this.handle(event.data, again || job.attemptsMade > 0);
+    } catch (err) {
+      if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
+        // If this fails too, the event is still due, so the next sweep queues it.
+        await this.inbox.failed(eventId, event.failures).catch(() => undefined);
+      }
+      throw err;
+    }
+    await this.inbox.done(eventId);
+  }
+
+  /** An earlier attempt may have stored a message and then failed, so a retry finishes its work. */
+  private async handle(event: WebhookEventData, isRetry: boolean): Promise<void> {
+    if (event.kind === 'unofficial') {
+      await this.processUnofficial(event, isRetry);
       return;
     }
 
-    const payload = job.data.payload as MetaWebhookPayload;
+    const payload = event.payload as MetaWebhookPayload;
     if (payload.object !== 'whatsapp_business_account') {
       this.logger.warn(`Unknown webhook object: ${(payload as { object?: string }).object}`);
       return;
@@ -80,7 +100,7 @@ export class WebhookProcessor extends WorkerHost {
         const phoneNumberId = value.metadata?.phone_number_id;
         if (!phoneNumberId) continue;
 
-        const number = await this.findNumber(phoneNumberId, cloudProviders(job.data.source));
+        const number = await this.findNumber(phoneNumberId, cloudProviders(event.source));
         if (!number) continue;
 
         for (const msg of value.messages ?? []) {

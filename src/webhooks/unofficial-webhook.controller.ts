@@ -1,4 +1,3 @@
-import { InjectQueue } from '@nestjs/bullmq';
 import {
   BadRequestException,
   Controller,
@@ -12,18 +11,17 @@ import {
   type RawBodyRequest,
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
-import { Queue } from 'bullmq';
 import type { Request } from 'express';
 import { Public } from 'src/common/decorators/public.decorator';
-import { QUEUE_NAMES, type WebhookJobData } from 'src/queues/queue.constants';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
+import { WebhookInboxService } from './webhook-inbox.service';
 
 /**
  * Inbound webhook receiver for the OpenWA (unofficial) gateway.
  *
  * OpenWA delivers events as JSON with an envelope { event, sessionId, data, ... } and signs them
  * with HMAC-SHA256(body, SECRET) in X-OpenWA-Signature: sha256=<hex>. We verify the signature,
- * enqueue the job, and let the processor translate it into our internal model. Everything is rejected
+ * save the event, and let the processor translate it into our internal model. Everything is rejected
  * while UNOFFICIAL_ENABLED is false.
  *
  * Served at /webhooks/unofficial, and at /v1/webhooks/unofficial for sessions registered before the
@@ -35,7 +33,7 @@ export class UnofficialWebhookController {
   private readonly logger = new Logger(UnofficialWebhookController.name);
 
   constructor(
-    @InjectQueue(QUEUE_NAMES.WEBHOOK) private readonly queue: Queue<WebhookJobData>,
+    private readonly inbox: WebhookInboxService,
     private readonly whatsapp: WhatsAppService,
   ) {}
 
@@ -66,7 +64,7 @@ export class UnofficialWebhookController {
       return { ok: true };
     }
 
-    await this.queue.add('unofficial-inbound', {
+    await this.inbox.accept({
       kind: 'unofficial',
       source,
       sessionId,

@@ -10,9 +10,10 @@ import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 
 /**
  * Downloads photos, voice notes and documents that customers send. A separate queue, so a slow or
- * failing download never delays messages. A failed download is retried by the queue.
+ * failing download never delays messages. A failed download is retried by the queue. Files are held in
+ * memory (up to 100 MB each), so more at a time needs a bigger server.
  */
-@Processor(QUEUE_NAMES.MEDIA, { concurrency: 4 })
+@Processor(QUEUE_NAMES.MEDIA, { concurrency: 2 })
 export class MediaProcessor extends WorkerHost {
   constructor(
     private readonly prisma: PrismaService,

@@ -12,7 +12,8 @@ export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
  */
 export type WebhookSource = 'META' | 'THREESIXTYDIALOG' | 'UNOFFICIAL' | 'UNVERIFIED';
 
-export type WebhookJobData =
+/** One provider event, as saved in WebhookEvent. */
+export type WebhookEventData =
   | {
       kind?: 'meta';
       // Absent only on jobs queued before sources were recorded.
@@ -29,6 +30,12 @@ export type WebhookJobData =
       payload: unknown;
       receivedAt: string;
     };
+
+/**
+ * Points at a saved event. `again` is true when it was queued before, so part of it may be done.
+ * Jobs queued before events were saved hold the event itself.
+ */
+export type WebhookJobData = { eventId: string; again: boolean } | WebhookEventData;
 
 /** Fetch the file of a message a customer sent. */
 export interface MediaJobData {

@@ -1,4 +1,3 @@
-import { InjectQueue } from '@nestjs/bullmq';
 import {
   BadRequestException,
   Controller,
@@ -14,12 +13,11 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiExcludeController } from '@nestjs/swagger';
-import { Queue } from 'bullmq';
 import type { Request } from 'express';
 import { Public } from 'src/common/decorators/public.decorator';
 import type { Env } from 'src/config/env.schema';
-import { QUEUE_NAMES, type WebhookJobData } from 'src/queues/queue.constants';
 import { THREESIXTY_WEBHOOK_SECRET_HEADER, WhatsAppService } from 'src/whatsapp/whatsapp.service';
+import { WebhookInboxService } from './webhook-inbox.service';
 
 /**
  * Inbound receiver for Meta and 360dialog. Served at /webhooks/whatsapp, and at /v1/webhooks/whatsapp
@@ -29,7 +27,7 @@ import { THREESIXTY_WEBHOOK_SECRET_HEADER, WhatsAppService } from 'src/whatsapp/
 @Controller({ path: 'webhooks/whatsapp', version: [VERSION_NEUTRAL, '1'] })
 export class WebhooksController {
   constructor(
-    @InjectQueue(QUEUE_NAMES.WEBHOOK) private readonly queue: Queue<WebhookJobData>,
+    private readonly inbox: WebhookInboxService,
     private readonly whatsapp: WhatsAppService,
     private readonly config: ConfigService<Env, true>,
   ) {}
@@ -49,7 +47,7 @@ export class WebhooksController {
     throw new UnauthorizedException('Verification failed');
   }
 
-  /** Inbound event. Acknowledge fast, enqueue for processing. */
+  /** Inbound event. Save it, answer, and process it later. */
   @Public()
   @Post()
   @HttpCode(200)
@@ -63,7 +61,7 @@ export class WebhooksController {
     if (!source) throw new UnauthorizedException('Invalid signature');
     if (!req.body) throw new BadRequestException('Empty payload');
 
-    await this.queue.add('inbound', {
+    await this.inbox.accept({
       kind: 'meta',
       source,
       payload: req.body,

@@ -1,6 +1,6 @@
 import { MessageStatus, WhatsAppProvider } from '@prisma/client';
 import type { Job } from 'bullmq';
-import type { WebhookJobData, WebhookSource } from 'src/queues/queue.constants';
+import type { WebhookEventData, WebhookJobData, WebhookSource } from 'src/queues/queue.constants';
 import { WebhookProcessor } from './webhooks.processor';
 
 function setup(provider: WhatsAppProvider, isActive = true) {
@@ -36,6 +36,7 @@ function setup(provider: WhatsAppProvider, isActive = true) {
   };
   const storage = { save: jest.fn().mockResolvedValue('media/c1/file') };
   const mediaQueue = { add: jest.fn() };
+  const inbox = { load: jest.fn(), done: jest.fn(), failed: jest.fn().mockResolvedValue(undefined) };
   const config = { get: jest.fn().mockReturnValue('') };
   const credentials = { decrypt: jest.fn((token: string) => token) };
   const processor = new WebhookProcessor(
@@ -48,10 +49,11 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     storage as never,
     credentials as never,
     mediaQueue as never,
+    inbox as never,
   );
-  const run = (data: Partial<WebhookJobData>, attemptsMade = 0) =>
-    processor.process({ data, attemptsMade } as Job<WebhookJobData>);
-  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, run };
+  const run = (data: object, attemptsMade = 0) =>
+    processor.process({ data, attemptsMade, opts: { attempts: 5 } } as Job<WebhookJobData>);
+  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, inbox, run };
 }
 
 const cloudJob = (source?: WebhookSource, value: object = {}) =>
@@ -74,7 +76,7 @@ const cloudJob = (source?: WebhookSource, value: object = {}) =>
         },
       ],
     },
-  }) as Partial<WebhookJobData>;
+  }) as Partial<WebhookEventData>;
 
 const gatewayJob = (event: string, data: object) =>
   ({
@@ -83,11 +85,53 @@ const gatewayJob = (event: string, data: object) =>
     sessionId: 'p1',
     event,
     payload: { event, sessionId: 'p1', data },
-  }) as Partial<WebhookJobData>;
+  }) as Partial<WebhookEventData>;
 
 const inbound = { id: 'x1', from: '1415@c.us', direction: 'incoming', type: 'text', body: 'hi' };
 
 describe('WebhookProcessor', () => {
+  describe('saved events', () => {
+    const job = { eventId: 'e1', again: false };
+
+    it('forgets an event only after handling it', async () => {
+      const { inbox, conversations, run } = setup('META');
+      inbox.load.mockResolvedValue({ data: cloudJob('META'), failures: 0 });
+      inbox.done.mockImplementation(async () =>
+        expect(conversations.recordInboundMessage).toHaveBeenCalled(),
+      );
+      await run(job);
+      expect(inbox.done).toHaveBeenCalledWith('e1');
+    });
+
+    it('does nothing for an event that was already handled', async () => {
+      const { inbox, conversations, run } = setup('META');
+      inbox.load.mockResolvedValue(null);
+      await run(job);
+      expect(conversations.upsertFromInbound).not.toHaveBeenCalled();
+    });
+
+    it('keeps a failing event, and reports it at the last attempt', async () => {
+      const { inbox, conversations, run } = setup('META');
+      inbox.load.mockResolvedValue({ data: cloudJob('META'), failures: 2 });
+      conversations.upsertFromInbound.mockRejectedValue(new Error('database is down'));
+      await expect(run(job, 3)).rejects.toThrow('database is down');
+      expect(inbox.failed).not.toHaveBeenCalled();
+      await expect(run(job, 4)).rejects.toThrow('database is down');
+      expect(inbox.failed).toHaveBeenCalledWith('e1', 2);
+      expect(inbox.done).not.toHaveBeenCalled();
+    });
+
+    it('finishes a message that an earlier try stored', async () => {
+      const { inbox, conversations, run } = setup('META');
+      inbox.load.mockResolvedValue({ data: cloudJob('META'), failures: 0 });
+      conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
+      await run(job);
+      expect(conversations.publish).not.toHaveBeenCalled(); // the provider sent it twice
+      await run({ ...job, again: true });
+      expect(conversations.publish).toHaveBeenCalled();
+    });
+  });
+
   it('keeps a message from a hidden contact when the saved token cannot be read', async () => {
     const { conversations, config, credentials, run } = setup('UNOFFICIAL');
     config.get.mockReturnValue('http://gateway/api');
