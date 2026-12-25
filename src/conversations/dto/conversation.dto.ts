@@ -50,6 +50,8 @@ export class MessageDto {
   @ApiProperty({ enum: ['INBOUND', 'OUTBOUND'] }) direction!: 'INBOUND' | 'OUTBOUND';
   @ApiProperty() type!: string;
   @ApiPropertyOptional() text?: string | null;
+  @ApiPropertyOptional({ description: 'What to show when there is no text, e.g. "Missed voice call"' })
+  label?: string | null;
   @ApiPropertyOptional() mediaUrl?: string | null;
   @ApiProperty() status!: string;
   @ApiPropertyOptional() errorMessage?: string | null;

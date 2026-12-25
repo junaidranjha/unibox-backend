@@ -22,6 +22,7 @@ import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
+import { messageLabel, previewOf, readableText } from './message-label';
 import type {
   ConversationDto,
   ListConversationsQueryDto,
@@ -315,7 +316,7 @@ export class ConversationsService {
         where: { id: params.conversationId },
         data: {
           lastMessageAt: message.createdAt,
-          lastMessagePreview: previewOf(params.type, params.text),
+          lastMessagePreview: previewOf(params.type, params.text, params.metadata),
           unreadCount: { increment: 1 },
           status: ConversationStatus.OPEN,
         },
@@ -384,7 +385,7 @@ export class ConversationsService {
         },
         data: {
           lastMessageAt: params.timestamp,
-          lastMessagePreview: previewOf(params.type, params.text),
+          lastMessagePreview: previewOf(params.type, params.text, params.metadata),
         },
       });
       return message;
@@ -499,7 +500,8 @@ export class ConversationsService {
       conversationId: m.conversationId,
       direction: m.direction,
       type: m.type,
-      text: m.text,
+      text: readableText(m.type, m.text),
+      label: messageLabel(m.type, m.metadata),
       mediaUrl: this.mediaUrls.toClientUrl(m.id, m.mediaUrl),
       status: m.status,
       errorMessage: m.errorMessage,
@@ -508,10 +510,3 @@ export class ConversationsService {
     };
   }
 }
-
-function previewOf(type: MessageType, text?: string): string {
-  if (type === MessageType.TEXT && text) return text.slice(0, 160);
-  return `[${type.toLowerCase()}]`;
-}
-
-export { previewOf };
