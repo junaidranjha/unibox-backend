@@ -1,0 +1,148 @@
+import type {
+  DownloadedMedia,
+  MediaKind,
+  SendMediaRequest,
+  SendTextRequest,
+  SendTextResponse,
+} from '../whatsapp.types';
+import { failedRequest, refusedSend, WhatsAppSendError } from '../send-error';
+
+/** Calls that Meta and 360dialog share: 360dialog passes Meta's own Cloud API through. */
+
+const SEND_TIMEOUT_MS = 20_000;
+const FILE_TIMEOUT_MS = 60_000;
+export const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+
+export interface CloudEndpoint {
+  name: string;
+  messagesUrl: string;
+  mediaUrl: string;
+  headers: Record<string, string>;
+}
+
+export function sendCloudText(endpoint: CloudEndpoint, req: SendTextRequest): Promise<SendTextResponse> {
+  return postMessage(endpoint, {
+    to: req.to,
+    type: 'text',
+    text: { preview_url: false, body: req.body },
+  });
+}
+
+export async function sendCloudMedia(
+  endpoint: CloudEndpoint,
+  req: SendMediaRequest,
+): Promise<SendTextResponse> {
+  const id = await upload(endpoint, req);
+  return postMessage(endpoint, {
+    to: req.to,
+    type: req.kind,
+    [req.kind]: {
+      id,
+      ...(req.caption && takesCaption(req.kind) ? { caption: req.caption } : {}),
+      ...(req.kind === 'document' && req.fileName ? { filename: req.fileName } : {}),
+    },
+  });
+}
+
+const takesCaption = (kind: MediaKind): boolean => kind !== 'audio';
+
+/** Nothing reaches the customer at this step, so any failure here is safe to try again. */
+async function upload(endpoint: CloudEndpoint, req: SendMediaRequest): Promise<string> {
+  const failed = (detail: string): WhatsAppSendError =>
+    new WhatsAppSendError(
+      `${endpoint.name} media upload failed: ${detail}`,
+      'The file could not be uploaded to WhatsApp.',
+      true,
+    );
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', req.mimeType);
+  form.append('file', new Blob([new Uint8Array(req.data)], { type: req.mimeType }), req.fileName ?? 'file');
+  let res: Response;
+  try {
+    res = await fetch(endpoint.mediaUrl, {
+      method: 'POST',
+      headers: endpoint.headers,
+      body: form,
+      signal: AbortSignal.timeout(FILE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw failed((err as Error).message);
+  }
+  const body = await res.text();
+  if (!res.ok) throw failed(`${res.status} ${body.slice(0, 300)}`);
+  try {
+    const { id } = JSON.parse(body) as { id?: string };
+    if (id) return id;
+  } catch {
+    /* handled below */
+  }
+  throw failed('no media id in the answer');
+}
+
+async function postMessage(
+  endpoint: CloudEndpoint,
+  message: Record<string, unknown>,
+): Promise<SendTextResponse> {
+  let res: Response;
+  let body: string;
+  try {
+    res = await fetch(endpoint.messagesUrl, {
+      method: 'POST',
+      headers: { ...endpoint.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messaging_product: 'whatsapp', ...message }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    body = await res.text();
+  } catch (err) {
+    throw failedRequest(endpoint.name, err);
+  }
+  if (!res.ok) throw refusedSend(endpoint.name, res.status, body);
+  let id: string | undefined;
+  try {
+    id = (JSON.parse(body) as { messages?: Array<{ id?: string }> }).messages?.[0]?.id;
+  } catch {
+    /* handled below */
+  }
+  if (!id) throw failedRequest(endpoint.name, new Error('accepted without a message id'));
+  return { waMessageId: id };
+}
+
+/** Fetch a file with a size limit. Follows no redirects, so our token goes nowhere unexpected. */
+export async function fetchFile(
+  url: string,
+  headers: Record<string, string>,
+  maxBytes = MAX_DOWNLOAD_BYTES,
+): Promise<DownloadedMedia> {
+  const res = await fetch(url, {
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(FILE_TIMEOUT_MS),
+  });
+  if (!res.ok || !res.body) throw new Error(`Media download failed (${res.status})`);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new Error('Media download failed: file is too large');
+    chunks.push(chunk);
+  }
+  return {
+    data: Buffer.concat(chunks),
+    mimeType: res.headers.get('content-type') ?? 'application/octet-stream',
+  };
+}
+
+/** Look up a media id. Ids come from webhooks, so check their form before putting one in a URL. */
+export async function lookUpMedia(
+  baseUrl: string,
+  mediaId: string,
+  headers: Record<string, string>,
+): Promise<{ url: URL; mimeType?: string }> {
+  if (!/^\w{1,64}$/.test(mediaId)) throw new Error('Media lookup failed: malformed media id');
+  const res = await fetch(`${baseUrl}/${mediaId}`, { headers, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`Media lookup failed (${res.status})`);
+  const { url, mime_type } = (await res.json()) as { url?: string; mime_type?: string };
+  if (!url) throw new Error('Media lookup failed: no url');
+  return { url: new URL(url), mimeType: mime_type };
+}

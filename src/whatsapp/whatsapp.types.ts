@@ -30,8 +30,8 @@ export interface MetaInboundMessage {
   text?: { body: string };
   image?: { id: string; mime_type: string; caption?: string };
   video?: { id: string; mime_type: string; caption?: string };
-  audio?: { id: string; mime_type: string };
-  document?: { id: string; mime_type: string; filename?: string };
+  audio?: { id: string; mime_type: string; voice?: boolean };
+  document?: { id: string; mime_type: string; filename?: string; caption?: string };
   location?: { latitude: number; longitude: number; name?: string; address?: string };
 }
 
@@ -43,16 +43,42 @@ export interface MetaMessageStatus {
   errors?: Array<{ code: number; title: string; message: string }>;
 }
 
-export interface SendTextRequest {
+export interface WhatsAppRoute {
   provider: 'META' | 'THREESIXTYDIALOG' | 'UNOFFICIAL';
   // Meta phone_number_id; 360dialog phone_number_id; or, for UNOFFICIAL, the OpenWA gateway session id
   // (equal to the number's synthesized phoneNumberId — one key for both send routing and inbound).
   phoneNumberId: string;
   accessToken: string; // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key
+}
+
+export interface SendTextRequest extends WhatsAppRoute {
   to: string; // E.164 without the +
   body: string;
 }
 
+export type MediaKind = 'image' | 'video' | 'audio' | 'document';
+
+export interface SendMediaRequest extends WhatsAppRoute {
+  to: string;
+  kind: MediaKind;
+  data: Buffer;
+  mimeType: string;
+  fileName?: string;
+  caption?: string;
+}
+
 export interface SendTextResponse {
   waMessageId: string;
+}
+
+export interface DownloadMediaRequest extends WhatsAppRoute {
+  /** Cloud API media id, or the WhatsApp message id for the gateway. */
+  mediaId: string;
+  /** Gateway only: the chat the message is in. */
+  chatId?: string;
+}
+
+export interface DownloadedMedia {
+  data: Buffer;
+  mimeType: string;
 }

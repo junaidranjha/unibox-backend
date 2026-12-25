@@ -52,3 +52,12 @@ export function visibleNumbersWhere(viewer: {
     ],
   };
 }
+
+/** The same rule for one number and one member. */
+export function canViewNumber(
+  viewer: { role: Role },
+  number: { isStaff: boolean; hasAssignedConversation: boolean },
+): boolean {
+  if (viewer.role === Role.OWNER || viewer.role === Role.ADMIN) return true;
+  return number.isStaff || number.hasAssignedConversation;
+}

@@ -1,45 +1,144 @@
-import { BadRequestException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
 import { MessagesService } from './messages.service';
 
 const user = { userId: 'u1', organizationId: 'org1' } as AuthenticatedUser;
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
-function setup(isActive: boolean) {
+function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
+  const number = { id: 'n1', provider: 'META', displayName: 'Shop', isActive: true, isConnected: true, ...state };
+  const stored = { id: 'm1', type: 'TEXT', text: 'hi', mediaUrl: null as string | null, fileName: null };
   const prisma = {
-    whatsAppNumber: { findUniqueOrThrow: jest.fn().mockResolvedValue({ provider: 'META', isActive }) },
+    whatsAppNumber: { findUniqueOrThrow: jest.fn().mockResolvedValue(number) },
+    message: { findFirst: jest.fn().mockResolvedValue({ id: 'm1' }) },
   };
   const conversations = {
-    loadAccessible: jest.fn().mockResolvedValue({ whatsappNumberId: 'n1', contact: { waId: '1' } }),
-    recordOutboundPlaceholder: jest.fn().mockResolvedValue({ id: 'm1' }),
-    markMessageSent: jest.fn(),
-    markMessageFailed: jest.fn(async (id: string, errorMessage: string) => ({ id, errorMessage })),
+    loadAccessible: jest
+      .fn()
+      .mockResolvedValue({ id: 'c1', organizationId: 'org1', whatsappNumberId: 'n1', contact: { waId: '1' } }),
+    recordOutboundPlaceholder: jest.fn((p: object) =>
+      Promise.resolve({ message: { ...stored, ...p, id: 'm1' }, created: true }),
+    ),
+    claimForRetry: jest.fn().mockResolvedValue(stored),
+    markMessageSent: jest.fn(async (id: string, waMessageId: string) => ({ id, status: 'SENT', waMessageId })),
+    markMessageFailed: jest.fn(async (id: string, failure: object) => ({ id, status: 'FAILED', ...failure })),
     messageToDto: jest.fn((m) => m),
+    publish: jest.fn(),
   };
-  const whatsapp = { sendText: jest.fn() };
+  const whatsapp = {
+    sendText: jest.fn().mockResolvedValue({ waMessageId: 'wa1' }),
+    sendMedia: jest.fn().mockResolvedValue({ waMessageId: 'wa1' }),
+  };
   const realtime = { emitMessageCreated: jest.fn(), emitMessageUpdated: jest.fn() };
+  const storage = {
+    save: jest.fn().mockResolvedValue('media/c1/a.png'),
+    read: jest.fn().mockResolvedValue({ data: PNG, mimeType: 'image/png' }),
+    remove: jest.fn(),
+  };
   const svc = new MessagesService(
     prisma as never,
     conversations as never,
     whatsapp as never,
     realtime as never,
+    storage as never,
   );
-  return { svc, conversations, whatsapp, realtime };
+  return { svc, prisma, conversations, whatsapp, realtime, storage };
 }
 
-describe('MessagesService.send', () => {
-  it('refuses an inactive number before storing or sending anything', async () => {
-    const { svc, conversations, whatsapp, realtime } = setup(false);
-    await expect(svc.send(user, 'c1', { text: 'hi' })).rejects.toThrow(/disabled or disconnected/);
+describe('MessagesService', () => {
+  it.each([
+    [{ isActive: false }, /turned off/],
+    [{ isConnected: false }, /not connected/],
+  ])('refuses before storing or sending anything: %j', async (state, message) => {
+    const { svc, conversations, whatsapp, realtime } = setup(state);
+    await expect(svc.send(user, 'c1', { text: 'hi' })).rejects.toThrow(message);
+    await expect(svc.retry(user, 'c1', 'm1')).rejects.toThrow(message);
     expect(conversations.recordOutboundPlaceholder).not.toHaveBeenCalled();
+    expect(conversations.claimForRetry).not.toHaveBeenCalled();
     expect(whatsapp.sendText).not.toHaveBeenCalled();
     expect(realtime.emitMessageCreated).not.toHaveBeenCalled();
   });
 
-  it('marks the message failed when the provider refuses', async () => {
-    const { svc, conversations, whatsapp } = setup(true);
-    whatsapp.sendText.mockRejectedValue(new Error('not configured'));
-    await expect(svc.send(user, 'c1', { text: 'hi' })).rejects.toBeInstanceOf(BadRequestException);
-    expect(conversations.markMessageFailed).toHaveBeenCalledWith('m1', 'not configured');
+  it('shows the message at once, then reports it sent', async () => {
+    const { svc, realtime } = setup();
+    expect(await svc.send(user, 'c1', { text: ' hi ' })).toMatchObject({ status: 'SENT' });
+    expect(realtime.emitMessageCreated).toHaveBeenCalledTimes(1);
+    expect(realtime.emitMessageUpdated).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns a failed message with the reason when the provider refuses', async () => {
+    const { svc, conversations, whatsapp } = setup();
+    whatsapp.sendText.mockRejectedValue(new WhatsAppSendError('log', 'Not on WhatsApp.', true));
+    expect(await svc.send(user, 'c1', { text: 'hi' })).toMatchObject({
+      status: 'FAILED',
+      reason: 'Not on WhatsApp.',
+      canRetry: true,
+    });
     expect(conversations.markMessageSent).not.toHaveBeenCalled();
+  });
+
+  it('does not offer another try when it is unknown whether the message was sent', async () => {
+    const { svc, conversations, whatsapp } = setup();
+    whatsapp.sendText.mockRejectedValue(new Error('socket hang up'));
+    await svc.send(user, 'c1', { text: 'hi' });
+    expect(conversations.markMessageFailed).toHaveBeenCalledWith('m1', {
+      reason: OUTCOME_UNKNOWN,
+      canRetry: false,
+    });
+  });
+
+  it('does not send a repeated request twice', async () => {
+    const { svc, conversations, whatsapp, realtime } = setup();
+    conversations.recordOutboundPlaceholder.mockResolvedValue({ message: { id: 'm1' }, created: false } as never);
+    expect(await svc.send(user, 'c1', { text: 'hi', clientId: 'abcdefgh' })).toEqual({ id: 'm1' });
+    expect(whatsapp.sendText).not.toHaveBeenCalled();
+    expect(realtime.emitMessageCreated).not.toHaveBeenCalled();
+  });
+
+  describe('retry', () => {
+    it('sends the same message again', async () => {
+      const { svc, conversations, whatsapp } = setup();
+      await svc.retry(user, 'c1', 'm1');
+      expect(whatsapp.sendText).toHaveBeenCalledTimes(1);
+      expect(conversations.recordOutboundPlaceholder).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when the message cannot be claimed', async () => {
+      const { svc, prisma, conversations, whatsapp } = setup();
+      conversations.claimForRetry.mockResolvedValue(null);
+      await expect(svc.retry(user, 'c1', 'm1')).rejects.toBeInstanceOf(ConflictException);
+      prisma.message.findFirst.mockResolvedValue(null);
+      await expect(svc.retry(user, 'c1', 'other')).rejects.toBeInstanceOf(NotFoundException);
+      expect(whatsapp.sendText).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sendMedia', () => {
+    const file = { originalname: 'a.png', mimetype: 'image/png', size: PNG.length, buffer: PNG };
+
+    it('stores and sends the file with its caption', async () => {
+      const { svc, storage, whatsapp } = setup();
+      await svc.sendMedia(user, 'c1', file, { caption: 'Look' });
+      expect(storage.save).toHaveBeenCalledWith('c1', PNG, 'image/png');
+      expect(whatsapp.sendMedia).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'image', caption: 'Look', mimeType: 'image/png' }),
+      );
+    });
+
+    it('refuses a file that is not what it claims to be', async () => {
+      const { svc, storage } = setup();
+      const fake = { ...file, buffer: Buffer.from('<html></html>') };
+      await expect(svc.sendMedia(user, 'c1', fake, {})).rejects.toThrow();
+      expect(storage.save).not.toHaveBeenCalled();
+    });
+
+    it('removes the second copy of a repeated upload', async () => {
+      const { svc, conversations, storage, whatsapp } = setup();
+      conversations.recordOutboundPlaceholder.mockResolvedValue({ message: { id: 'm1' }, created: false } as never);
+      await svc.sendMedia(user, 'c1', file, { clientId: 'abcdefgh' });
+      expect(storage.remove).toHaveBeenCalledWith('media/c1/a.png');
+      expect(whatsapp.sendMedia).not.toHaveBeenCalled();
+    });
   });
 });

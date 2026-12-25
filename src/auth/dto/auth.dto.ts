@@ -1,9 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Trim } from 'src/common/trim.decorator';
 
 export class SignupDto {
   @ApiProperty({ example: 'owner@example.com' })
-  @IsEmail()
+  @Trim()
+  @IsEmail({}, { message: 'Enter a full email address, such as name@example.com' })
   email!: string;
 
   @ApiProperty({ example: 'Str0ngPass!', minLength: 8 })
@@ -13,21 +15,25 @@ export class SignupDto {
   password!: string;
 
   @ApiProperty({ example: 'Jane Doe' })
+  @Trim()
   @IsString()
-  @MinLength(1)
-  @MaxLength(120)
+  @MinLength(1, { message: 'Enter your name' })
+  @MaxLength(120, { message: 'The name can have 120 characters at most' })
   name!: string;
 
   @ApiPropertyOptional({ example: 'Acme Inc' })
   @IsOptional()
+  @Trim()
   @IsString()
-  @MaxLength(120)
+  @MinLength(1, { message: 'Enter a workspace name' })
+  @MaxLength(120, { message: 'The workspace name can have 120 characters at most' })
   organizationName?: string;
 }
 
 export class LoginDto {
   @ApiProperty()
-  @IsEmail()
+  @Trim()
+  @IsEmail({}, { message: 'Enter a full email address, such as name@example.com' })
   email!: string;
 
   @ApiProperty()
@@ -54,10 +60,25 @@ export class AcceptInviteDto {
   password!: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
-  @MinLength(1)
-  @MaxLength(120)
+  @MinLength(1, { message: 'Enter your name' })
+  @MaxLength(120, { message: 'The name can have 120 characters at most' })
   name!: string;
+}
+
+export class InviteTokenDto {
+  @ApiProperty()
+  @IsString()
+  token!: string;
+}
+
+export class InvitePreviewDto {
+  @ApiProperty() email!: string;
+  @ApiProperty() organizationName!: string;
+  @ApiProperty() invitedByName!: string;
+  @ApiProperty({ description: 'The person already has an account and joins with its password.' })
+  hasAccount!: boolean;
 }
 
 export class AuthTokensDto {

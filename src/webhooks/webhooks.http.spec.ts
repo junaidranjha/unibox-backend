@@ -1,11 +1,11 @@
 import { getQueueToken } from '@nestjs/bullmq';
-import { VersioningType } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { createHmac } from 'node:crypto';
 import request from 'supertest';
 import type { Env } from 'src/config/env.schema';
+import { setUpHttp } from 'src/http-setup';
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import { UnofficialWebhookController } from './unofficial-webhook.controller';
@@ -36,9 +36,7 @@ describe('webhook routes over HTTP', () => {
       ],
     }).compile();
     app = module.createNestApplication<NestExpressApplication>({ rawBody: true, logger: false });
-    // Keep these two lines identical to src/main.ts: they decide the public paths.
-    app.setGlobalPrefix('api', { exclude: ['webhooks/whatsapp', 'webhooks/unofficial'] });
-    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    setUpHttp(app);
     await app.init();
   }
 
@@ -86,6 +84,14 @@ describe('webhook routes over HTTP', () => {
         'THREESIXTYDIALOG',
         'UNOFFICIAL',
       ]);
+    });
+
+    it('accepts a photo inside the event, and drops NUL characters', async () => {
+      const body = JSON.stringify({ sessionId: 's1', text: 'a\0b', file: 'x'.repeat(5_000_000) });
+      await post(`${prefix}/webhooks/unofficial`, body, {
+        'X-OpenWA-Signature': sign(GATEWAY_SECRET, body),
+      }).expect(200);
+      expect(queue.add.mock.calls[0][1].payload.text).toBe('ab');
     });
 
     it('rejects unsigned events', async () => {

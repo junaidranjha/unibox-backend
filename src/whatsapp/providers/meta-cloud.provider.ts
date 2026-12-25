@@ -3,7 +3,21 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import type { Env } from 'src/config/env.schema';
 import type { IWhatsAppProvider } from './whatsapp-provider.interface';
-import type { SendTextRequest, SendTextResponse } from '../whatsapp.types';
+import type {
+  DownloadedMedia,
+  DownloadMediaRequest,
+  SendMediaRequest,
+  SendTextRequest,
+  SendTextResponse,
+  WhatsAppRoute,
+} from '../whatsapp.types';
+import {
+  fetchFile,
+  lookUpMedia,
+  sendCloudMedia,
+  sendCloudText,
+  type CloudEndpoint,
+} from './cloud-api';
 
 /**
  * Direct Meta WhatsApp Cloud API client.
@@ -32,25 +46,35 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       return { waMessageId: `wamid.stub.${randomUUID()}` };
     }
 
-    const url = `${this.graphUrl}/${req.phoneNumberId}/messages`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${req.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        to: req.to,
-        type: 'text',
-        text: { preview_url: false, body: req.body },
-      }),
-    });
+    return sendCloudText(this.endpoint(req), req);
+  }
 
-    if (!res.ok) {
-      throw new Error(`Meta send failed (${res.status}): ${await res.text()}`);
+  async sendMedia(req: SendMediaRequest): Promise<SendTextResponse> {
+    if (this.stubMode) {
+      this.logger.debug(`[STUB] send ${req.kind} to ${req.to} via ${req.phoneNumberId}`);
+      return { waMessageId: `wamid.stub.${randomUUID()}` };
     }
-    const data = (await res.json()) as { messages: Array<{ id: string }> };
-    return { waMessageId: data.messages[0].id };
+    return sendCloudMedia(this.endpoint(req), req);
+  }
+
+  async downloadMedia(req: DownloadMediaRequest): Promise<DownloadedMedia> {
+    const headers = { Authorization: `Bearer ${req.accessToken}` };
+    const { url, mimeType } = await lookUpMedia(this.graphUrl, req.mediaId, headers);
+    // The token goes with this request, so only to Meta.
+    if (url.protocol !== 'https:' || !/(^|\.)(fbsbx|facebook|fbcdn|whatsapp)\.(com|net)$/.test(url.hostname)) {
+      throw new Error(`Media download refused: unexpected host ${url.hostname}`);
+    }
+    const file = await fetchFile(url.href, headers);
+    return { ...file, mimeType: mimeType ?? file.mimeType };
+  }
+
+  private endpoint(route: WhatsAppRoute): CloudEndpoint {
+    const base = `${this.graphUrl}/${route.phoneNumberId}`;
+    return {
+      name: 'Meta',
+      messagesUrl: `${base}/messages`,
+      mediaUrl: `${base}/media`,
+      headers: { Authorization: `Bearer ${route.accessToken}` },
+    };
   }
 }

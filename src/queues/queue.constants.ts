@@ -1,6 +1,7 @@
 export const QUEUE_NAMES = {
   WEBHOOK: 'whatsapp-webhook',
   OUTBOUND: 'whatsapp-outbound',
+  MEDIA: 'whatsapp-media',
 } as const;
 
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
@@ -28,3 +29,12 @@ export type WebhookJobData =
       payload: unknown;
       receivedAt: string;
     };
+
+/** Fetch the file of a message a customer sent. */
+export interface MediaJobData {
+  messageId: string;
+  /** Cloud API media id, or the WhatsApp message id for the gateway. */
+  mediaId: string;
+  /** Gateway only. */
+  chatId?: string;
+}

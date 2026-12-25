@@ -7,8 +7,11 @@ function setup(provider: WhatsAppProvider, isActive = true) {
   const number = { id: 'n1', organizationId: 'org1', provider, isActive, phoneNumberId: 'p1' };
   const prisma = {
     whatsAppNumber: { findUnique: jest.fn().mockResolvedValue(number) },
-    message: { count: jest.fn().mockResolvedValue(2) },
-    conversation: { findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'c1', assignment: null }) },
+    message: {
+      count: jest.fn().mockResolvedValue(2),
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
+    conversation: { findFirst: jest.fn().mockResolvedValue(null) },
     conversationAssignment: { createMany: jest.fn() },
   };
   const conversations = {
@@ -16,18 +19,23 @@ function setup(provider: WhatsAppProvider, isActive = true) {
       .fn()
       .mockResolvedValue({ conversation: { id: 'c1' }, contact: {}, created: true }),
     recordInboundMessage: jest.fn().mockResolvedValue({ message: { id: 'm1' }, created: true }),
+    recordSentElsewhere: jest.fn().mockResolvedValue({ message: { id: 'm2' }, created: true }),
+    attachMedia: jest.fn(),
     updateMessageStatus: jest.fn().mockResolvedValue(null),
-    toDto: jest.fn(() => ({ id: 'c1' })),
+    publish: jest.fn().mockResolvedValue({ id: 'c1' }),
     messageToDto: jest.fn((m) => m),
   };
   const assignments = { pickRoundRobin: jest.fn().mockResolvedValue('u1') };
   const realtime = {
-    emitConversationCreated: jest.fn(),
-    emitConversationUpdated: jest.fn(),
     emitMessageCreated: jest.fn(),
     emitMessageUpdated: jest.fn(),
   };
-  const unofficial = { handleSessionStatus: jest.fn() };
+  const unofficial = {
+    handleSessionStatus: jest.fn(),
+    isRightPhone: jest.fn().mockResolvedValue(true),
+  };
+  const storage = { save: jest.fn().mockResolvedValue('media/c1/file') };
+  const mediaQueue = { add: jest.fn() };
   const processor = new WebhookProcessor(
     prisma as never,
     conversations as never,
@@ -35,9 +43,12 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     realtime as never,
     { get: () => '' } as never,
     unofficial as never,
+    storage as never,
+    mediaQueue as never,
   );
-  const run = (data: Partial<WebhookJobData>) => processor.process({ data } as Job<WebhookJobData>);
-  return { number, prisma, conversations, assignments, realtime, unofficial, run };
+  const run = (data: Partial<WebhookJobData>, attemptsMade = 0) =>
+    processor.process({ data, attemptsMade } as Job<WebhookJobData>);
+  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, run };
 }
 
 const cloudJob = (source?: WebhookSource, value: object = {}) =>
@@ -102,10 +113,10 @@ describe('WebhookProcessor', () => {
   });
 
   it('emits and auto-assigns a new conversation', async () => {
-    const { run, prisma, realtime } = setup('META');
+    const { run, prisma, conversations, realtime } = setup('META');
     await run(cloudJob('META'));
     expect(prisma.conversationAssignment.createMany).toHaveBeenCalledTimes(1);
-    expect(realtime.emitConversationCreated).toHaveBeenCalledTimes(1);
+    expect(conversations.publish).toHaveBeenCalledWith('c1', 'created');
     expect(realtime.emitMessageCreated).toHaveBeenCalledTimes(1);
   });
 
@@ -117,7 +128,7 @@ describe('WebhookProcessor', () => {
     conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
     await run(job);
     expect(assignments.pickRoundRobin).not.toHaveBeenCalled();
-    for (const emit of Object.values(realtime)) expect(emit).not.toHaveBeenCalled();
+    for (const emit of [conversations.publish, ...Object.values(realtime)]) expect(emit).not.toHaveBeenCalled();
   });
 
   it('still assigns when a retry finds the conversation but its first message is new', async () => {
@@ -130,6 +141,41 @@ describe('WebhookProcessor', () => {
     prisma.message.count.mockResolvedValue(1);
     await run(cloudJob('META'));
     expect(assignments.pickRoundRobin).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes on a retry what the first attempt could not', async () => {
+    const { run, conversations, realtime } = setup('META');
+    conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
+    await run(cloudJob('META'), 1);
+    expect(conversations.publish).toHaveBeenCalledTimes(1);
+    expect(realtime.emitMessageCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives a late message the time it was sent, and a fresh one the time it arrived', async () => {
+    const { run, conversations } = setup('META');
+    const sentAt = (seconds: number) => ({
+      messages: [{ from: '1415', id: 'w', type: 'text', timestamp: String(seconds) }],
+    });
+    await run(cloudJob('META', sentAt(1_700_000_000)));
+    const justNow = Math.floor(Date.now() / 1000) - 5;
+    await run(cloudJob('META', sentAt(justNow)));
+    const [[late], [fresh]] = conversations.recordInboundMessage.mock.calls;
+    expect(late.timestamp).toEqual(new Date(1_700_000_000_000));
+    expect(Date.now() - fresh.timestamp.getTime()).toBeLessThan(2_000);
+  });
+
+  it('stores nothing while another phone is linked to the number', async () => {
+    const { run, conversations, unofficial } = setup('UNOFFICIAL');
+    unofficial.isRightPhone.mockResolvedValue(false);
+    await run(gatewayJob('message.received', inbound));
+    await run(gatewayJob('message.sent', { ...inbound, direction: 'outgoing', chatId: '1@c.us' }));
+    expect(conversations.upsertFromInbound).not.toHaveBeenCalled();
+  });
+
+  it('gives a reason when the gateway reports a failed delivery', async () => {
+    const { run, conversations } = setup('UNOFFICIAL');
+    await run(gatewayJob('message.ack', { id: 'x1', status: 'failed' }));
+    expect(conversations.updateMessageStatus.mock.calls[0][3]).toMatchObject({ canRetry: false });
   });
 
   it('still announces the message when auto-assignment fails', async () => {
@@ -149,7 +195,12 @@ describe('WebhookProcessor', () => {
     const { run, conversations, realtime } = setup('META');
     const job = cloudJob('META', { messages: [], statuses: [{ id: 'wamid.0', status: 'read' }] });
     await run(job);
-    expect(conversations.updateMessageStatus).toHaveBeenCalledWith('n1', 'wamid.0', MessageStatus.READ);
+    expect(conversations.updateMessageStatus).toHaveBeenCalledWith(
+      'n1',
+      'wamid.0',
+      MessageStatus.READ,
+      undefined,
+    );
     expect(realtime.emitMessageUpdated).not.toHaveBeenCalled();
     conversations.updateMessageStatus.mockResolvedValue({ conversationId: 'c1' });
     await run(job);
@@ -160,5 +211,98 @@ describe('WebhookProcessor', () => {
     const { run, number, unofficial } = setup('UNOFFICIAL');
     await run(gatewayJob('session.status', { sessionId: 'p1', status: 'ready' }));
     expect(unofficial.handleSessionStatus).toHaveBeenCalledWith(number, 'ready');
+  });
+
+  it('explains a failed delivery in plain words', async () => {
+    const { run, conversations } = setup('META');
+    await run(
+      cloudJob('META', {
+        messages: [],
+        statuses: [{ id: 'wamid.0', status: 'failed', errors: [{ code: 131047, title: 'Re-engagement' }] }],
+      }),
+    );
+    expect(conversations.updateMessageStatus.mock.calls[0][3]).toMatchObject({
+      reason: expect.stringMatching(/24 hours/),
+      canRetry: false,
+    });
+  });
+
+  describe('files', () => {
+    const photo = { ...inbound, type: 'image', chatId: '1415@c.us' };
+
+    it('stores a file that came with the event and keeps it out of the metadata', async () => {
+      const { run, conversations, storage, mediaQueue } = setup('UNOFFICIAL');
+      const media = { mimetype: 'image/png', data: Buffer.from('png').toString('base64') };
+      await run(gatewayJob('message.received', { ...photo, media }));
+      expect(storage.save).toHaveBeenCalledWith('c1', Buffer.from('png'), 'image/png', 'x1');
+      const [stored] = conversations.recordInboundMessage.mock.calls[0];
+      expect(stored.mediaUrl).toBe('media/c1/file');
+      expect(stored.metadata.data.media).toEqual({ mimetype: 'image/png' });
+      expect(mediaQueue.add).toHaveBeenCalledTimes(0);
+    });
+
+    it('fetches a missing file later, once per message', async () => {
+      const { run, mediaQueue } = setup('UNOFFICIAL');
+      await run(gatewayJob('message.received', photo));
+      expect(mediaQueue.add).toHaveBeenCalledWith(
+        'download',
+        { messageId: 'm1', mediaId: 'x1', chatId: '1415@c.us' },
+        { jobId: 'media-m1' },
+      );
+    });
+
+    it('keeps the message when its file cannot be stored', async () => {
+      const { run, conversations, storage } = setup('UNOFFICIAL');
+      storage.save.mockRejectedValue(new Error('disk full'));
+      await run(gatewayJob('message.received', { ...photo, media: { data: 'YQ==' } }));
+      expect(conversations.recordInboundMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('messages sent from the phone', () => {
+    const sent = { id: 'x2', from: '99@c.us', to: '1415@c.us', chatId: '1415@c.us', direction: 'outgoing', type: 'text', body: 'yes', timestamp: 1_700_000_000 };
+
+    it('are stored in the customer chat with their own time', async () => {
+      const { run, conversations, realtime } = setup('UNOFFICIAL');
+      await run(gatewayJob('message.sent', sent));
+      expect(conversations.upsertFromInbound.mock.calls[0][0].waId).toBe('1415');
+      expect(conversations.recordSentElsewhere).toHaveBeenCalledWith(
+        expect.objectContaining({ waMessageId: 'x2', text: 'yes', timestamp: new Date(1_700_000_000_000) }),
+      );
+      expect(conversations.recordInboundMessage).not.toHaveBeenCalled();
+      expect(realtime.emitMessageCreated).toHaveBeenCalledTimes(1);
+    });
+
+    it('are not announced twice when they are our own sends coming back', async () => {
+      const { run, conversations, realtime } = setup('UNOFFICIAL');
+      conversations.recordSentElsewhere.mockResolvedValue(null);
+      await run(gatewayJob('message.sent', sent));
+      expect(conversations.publish).not.toHaveBeenCalled();
+      expect(realtime.emitMessageCreated).not.toHaveBeenCalled();
+    });
+
+    it('do not start a chat with a hidden recipient, but are kept in an existing one', async () => {
+      const { run, prisma, conversations } = setup('UNOFFICIAL');
+      const hidden = { ...sent, chatId: '555@lid', to: '555@lid' };
+      await run(gatewayJob('message.sent', hidden));
+      expect(conversations.upsertFromInbound).not.toHaveBeenCalled();
+      prisma.conversation.findFirst.mockResolvedValue({ id: 'c1' });
+      await run(gatewayJob('message.sent', hidden));
+      expect(conversations.recordSentElsewhere).toHaveBeenCalledTimes(1);
+    });
+
+    it('get their file on a retry when the first attempt failed after storing them', async () => {
+      const { run, prisma, conversations } = setup('UNOFFICIAL');
+      conversations.recordSentElsewhere.mockResolvedValue(null);
+      prisma.message.findFirst.mockResolvedValue({ id: 'm2', sentByUserId: null });
+      await run(gatewayJob('message.sent', { ...sent, type: 'image', media: { data: 'YQ==' } }), 1);
+      expect(conversations.attachMedia).toHaveBeenCalledWith('m2', 'media/c1/file');
+    });
+
+    it('are ignored in groups', async () => {
+      const { run, conversations } = setup('UNOFFICIAL');
+      await run(gatewayJob('message.sent', { ...sent, chatId: '1@g.us' }));
+      expect(conversations.upsertFromInbound).not.toHaveBeenCalled();
+    });
   });
 });

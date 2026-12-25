@@ -13,11 +13,12 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
-import { basename, extname, resolve } from 'node:path';
+import { extname, resolve } from 'node:path';
 import { Public } from 'src/common/decorators/public.decorator';
 import type { Env } from 'src/config/env.schema';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { MediaUrlService, STORED_MEDIA_PREFIX } from './media-url.service';
+import { MediaUrlService } from './media-url.service';
+import { storedFilename } from './stored-filename';
 
 /**
  * Types a browser may render inline, by stored extension. Senders choose the extension, so
@@ -42,6 +43,7 @@ const INLINE_TYPES: Record<string, string> = {
   '.x-wav': 'audio/wav',
   '.m4a': 'audio/mp4',
   '.x-m4a': 'audio/mp4',
+  '.pdf': 'application/pdf',
 };
 
 @ApiTags('media')
@@ -71,7 +73,7 @@ export class MediaController {
 
     const message = await this.prisma.message.findUnique({
       where: { id: messageId },
-      select: { mediaUrl: true },
+      select: { mediaUrl: true, fileName: true },
     });
     const filename = storedFilename(message?.mediaUrl);
     if (!filename) throw new NotFoundException();
@@ -79,9 +81,10 @@ export class MediaController {
     const inlineType = INLINE_TYPES[extname(filename).toLowerCase()];
     await this.sendFile(res, filename, {
       'Content-Type': inlineType ?? 'application/octet-stream',
-      'Content-Disposition': inlineType
-        ? 'inline'
-        : `attachment; filename="${filename.replace(/[^\w.+-]/g, '_')}"`,
+      'Content-Disposition': disposition(
+        inlineType ? 'inline' : 'attachment',
+        message?.fileName ?? filename,
+      ),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': `private, max-age=${maxAge}`,
     });
@@ -108,10 +111,8 @@ export class MediaController {
   }
 }
 
-/** Filename of a stored media value, or null unless it names a file directly in the media dir. */
-function storedFilename(mediaUrl: string | null | undefined): string | null {
-  if (!mediaUrl?.startsWith(STORED_MEDIA_PREFIX)) return null;
-  const name = mediaUrl.slice(STORED_MEDIA_PREFIX.length);
-  if (!name || name.startsWith('.') || /[\\\0]/.test(name) || basename(name) !== name) return null;
-  return name;
+/** Header with the original name: plain letters first, then the exact name for browsers. */
+function disposition(type: 'inline' | 'attachment', name: string): string {
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+  return `${type}; filename="${name.replace(/[^\w.+-]/g, '_')}"; filename*=UTF-8''${encoded}`;
 }

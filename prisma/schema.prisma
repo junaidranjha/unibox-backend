@@ -59,6 +59,19 @@ enum ConversationStatus {
   SNOOZED
 }
 
+/// Colour a number is shown in, the same for everyone. Green, yellow and red are left out because
+/// the UI uses them for unread, notes and failures.
+enum NumberColor {
+  BLUE
+  PURPLE
+  ORANGE
+  PINK
+  CYAN
+  BROWN
+  INDIGO
+  SLATE
+}
+
 model Organization {
   id        String   @id @default(cuid())
   name      String
@@ -74,6 +87,9 @@ model Organization {
   contacts                Contact[]
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
+  notes                   ConversationNote[]
+  labels                  Label[]
+  savedReplies            SavedReply[]
 }
 
 model User {
@@ -90,6 +106,10 @@ model User {
   invitesSent             Invite[]                 @relation("InvitesSent")
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
+  notes                   ConversationNote[]
+  noteMentions            NoteMention[]
+  savedReplies            SavedReply[]
+  messagesSent            Message[]
 }
 
 model Membership {
@@ -139,7 +159,11 @@ model WhatsAppNumber {
   // UNOFFICIAL only: which gateway engine this number runs on. BAILEYS | WWEBJS (reserved, not used
   // day one). NULL = provider default (resolved by the gateway's env default, Baileys day one).
   engine         String?          @db.VarChar(32)
-  isActive       Boolean          @default(true)
+  color          NumberColor      @default(BLUE)
+  isActive       Boolean          @default(true) // switched on by an admin
+  // The link to WhatsApp itself. False while a QR number is not linked yet, or its session dropped.
+  // Sending needs both isActive and isConnected.
+  isConnected    Boolean          @default(true)
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -190,20 +214,34 @@ model Conversation {
   status             ConversationStatus @default(OPEN)
   lastMessageAt      DateTime?
   lastMessagePreview String?
+  // For the preview's sender and status. Not unique: that made simultaneous messages deadlock.
+  lastMessageId      String?
   unreadCount        Int                @default(0)
+  // First customer message still without an answer. Reading does not clear it; replying or resolving
+  // does. Derived: change it only through ConversationsService.refreshWaiting.
+  waitingSince       DateTime?
+  // Customer messages up to here count as dealt with (resolved, or old imported history).
+  handledUntil       DateTime?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
   organization   Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   whatsappNumber WhatsAppNumber          @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
   contact        Contact                 @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  messages       Message[]
+  messages       Message[]               @relation("ConversationMessages")
+  lastMessage    Message?                @relation("LastMessage", fields: [lastMessageId], references: [id], onDelete: SetNull)
   assignment     ConversationAssignment?
+  notes          ConversationNote[]
+  labels         ConversationLabel[]
 
   @@unique([whatsappNumberId, contactId])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([organizationId, lastMessageAt])
+  @@index([organizationId, waitingSince])
+  @@index([contactId])
   @@index([whatsappNumberId])
+  @@index([lastMessageId])
 }
 
 model ConversationAssignment {
@@ -230,19 +268,97 @@ model Message {
   type           MessageType      @default(TEXT)
   text           String?
   mediaUrl       String?
+  fileName       String? // original name of a document
   waMessageId    String? // provider id; unique only within a conversation, never across tenants
   status         MessageStatus    @default(PENDING)
-  errorMessage   String?
+  errorMessage   String? // shown to people, so plain words
+  // Only true when the provider certainly refused the message, so sending again cannot duplicate it.
+  canRetry       Boolean          @default(false)
+  clientId       String? // chosen by the sender's app, so a repeated request cannot send twice
   sentByUserId   String? // null for inbound
   metadata       Json?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation  Conversation   @relation("ConversationMessages", fields: [conversationId], references: [id], onDelete: Cascade)
+  lastMessageOf Conversation[] @relation("LastMessage")
+  sentBy        User?          @relation(fields: [sentByUserId], references: [id], onDelete: SetNull)
 
   @@unique([conversationId, waMessageId])
+  @@unique([conversationId, clientId])
   @@index([organizationId])
   @@index([conversationId, createdAt])
   @@index([waMessageId]) // provider status updates
+  @@index([sentByUserId])
+  @@index([text(ops: raw("gin_trgm_ops"))], type: Gin) // search; needs the pg_trgm extension
+}
+
+/// Internal to the team. Kept apart from Message on purpose: nothing that sends to WhatsApp reads
+/// this table.
+model ConversationNote {
+  id             String   @id @default(cuid())
+  organizationId String
+  conversationId String
+  authorId       String
+  text           String
+  createdAt      DateTime @default(now())
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  author       User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  mentions     NoteMention[]
+
+  @@index([organizationId])
+  @@index([conversationId, createdAt])
+}
+
+model NoteMention {
+  noteId String
+  userId String
+  seenAt DateTime?
+
+  note ConversationNote @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  user User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([noteId, userId])
+  @@index([userId, seenAt])
+}
+
+model Label {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  createdAt      DateTime @default(now())
+
+  organization  Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversations ConversationLabel[]
+
+  @@unique([organizationId, name])
+}
+
+model ConversationLabel {
+  conversationId String
+  labelId        String
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  label        Label        @relation(fields: [labelId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, labelId])
+  @@index([labelId])
+}
+
+model SavedReply {
+  id             String   @id @default(cuid())
+  organizationId String
+  title          String
+  text           String
+  createdById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
 }

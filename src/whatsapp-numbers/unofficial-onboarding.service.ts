@@ -42,14 +42,39 @@ const GATEWAY_READY = 'ready';
 const GATEWAY_QR_READY = 'qr_ready';
 /** Session states in which nothing can be sent. The rest (e.g. initializing) are transitions. */
 const GATEWAY_DOWN = new Set(['disconnected', 'failed', 'action_required', GATEWAY_QR_READY]);
+/** Already on the way to ready. */
+const GATEWAY_STARTING = new Set(['initializing', 'authenticating']);
 const HISTORY_SYNC_DELAY_MS = 45_000;
+
+/** The gateway answered with an error. Clients see a 400; `gatewayStatus` is for our own decisions. */
+class GatewayError extends BadRequestException {
+  constructor(readonly gatewayStatus: number) {
+    super('The WhatsApp connection service refused this. Try again, or use the QR code.');
+  }
+}
+
+const WRONG_PHONE: ConnectionStatusDto = {
+  status: 'disconnected',
+  connected: false,
+  qrCode: null,
+  problem: 'WRONG_PHONE',
+};
+
+type PhoneCheck = 'right' | 'wrong' | 'unknown';
+
+/** Is the phone linked to this session the one the number was added for? */
+function comparePhone(number: WhatsAppNumber, session: GatewaySession): PhoneCheck {
+  const linked = (session.phone ?? session.phoneNumber ?? '').replace(/\D/g, '');
+  if (!linked) return 'unknown';
+  return linked === number.displayPhone.replace(/\D/g, '') ? 'right' : 'wrong';
+}
 
 /**
  * Unofficial (OpenWA gateway) onboarding — the QR / pairing-code link flow.
  *
  * Unlike Meta/360dialog there is no phone_number_id, WABA, or access token to collect. A number is
  * created, a gateway session is started, and the customer links it by scanning a QR (or entering a
- * pairing code) in WhatsApp → Linked Devices. The number becomes active on `ready`, seen either by the
+ * pairing code) in WhatsApp → Linked Devices. The number counts as connected on `ready`, seen either by the
  * UI polling getConnectionStatus or by the gateway's session.status webhook (handleSessionStatus).
  *
  * Off unless UNOFFICIAL_ENABLED is true. Disconnect and delete keep working either way.
@@ -68,6 +93,10 @@ export class UnofficialOnboardingService {
   private readonly stubPolls = new Map<string, number>();
   /** Numbers whose history sync this process already scheduled, so a flapping session syncs once. */
   private readonly historyScheduled = new Set<string>();
+  /** Sessions dropped because another phone was linked. Never used again, even if unlinking failed. */
+  private readonly rejectedSessions = new Set<string>();
+  /** Reconnects in progress, so two people pressing the button do not create two sessions. */
+  private readonly reconnecting = new Map<string, Promise<ConnectionStatusDto>>();
 
   constructor(
     private readonly config: ConfigService<Env, true>,
@@ -98,25 +127,8 @@ export class UnofficialOnboardingService {
       );
     }
 
-    // Session name: alphanumeric + hyphens, matching the gateway's CreateSessionDto constraint.
-    const name = `uw-${randomUUID().replace(/-/g, '')}`;
-
-    let sessionId: string;
-    if (this.stubMode) {
-      sessionId = `stub-${name}`;
-      this.logger.warn(`[STUB] created fake session ${sessionId} (no real gateway)`);
-    } else {
-      const session = await this.gatewayFetch<GatewaySession>('POST', '/sessions', { name });
-      sessionId = session.id;
-      // Start linking so the engine produces a QR. Tolerate a gateway that already auto-started.
-      try {
-        await this.gatewayFetch<GatewaySession>('POST', `/sessions/${sessionId}/start`);
-      } catch (err) {
-        this.logger.warn(`Session ${sessionId} start returned an error (continuing): ${(err as Error).message}`);
-      }
-      // Tell the gateway where to deliver inbound events for this session.
-      await this.registerWebhook(sessionId);
-    }
+    await this.numbers.assertPhoneIsNew(params.organizationId, params.displayPhone);
+    const sessionId = await this.createSession();
 
     // phoneNumberId == gateway session id: one key for send routing and inbound webhook lookup.
     return this.numbers.create(params.organizationId, {
@@ -128,16 +140,112 @@ export class UnofficialOnboardingService {
       displayName: params.displayName,
       accessToken: this.stubMode ? 'stub' : apiKey,
       engine: params.engine ?? null,
-      isActive: false,
+      isConnected: false,
     });
+  }
+
+  /** Create and start a gateway session, and tell the gateway where to send its events. */
+  private async createSession(): Promise<string> {
+    // Session name: alphanumeric + hyphens, matching the gateway's CreateSessionDto constraint.
+    const name = `uw-${randomUUID().replace(/-/g, '')}`;
+    if (this.stubMode) {
+      this.logger.warn(`[STUB] created fake session stub-${name} (no real gateway)`);
+      return `stub-${name}`;
+    }
+    const { id } = await this.gatewayFetch<GatewaySession>('POST', '/sessions', { name });
+    // Start linking so the engine produces a QR. Tolerate a gateway that already auto-started.
+    try {
+      await this.gatewayFetch<GatewaySession>('POST', `/sessions/${id}/start`);
+    } catch (err) {
+      this.logger.warn(`Session ${id} start returned an error (continuing): ${(err as Error).message}`);
+    }
+    try {
+      await this.registerWebhook(id);
+    } catch (err) {
+      // Without it the number would look connected but never receive a message.
+      this.logger.error(`Webhook for session ${id} not registered: ${(err as Error).message}`);
+      await this.logoutSession(id);
+      throw new ServiceUnavailableException('Could not prepare the connection. Try again.');
+    }
+    return id;
+  }
+
+  /**
+   * Link an existing number again. The number keeps its row, and so its chats, staff and colour. The
+   * gateway may reconnect by itself with its saved login; otherwise it offers a new QR code. Only the
+   * number's own phone is accepted (see reconcileReady), so chats of two phones cannot mix.
+   */
+  async reconnect(organizationId: string, numberId: string): Promise<ConnectionStatusDto> {
+    this.assertEnabled();
+    const number = await this.getUnofficial(organizationId, numberId);
+    let running = this.reconnecting.get(numberId);
+    if (!running) {
+      running = this.startReconnect(number).finally(() => this.reconnecting.delete(numberId));
+      this.reconnecting.set(numberId, running);
+    }
+    return running;
+  }
+
+  private async startReconnect(number: WhatsAppNumber): Promise<ConnectionStatusDto> {
+    const { organizationId, id: numberId, externalId: sessionId } = number;
+    this.historyScheduled.delete(numberId); // import what was missed while it was down
+    if (this.stubMode) {
+      this.stubPolls.delete(numberId);
+      await this.numbers.setConnected(organizationId, numberId, false);
+      return { status: 'initializing', connected: false, qrCode: null };
+    }
+
+    if (!sessionId) return this.startNewSession(number);
+    let session: GatewaySession;
+    try {
+      session = await this.gatewayFetch<GatewaySession>('GET', `/sessions/${sessionId}`);
+    } catch (err) {
+      if (!(err instanceof GatewayError) || err.gatewayStatus !== 404) throw err;
+      return this.startNewSession(number);
+    }
+
+    const current = await this.getConnectionStatus(organizationId, numberId);
+    if (current.problem === 'WRONG_PHONE') return this.startNewSession(number);
+    if (current.connected || session.status === GATEWAY_QR_READY) return current;
+    if (!GATEWAY_STARTING.has(session.status)) {
+      try {
+        await this.gatewayFetch<GatewaySession>('POST', `/sessions/${sessionId}/start`);
+      } catch (err) {
+        // 400: already starting. 409: still cleaning up after a logout; the person can try again.
+        if (!(err instanceof GatewayError) || err.gatewayStatus !== 400) {
+          if (err instanceof GatewayError && err.gatewayStatus === 409) {
+            throw new ServiceUnavailableException('Still disconnecting. Try again in a few seconds.');
+          }
+          throw err;
+        }
+      }
+    }
+    return { status: 'initializing', connected: false, qrCode: null };
+  }
+
+  private async startNewSession(number: WhatsAppNumber): Promise<ConnectionStatusDto> {
+    const sessionId = await this.createSession();
+    await this.numbers.replaceSession(number.organizationId, number.id, {
+      sessionId,
+      accessToken: this.config.get('UNOFFICIAL_GATEWAY_API_KEY', { infer: true }),
+    });
+    return { status: 'initializing', connected: false, qrCode: null };
   }
 
   async getConnectionStatus(organizationId: string, numberId: string): Promise<ConnectionStatusDto> {
     this.assertEnabled();
-    const { sessionId, isActive } = await this.resolveSession(organizationId, numberId);
+    const number = await this.getUnofficial(organizationId, numberId);
+    const { externalId: sessionId, isConnected } = number;
+    // The session was dropped because of the wrong phone (see rejectPhone).
+    if (!sessionId) return WRONG_PHONE;
 
     if (this.stubMode) {
-      return this.stubConnectionStatus(organizationId, numberId, sessionId, isActive);
+      return this.stubConnectionStatus(organizationId, numberId, sessionId, isConnected);
+    }
+
+    if (this.rejectedSessions.has(sessionId)) {
+      await this.rejectPhone(number); // unlinking it failed before
+      return WRONG_PHONE;
     }
 
     const session = await this.gatewayFetch<GatewaySession>('GET', `/sessions/${sessionId}`);
@@ -153,12 +261,15 @@ export class UnofficialOnboardingService {
       }
     }
 
-    let connected = false;
-    if (session.status === GATEWAY_READY) {
-      connected = await this.reconcileReady(organizationId, numberId, session, isActive);
+    if (session.status !== GATEWAY_READY) return { status: session.status, connected: false, qrCode };
+    switch (await this.reconcileReady(number, session)) {
+      case 'right':
+        return { status: session.status, connected: true, qrCode };
+      case 'wrong':
+        return WRONG_PHONE;
+      default: // linked, but WhatsApp has not told the gateway which phone it is yet
+        return { status: 'authenticating', connected: false, qrCode };
     }
-
-    return { status: session.status, connected, qrCode };
   }
 
   async requestPairingCode(
@@ -167,10 +278,11 @@ export class UnofficialOnboardingService {
     phoneNumber: string,
   ): Promise<UnofficialPairingCodeResponseDto> {
     this.assertEnabled();
-    const { sessionId } = await this.resolveSession(organizationId, numberId);
+    const { externalId: sessionId } = await this.getUnofficial(organizationId, numberId);
     if (this.stubMode) {
       return { pairingCode: 'STUB1234', status: 'qr_ready' };
     }
+    if (!sessionId) throw new BadRequestException('Start connecting the number again first');
     const res = await this.gatewayFetch<GatewayPairingCode>(
       'POST',
       `/sessions/${sessionId}/pairing-code`,
@@ -180,14 +292,14 @@ export class UnofficialOnboardingService {
   }
 
   async disconnect(organizationId: string, numberId: string): Promise<WhatsAppNumberDto> {
-    const { sessionId } = await this.resolveSession(organizationId, numberId);
+    const { externalId: sessionId } = await this.getUnofficial(organizationId, numberId);
     if (this.stubMode) {
       this.stubPolls.delete(numberId);
-    } else {
+    } else if (sessionId) {
       await this.logoutSession(sessionId);
     }
     this.historyScheduled.delete(numberId); // a later re-link imports history again
-    return this.numbers.update(organizationId, numberId, { isActive: false });
+    return this.numbers.setConnected(organizationId, numberId, false);
   }
 
   /** Best effort: unlink the device before its number is deleted. Never blocks the deletion. */
@@ -197,12 +309,57 @@ export class UnofficialOnboardingService {
     await this.logoutSession(number.externalId);
   }
 
-  private async logoutSession(sessionId: string): Promise<void> {
+  /** Returns false when the phone may still be linked. */
+  private async logoutSession(sessionId: string): Promise<boolean> {
     try {
       await this.gatewayFetch<GatewaySession>('POST', `/sessions/${sessionId}/logout`);
+      return true;
     } catch (err) {
       // Logging out a session that is already gone is not an error worth failing the request over.
       this.logger.warn(`Logout of session ${sessionId} failed (continuing): ${(err as Error).message}`);
+      return err instanceof GatewayError && err.gatewayStatus === 404;
+    }
+  }
+
+  /**
+   * Whether messages of this number's session may be stored. While the number counts as connected
+   * its phone has been checked. Otherwise the session is asked, because a message can arrive before
+   * its "ready" event was handled. Throws when that is not possible, so the queue tries again.
+   */
+  async isRightPhone(number: WhatsAppNumber): Promise<boolean> {
+    if (this.rejectedSessions.has(number.phoneNumberId)) return false;
+    if (number.isConnected || this.stubMode) return true;
+    if (!this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true })) return true;
+
+    let session: GatewaySession;
+    try {
+      session = await this.gatewayFetch<GatewaySession>('GET', `/sessions/${number.phoneNumberId}`);
+    } catch (err) {
+      // The session is gone, so this is a late message from the time it was connected.
+      if (err instanceof GatewayError && err.gatewayStatus === 404) return true;
+      throw err;
+    }
+    const phone = comparePhone(number, session);
+    if (phone === 'wrong') await this.rejectPhone(number);
+    else if (phone === 'unknown' && !GATEWAY_DOWN.has(session.status)) {
+      throw new Error(`Session of number ${number.id} does not report its phone yet`);
+    }
+    return phone !== 'wrong';
+  }
+
+  /**
+   * Another phone than this number's was linked. Unlink it at once and forget the session, so that
+   * messages of that phone still on their way match no number. `externalId` null means this happened.
+   */
+  private async rejectPhone(number: WhatsAppNumber): Promise<void> {
+    const sessionId = number.phoneNumberId;
+    this.logger.warn(`Number ${number.id}: a different phone was linked, unlinking it`);
+    this.rejectedSessions.add(sessionId);
+    if (await this.logoutSession(sessionId)) {
+      await this.numbers.dropSession(number.organizationId, number.id, sessionId);
+    } else if (number.isConnected) {
+      // Keep the session id: the next check tries to unlink the phone again.
+      await this.numbers.setConnected(number.organizationId, number.id, false);
     }
   }
 
@@ -221,29 +378,32 @@ export class UnofficialOnboardingService {
     } catch (err) {
       // We cannot check the phone, so let the queue retry rather than activate blindly.
       if (eventStatus === GATEWAY_READY) throw err;
-      await this.deactivate(number, eventStatus);
+      await this.markDisconnected(number, eventStatus);
       return;
     }
 
     if (session.status === GATEWAY_READY) {
-      await this.reconcileReady(number.organizationId, number.id, session, number.isActive);
+      // The queue tries again, by which time the phone is usually known.
+      if ((await this.reconcileReady(number, session)) === 'unknown') {
+        throw new Error(`Session of number ${number.id} does not report its phone yet`);
+      }
     } else if (GATEWAY_DOWN.has(session.status) || eventStatus !== GATEWAY_READY) {
-      await this.deactivate(number, session.status);
+      await this.markDisconnected(number, session.status);
     }
   }
 
-  private async deactivate(number: WhatsAppNumber, status: string): Promise<void> {
-    if (!number.isActive) return;
-    this.logger.warn(`Number ${number.id} session is ${status} — marking inactive`);
-    await this.numbers.update(number.organizationId, number.id, { isActive: false });
+  private async markDisconnected(number: WhatsAppNumber, status: string): Promise<void> {
+    if (!number.isConnected) return;
+    this.logger.warn(`Number ${number.id} session is ${status} — marking not connected`);
+    await this.numbers.setConnected(number.organizationId, number.id, false);
   }
 
-  /** Dev stub: serve a placeholder QR for a few polls, then report ready and activate the number. */
+  /** Dev stub: serve a placeholder QR for a few polls, then report ready and connect the number. */
   private async stubConnectionStatus(
     organizationId: string,
     numberId: string,
     sessionId: string,
-    isActive: boolean,
+    isConnected: boolean,
   ): Promise<ConnectionStatusDto> {
     const polls = (this.stubPolls.get(numberId) ?? 0) + 1;
     this.stubPolls.set(numberId, polls);
@@ -253,34 +413,23 @@ export class UnofficialOnboardingService {
       return { status: 'qr_ready', connected: false, qrCode: buildStubQr(`${sessionId}:${polls}`) };
     }
 
-    if (!isActive) await this.numbers.update(organizationId, numberId, { isActive: true });
+    if (!isConnected) await this.numbers.setConnected(organizationId, numberId, true);
     this.stubPolls.delete(numberId);
     return { status: 'ready', connected: true, qrCode: null };
   }
 
-  /** Activate on ready, reconciling the WhatsApp-reported phone against displayPhone. */
-  private async reconcileReady(
-    organizationId: string,
-    numberId: string,
-    session: GatewaySession,
-    alreadyActive: boolean,
-  ): Promise<boolean> {
-    const reported = (session.phone ?? session.phoneNumber ?? '').replace(/\D/g, '');
-    const expected = (await this.numbers.getEntity(organizationId, numberId)).displayPhone.replace(/\D/g, '');
-
-    if (reported && expected && reported !== expected) {
-      this.logger.warn(
-        `Number ${numberId} linked phone ${reported} does not match expected ${expected} — leaving inactive`,
-      );
-      if (alreadyActive) await this.numbers.update(organizationId, numberId, { isActive: false });
-      return false;
+  /** The session is linked: count the number as connected only if it is the right phone. */
+  private async reconcileReady(number: WhatsAppNumber, session: GatewaySession): Promise<PhoneCheck> {
+    const rejected = this.rejectedSessions.has(number.phoneNumberId);
+    const phone = rejected ? 'wrong' : comparePhone(number, session);
+    if (phone === 'wrong') {
+      await this.rejectPhone(number);
+    } else if (phone === 'right' && !number.isConnected) {
+      await this.numbers.setConnected(number.organizationId, number.id, true);
+      this.scheduleHistorySync(number.organizationId, number.id);
     }
-
-    if (!alreadyActive) {
-      await this.numbers.update(organizationId, numberId, { isActive: true });
-      this.scheduleHistorySync(organizationId, numberId);
-    }
-    return true;
+    // An already connected number was checked before, so a missing phone changes nothing.
+    return phone === 'unknown' && number.isConnected ? 'right' : phone;
   }
 
   /**
@@ -291,23 +440,20 @@ export class UnofficialOnboardingService {
     if (this.historyScheduled.has(numberId)) return;
     this.historyScheduled.add(numberId);
     setTimeout(
-      () => this.historySync.syncInBackground(organizationId, numberId),
+      () =>
+        this.historySync
+          .syncInBackground(organizationId, numberId)
+          .catch((err) => this.logger.warn(`No history for ${numberId}: ${(err as Error).message}`)),
       HISTORY_SYNC_DELAY_MS,
     ).unref();
   }
 
-  private async resolveSession(
-    organizationId: string,
-    numberId: string,
-  ): Promise<{ sessionId: string; isActive: boolean }> {
+  private async getUnofficial(organizationId: string, numberId: string): Promise<WhatsAppNumber> {
     const number = await this.numbers.getEntity(organizationId, numberId);
     if (number.provider !== WhatsAppProvider.UNOFFICIAL) {
-      throw new BadRequestException('Not an unofficial number');
+      throw new BadRequestException('This number is not connected with a QR code');
     }
-    if (!number.externalId) {
-      throw new BadRequestException('Number has no gateway session');
-    }
-    return { sessionId: number.externalId, isActive: number.isActive };
+    return number;
   }
 
   private assertEnabled(): void {
@@ -344,14 +490,8 @@ export class UnofficialOnboardingService {
       retryCount: 3,
     };
     if (secret) body.secret = secret;
-    try {
-      await this.gatewayFetch<unknown>('POST', `/sessions/${sessionId}/webhooks`, body);
-      this.logger.log(`Registered inbound webhook for session ${sessionId} -> ${url}`);
-    } catch (err) {
-      this.logger.error(
-        `Failed to register webhook for session ${sessionId}: ${(err as Error).message}`,
-      );
-    }
+    await this.gatewayFetch<unknown>('POST', `/sessions/${sessionId}/webhooks`, body);
+    this.logger.log(`Registered inbound webhook for session ${sessionId} -> ${url}`);
   }
 
   private async gatewayFetch<T>(
@@ -378,7 +518,7 @@ export class UnofficialOnboardingService {
     if (!res.ok) {
       const text = await res.text();
       this.logger.error(`Gateway ${method} ${path} failed: ${res.status} ${text}`);
-      throw new BadRequestException(`Gateway request failed (${res.status})`);
+      throw new GatewayError(res.status);
     }
     return (await res.json()) as T;
   }

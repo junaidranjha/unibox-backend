@@ -7,7 +7,6 @@ import {
 import { Role, type Conversation } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
-import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { ConversationDto } from 'src/conversations/dto/conversation.dto';
 
@@ -16,7 +15,6 @@ export class AssignmentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly conversations: ConversationsService,
-    private readonly realtime: RealtimeGateway,
   ) {}
 
   async assign(
@@ -32,7 +30,7 @@ export class AssignmentsService {
         throw new ForbiddenException('Agents can only claim conversations for themselves');
       }
       await this.claim(actor, conv);
-      return this.publish(actor, conv);
+      return this.conversations.publish(conv.id);
     }
 
     const userId =
@@ -54,7 +52,7 @@ export class AssignmentsService {
       },
       update: { userId, assignedById: actor.userId, assignedAt: new Date() },
     });
-    return this.publish(actor, conv);
+    return this.conversations.publish(conv.id);
   }
 
   async unassign(actor: AuthenticatedUser, conversationId: string): Promise<ConversationDto> {
@@ -68,7 +66,8 @@ export class AssignmentsService {
     } else {
       await this.prisma.conversationAssignment.deleteMany({ where: { conversationId } });
     }
-    return this.publish(actor, conv);
+    // No access check on purpose: an agent who releases a chat may lose sight of it, still a success.
+    return this.conversations.publish(conv.id);
   }
 
   /**
@@ -114,20 +113,6 @@ export class AssignmentsService {
     if (reclaimed.count === 0) {
       throw new ForbiddenException('Conversation is already assigned to someone else');
     }
-  }
-
-  /**
-   * Broadcast and return the conversation after a committed change. Deliberately skips the
-   * actor's access check: an agent can lose access by unassigning, which is still a success.
-   */
-  private async publish(actor: AuthenticatedUser, conv: Conversation): Promise<ConversationDto> {
-    const updated = await this.prisma.conversation.findUniqueOrThrow({
-      where: { id: conv.id },
-      include: { contact: true, assignment: { include: { user: true } } },
-    });
-    const dto = this.conversations.toDto(updated, updated.contact, updated.assignment);
-    this.realtime.emitConversationUpdated(actor.organizationId, conv.whatsappNumberId, dto);
-    return dto;
   }
 
   /**

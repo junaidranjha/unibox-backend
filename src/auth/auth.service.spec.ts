@@ -1,4 +1,9 @@
-import { BadRequestException, ConflictException, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
@@ -91,10 +96,34 @@ describe('AuthService', () => {
     });
 
     it('rejects duplicate email', async () => {
-      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u1' } as any);
+      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u1', memberships: [{ id: 'm1' }] } as any);
       await expect(
         service.signup({ email: 'a@b.c', password: 'password1', name: 'A' }),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('lets someone without a workspace start one, but only with their own password', async () => {
+      const removed = {
+        id: 'u1',
+        email: 'a@b.c',
+        name: 'A',
+        passwordHash: await argon2.hash('password1'),
+        memberships: [],
+      };
+      prisma.user.findUnique.mockResolvedValue(removed as any);
+      prisma.organization.findUnique.mockResolvedValue(null);
+      prisma.organization.create.mockResolvedValue({ id: 'o9', name: 'New' } as any);
+      prisma.membership.create.mockResolvedValue({ id: 'm9', organizationId: 'o9', role: Role.OWNER } as any);
+      const dto = { email: 'a@b.c', name: 'A', organizationName: 'New' };
+
+      await expect(service.signup({ ...dto, password: 'not-theirs' })).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.organization.create).not.toHaveBeenCalled();
+
+      const result = await service.signup({ ...dto, password: 'password1' });
+      expect(result.user).toMatchObject({ id: 'u1', organizationId: 'o9' });
+      expect(prisma.user.create).not.toHaveBeenCalled();
     });
   });
 
@@ -110,6 +139,20 @@ describe('AuthService', () => {
         UnauthorizedException,
       );
     });
+  });
+
+  it('tells a removed person why they cannot sign in, but only with the right password', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'u1',
+      passwordHash: await argon2.hash('right'),
+      memberships: [],
+    } as any);
+    await expect(service.login({ email: 'a@b.c', password: 'right' })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(service.login({ email: 'a@b.c', password: 'wrong' })).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
   });
 
   describe('logout', () => {
@@ -133,6 +176,7 @@ describe('AuthService', () => {
       status: InviteStatus.PENDING as InviteStatus,
       expiresAt: new Date(Date.now() + 60_000),
       organization: { name: 'Second Org' },
+      invitedBy: { name: 'Olivia' },
     };
     const existingUser = async (password: string) => ({
       id: 'u1',
@@ -211,6 +255,28 @@ describe('AuthService', () => {
         where: { id: 'i1', status: InviteStatus.PENDING },
         data: { status: InviteStatus.ACCEPTED, acceptedAt: expect.any(Date) },
       });
+    });
+
+    it('cancels other open invites of the same person', async () => {
+      prisma.user.findUnique.mockResolvedValue(await existingUser(dto.password));
+      await service.acceptInvite(dto);
+      expect(prisma.invite.updateMany).toHaveBeenLastCalledWith({
+        where: { organizationId: 'o2', email: 'a@b.c', status: InviteStatus.PENDING },
+        data: { status: InviteStatus.REVOKED },
+      });
+    });
+
+    it('shows what an open invite is for, and refuses a cancelled one', async () => {
+      prisma.user.findUnique.mockResolvedValue({ id: 'u1' } as any);
+      expect(await service.previewInvite('invite-token')).toEqual({
+        email: 'a@b.c',
+        organizationName: 'Second Org',
+        invitedByName: 'Olivia',
+        hasAccount: true,
+      });
+      prisma.invite.findUnique.mockResolvedValue({ ...invite, status: InviteStatus.REVOKED });
+      await expect(service.previewInvite('invite-token')).rejects.toThrow(/cancelled/);
+      await expect(service.acceptInvite(dto)).rejects.toThrow(/cancelled/);
     });
 
     it('refuses an invite that was already used', async () => {

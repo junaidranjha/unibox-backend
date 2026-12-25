@@ -1,6 +1,18 @@
+import { applyDecorators } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { WhatsAppProvider } from '@prisma/client';
-import { IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { NumberColor, WhatsAppProvider } from '@prisma/client';
+import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsEnum,
+  IsIn,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
+import { Trim } from 'src/common/trim.decorator';
 
 export class WhatsAppNumberDto {
   @ApiProperty() id!: string;
@@ -9,21 +21,41 @@ export class WhatsAppNumberDto {
   @ApiProperty({ nullable: true, type: String }) wabaId!: string | null;
   @ApiProperty() displayPhone!: string;
   @ApiProperty() displayName!: string;
-  @ApiProperty() isActive!: boolean;
+  @ApiProperty({ enum: NumberColor }) color!: NumberColor;
+  @ApiProperty({ description: 'Switched on by an admin' }) isActive!: boolean;
+  @ApiProperty({ description: 'Linked to WhatsApp. Sending needs isActive and isConnected' })
+  isConnected!: boolean;
   @ApiProperty() createdAt!: Date;
   @ApiProperty({ type: [String] }) assignedUserIds!: string[];
 }
 
+/**
+ * A phone number with its country code, stored as "+" and digits. Without the code it can never
+ * match the phone that WhatsApp reports, so the number could not be connected.
+ */
+const InternationalPhone = (): PropertyDecorator =>
+  applyDecorators(
+    Transform(({ value }: { value: unknown }) =>
+      typeof value === 'string'
+        ? value.replace(/[\s().-]/g, '').replace(/^(00|\+)?(?=\d)/, '+')
+        : value,
+    ),
+    Matches(/^\+[1-9]\d{7,14}$/, {
+      message: 'Enter the phone number with its country code, such as +92 300 1234567',
+    }),
+  );
+
 export class CreateWhatsAppNumberDto {
-  @ApiProperty() @IsString() @MinLength(1) phoneNumberId!: string;
-  @ApiProperty() @IsString() @MinLength(1) wabaId!: string;
-  @ApiProperty() @IsString() @MinLength(1) displayPhone!: string;
-  @ApiProperty() @IsString() @MinLength(1) @MaxLength(120) displayName!: string;
-  @ApiProperty() @IsString() @MinLength(1) accessToken!: string;
+  @ApiProperty() @Trim() @IsString() @MinLength(1) phoneNumberId!: string;
+  @ApiProperty() @Trim() @IsString() @MinLength(1) wabaId!: string;
+  @ApiProperty() @InternationalPhone() displayPhone!: string;
+  @ApiProperty() @Trim() @IsString() @MinLength(1) @MaxLength(120) displayName!: string;
+  @ApiProperty() @Trim() @IsString() @MinLength(1) accessToken!: string;
 }
 
 export class UpdateWhatsAppNumberDto {
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) displayName?: string;
+  @ApiPropertyOptional() @IsOptional() @Trim() @IsString() @MinLength(1) @MaxLength(120) displayName?: string;
+  @ApiPropertyOptional({ enum: NumberColor }) @IsOptional() @IsEnum(NumberColor) color?: NumberColor;
   @ApiPropertyOptional() @IsOptional() @IsString() accessToken?: string;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() isActive?: boolean;
 }
@@ -49,14 +81,14 @@ export class ThreeSixtyConnectDto {
  *  is linked by scanning a QR (or entering a pairing code) in WhatsApp → Linked Devices. */
 export class UnofficialConnectDto {
   @ApiProperty({ example: 'Personal' })
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(120)
   displayName!: string;
 
   @ApiProperty({ description: 'Phone in E.164, e.g. +14155551234', example: '+14155551234' })
-  @IsString()
-  @MinLength(1)
+  @InternationalPhone()
   displayPhone!: string;
 
   @ApiPropertyOptional({
@@ -75,6 +107,12 @@ export class ConnectionStatusDto {
 
   @ApiProperty({ description: 'True once the session reached ready and the number is active.' })
   connected!: boolean;
+
+  @ApiPropertyOptional({
+    description: 'WRONG_PHONE: a phone other than this number was linked, so it was not accepted.',
+    enum: ['WRONG_PHONE'],
+  })
+  problem?: 'WRONG_PHONE';
 
   @ApiPropertyOptional({
     description: 'QR payload to render (present while status is qr_ready). Render as a QR image on the client.',

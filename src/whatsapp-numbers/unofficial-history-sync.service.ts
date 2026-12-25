@@ -1,12 +1,14 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MessageDirection, MessageType, Prisma, WhatsAppProvider } from '@prisma/client';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
-import { PrismaService } from 'src/prisma/prisma.service';
+import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 /** A chat as returned by GET /api/sessions/{sid}/chats (ChatSummaryDto). */
@@ -44,16 +46,6 @@ const MEDIA_TYPES = new Set<MessageType>([
   MessageType.AUDIO,
   MessageType.DOCUMENT,
 ]);
-const MEDIA_EXT: Record<string, string> = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'video/mp4': 'mp4',
-  'audio/ogg': 'ogg',
-  'audio/mpeg': 'mp3',
-  'application/pdf': 'pdf',
-};
 
 /**
  * Backfills a connected unofficial number's previous chats into Unibox by actively fetching each
@@ -69,13 +61,18 @@ export class UnofficialHistorySyncService {
     private readonly config: ConfigService<Env, true>,
     private readonly numbers: WhatsAppNumbersService,
     private readonly conversations: ConversationsService,
-    private readonly prisma: PrismaService,
+    private readonly storage: MediaStorageService,
   ) {}
 
-  /** Fire-and-forget: throws only when QR numbers are turned off; sync errors are logged. */
-  syncInBackground(organizationId: string, numberId: string): void {
+  /** Import in the background. Throws when it cannot start; later errors are only logged. */
+  async syncInBackground(organizationId: string, numberId: string): Promise<void> {
     if (!this.config.get('UNOFFICIAL_ENABLED', { infer: true })) {
       throw new ServiceUnavailableException('QR-linked numbers are turned off on this server');
+    }
+    // Connected also means that the linked phone is the right one. Never import another phone's chats.
+    const number = await this.numbers.getEntity(organizationId, numberId);
+    if (number.provider !== WhatsAppProvider.UNOFFICIAL || !number.isConnected) {
+      throw new BadRequestException('Connect this number first, then add its older chats.');
     }
     void this.sync(organizationId, numberId).catch((err) =>
       this.logger.error(`History sync for ${numberId} failed: ${(err as Error).message}`),
@@ -103,7 +100,11 @@ export class UnofficialHistorySyncService {
     numberId: string,
   ): Promise<{ imported: number; scanned: number; chats: number }> {
     const number = await this.numbers.getEntity(organizationId, numberId);
-    if (number.provider !== WhatsAppProvider.UNOFFICIAL || !number.externalId) {
+    if (
+      number.provider !== WhatsAppProvider.UNOFFICIAL ||
+      !number.externalId ||
+      !number.isConnected
+    ) {
       throw new Error('Number is not a connected unofficial session');
     }
     const sessionId = number.externalId;
@@ -152,6 +153,7 @@ export class UnofficialHistorySyncService {
         ? await this.fetchMediaMap(sessionId, apiKey, chat.id)
         : new Map<string, { mimetype?: string; data?: string }>();
 
+      const before = imported;
       for (const msg of history) {
         scanned++;
         const waMessageId = msg.id;
@@ -175,6 +177,7 @@ export class UnofficialHistorySyncService {
         });
         if (saved) imported++;
       }
+      if (imported > before) await this.conversations.settleHistory(conversation.id);
     }
 
     this.logger.log(
@@ -273,7 +276,7 @@ export class UnofficialHistorySyncService {
     return map;
   }
 
-  /** Decode inline base64 media to a file in the media dir; return its servable /media/... URL. */
+  /** Store inline base64 media; return its /media/... value, or undefined when that fails. */
   private async saveBase64Media(
     conversationId: string,
     messageId: string,
@@ -281,17 +284,8 @@ export class UnofficialHistorySyncService {
   ): Promise<string | undefined> {
     if (!media.data) return undefined;
     try {
-      const mime = (media.mimetype ?? '').split(';')[0].trim();
-      const ext = MEDIA_EXT[mime] ?? mime.split('/')[1] ?? 'bin';
-      const buf = Buffer.from(media.data, 'base64');
-      if (buf.length === 0) return undefined;
-      const dir = this.config.get('MEDIA_STORAGE_DIR', { infer: true });
-      if (!existsSync(dir)) await mkdir(dir, { recursive: true });
-      // WhatsApp message ids are unique only within a conversation, and conversations may belong to
-      // different organizations, so the id alone could overwrite someone else's file.
-      const filename = `${conversationId}_${messageId.replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`;
-      await writeFile(join(dir, filename), buf);
-      return `/media/${filename}`;
+      const data = Buffer.from(media.data, 'base64');
+      return await this.storage.save(conversationId, data, media.mimetype ?? '', messageId);
     } catch (err) {
       this.logger.debug(`Media save failed for ${messageId}: ${(err as Error).message}`);
       return undefined;

@@ -1,7 +1,19 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ConversationStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 import { PaginationQueryDto } from 'src/common/dto/pagination.dto';
 
 export class ConversationContactDto {
@@ -17,19 +29,68 @@ export class ConversationAssignmentDto {
   @ApiProperty() assignedAt!: Date;
 }
 
+export class LabelDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() name!: string;
+}
+
+export class NoteDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() conversationId!: string;
+  @ApiProperty() text!: string;
+  @ApiProperty() authorId!: string;
+  @ApiProperty() authorName!: string;
+  @ApiProperty({ type: [String] }) mentionedUserIds!: string[];
+  @ApiProperty() createdAt!: Date;
+}
+
+export class LastMessageDto {
+  @ApiProperty() id!: string;
+  @ApiProperty({ enum: ['INBOUND', 'OUTBOUND'] }) direction!: 'INBOUND' | 'OUTBOUND';
+  @ApiProperty() status!: string;
+  @ApiProperty({ description: 'FAILED, but it may have reached the customer' }) unconfirmed!: boolean;
+  @ApiPropertyOptional() sentByUserId?: string | null;
+  @ApiPropertyOptional() senderName?: string | null;
+}
+
+export class LastNoteDto {
+  @ApiProperty() text!: string;
+  @ApiProperty() authorId!: string;
+  @ApiProperty() authorName!: string;
+  @ApiProperty() createdAt!: Date;
+}
+
 export class ConversationDto {
   @ApiProperty() id!: string;
   @ApiProperty() whatsappNumberId!: string;
   @ApiProperty({ enum: ConversationStatus }) status!: ConversationStatus;
   @ApiPropertyOptional() lastMessageAt?: Date | null;
   @ApiPropertyOptional() lastMessagePreview?: string | null;
+  @ApiPropertyOptional({ type: LastMessageDto }) lastMessage?: LastMessageDto | null;
+  @ApiPropertyOptional({ type: LastNoteDto, description: 'Only when newer than the last message' })
+  lastNote?: LastNoteDto | null;
   @ApiProperty() unreadCount!: number;
+  @ApiPropertyOptional({ description: 'Since when the customer has been waiting for a reply' })
+  waitingSince?: Date | null;
+  @ApiProperty({ type: [LabelDto] }) labels!: LabelDto[];
   @ApiProperty({ type: ConversationContactDto }) contact!: ConversationContactDto;
   @ApiPropertyOptional({ type: ConversationAssignmentDto })
   assignment?: ConversationAssignmentDto | null;
   @ApiProperty() createdAt!: Date;
   @ApiProperty() updatedAt!: Date;
+  @ApiPropertyOptional({ description: 'Search only: the newest message text that matched' })
+  matchedText?: string;
 }
+
+export class ConversationCountsDto {
+  @ApiProperty({ description: 'Unread chats per number id' }) unreadByNumber!: Record<string, number>;
+  @ApiProperty() unread!: number;
+  @ApiProperty() needsReply!: number;
+  @ApiProperty({ type: [String], description: 'Chats with a note that mentions you, not yet opened' })
+  mentions!: string[];
+}
+
+export const CONVERSATION_SCOPES = ['all', 'mine', 'unassigned', 'needs-reply'] as const;
 
 export class ListConversationsQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional() @IsOptional() @IsString() whatsappNumberId?: string;
@@ -38,10 +99,16 @@ export class ListConversationsQueryDto extends PaginationQueryDto {
   @IsEnum(ConversationStatus)
   status?: ConversationStatus;
 
-  @ApiPropertyOptional({ description: 'mine | unassigned | all', default: 'all' })
+  @ApiPropertyOptional({ enum: CONVERSATION_SCOPES, default: 'all' })
+  @IsOptional()
+  @IsIn(CONVERSATION_SCOPES)
+  scope?: (typeof CONVERSATION_SCOPES)[number];
+
+  @ApiPropertyOptional({ description: 'Name, phone number, label or words from messages and notes' })
   @IsOptional()
   @IsString()
-  scope?: 'mine' | 'unassigned' | 'all';
+  @MaxLength(100)
+  q?: string;
 }
 
 export class MessageDto {
@@ -53,9 +120,15 @@ export class MessageDto {
   @ApiPropertyOptional({ description: 'What to show when there is no text, e.g. "Missed voice call"' })
   label?: string | null;
   @ApiPropertyOptional() mediaUrl?: string | null;
+  @ApiPropertyOptional() fileName?: string | null;
   @ApiProperty() status!: string;
-  @ApiPropertyOptional() errorMessage?: string | null;
+  @ApiPropertyOptional({ description: 'Why it failed, in plain words' }) errorMessage?: string | null;
+  @ApiProperty({ description: 'FAILED, but it may have reached the customer' }) unconfirmed!: boolean;
+  @ApiProperty({ description: 'True when sending again cannot create a duplicate' }) canRetry!: boolean;
+  @ApiPropertyOptional() clientId?: string | null;
   @ApiPropertyOptional() sentByUserId?: string | null;
+  @ApiPropertyOptional({ description: 'Null when it was sent outside Unibox, e.g. from the phone' })
+  senderName?: string | null;
   @ApiProperty() createdAt!: Date;
 }
 
@@ -74,10 +147,56 @@ export class ListMessagesQueryDto {
   before?: string;
 }
 
+const CLIENT_ID = /^[\w-]{8,64}$/;
+
 export class SendMessageDto {
   @ApiProperty({ example: 'Hello 👋' })
   @IsString()
+  @MaxLength(4096)
   text!: string;
+
+  @ApiPropertyOptional({ description: 'Made up by the client; a repeat with the same id is not sent twice' })
+  @IsOptional()
+  @Matches(CLIENT_ID)
+  clientId?: string;
+}
+
+export class SendMediaDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  caption?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Matches(CLIENT_ID)
+  clientId?: string;
+}
+
+export class UpdateStatusDto {
+  @ApiProperty({ enum: ConversationStatus })
+  @IsEnum(ConversationStatus)
+  status!: ConversationStatus;
+}
+
+export class CreateNoteDto {
+  @ApiProperty()
+  @IsString()
+  @MaxLength(4000)
+  text!: string;
+
+  @ApiPropertyOptional({ type: [String] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  mentionedUserIds?: string[];
+}
+
+export class MentionableDto {
+  @ApiProperty() userId!: string;
+  @ApiProperty() name!: string;
 }
 
 export class AssignConversationDto {

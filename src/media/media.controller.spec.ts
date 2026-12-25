@@ -71,7 +71,7 @@ describe('media endpoint', () => {
   it('serves a signed file with private caching and nosniff', async () => {
     const res = await http().get(link('video')).expect(200);
     expect(res.headers['content-type']).toBe('video/mp4');
-    expect(res.headers['content-disposition']).toBe('inline');
+    expect(res.headers['content-disposition']).toMatch(/^inline; filename="/);
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect(res.headers['cache-control']).toMatch(/^private, max-age=\d+$/);
   });

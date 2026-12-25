@@ -140,6 +140,33 @@ describe('RealtimeGateway', () => {
     });
   });
 
+  describe('typing', () => {
+    const socket = (sub: string): any => ({ data: { user: { sub, org: 'org1' } } });
+    const event = { conversationId: 'c1' };
+
+    it('reaches only colleagues who can see the chat', async () => {
+      await gateway.handleTyping(socket('staff'), event);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ rooms: rooms('owner', 'admin'), event: 'conversation.typing' });
+      expect(sent[0].payload).toMatchObject({ conversationId: 'c1', userId: 'staff' });
+    });
+
+    it('is dropped from someone who cannot see the chat, or who sends nonsense', async () => {
+      await gateway.handleTyping(socket('other'), event);
+      await gateway.handleTyping({ data: {} } as any, event);
+      await gateway.handleTyping(socket('staff'), { conversationId: { in: ['c1'] } });
+      await gateway.handleTyping(socket('staff'), null);
+      expect(sent).toEqual([]);
+    });
+
+    it('is limited per socket', async () => {
+      const s = socket('staff');
+      await gateway.handleTyping(s, event);
+      await gateway.handleTyping(s, event);
+      expect(sent).toHaveLength(1);
+    });
+  });
+
   describe('sessions', () => {
     const client = (): any => ({
       id: 's1',

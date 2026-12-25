@@ -8,22 +8,30 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { ConversationStatus } from '@prisma/client';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { ConversationsService } from './conversations.service';
+import { NotesService } from './notes.service';
 import {
+  ConversationCountsDto,
   ConversationDto,
+  CreateNoteDto,
   ListConversationsQueryDto,
   ListMessagesQueryDto,
+  MentionableDto,
   MessageDto,
+  NoteDto,
+  UpdateStatusDto,
 } from './dto/conversation.dto';
 
 @ApiTags('conversations')
 @Controller('conversations')
 export class ConversationsController {
-  constructor(private readonly conversations: ConversationsService) {}
+  constructor(
+    private readonly conversations: ConversationsService,
+    private readonly notes: NotesService,
+  ) {}
 
   @Get()
   list(
@@ -33,12 +41,51 @@ export class ConversationsController {
     return this.conversations.list(user, query);
   }
 
+  /** Unread chats per number, chats waiting for a reply and your unseen mentions. */
+  @Get('counts')
+  counts(@CurrentUser() user: AuthenticatedUser): Promise<ConversationCountsDto> {
+    return this.conversations.counts(user);
+  }
+
   @Get(':id')
   get(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<ConversationDto> {
     return this.conversations.get(user, id);
+  }
+
+  /** The same customer's chats on your other numbers. */
+  @Get(':id/related')
+  related(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): Promise<ConversationDto[]> {
+    return this.conversations.related(user, id);
+  }
+
+  @Get(':id/notes')
+  listNotes(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<NoteDto[]> {
+    return this.notes.list(user, id);
+  }
+
+  /** Internal: a note never leaves Unibox. */
+  @Post(':id/notes')
+  createNote(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: CreateNoteDto,
+  ): Promise<NoteDto> {
+    return this.notes.create(user, id, dto);
+  }
+
+  /** Teammates who can see this chat, for @mentions. */
+  @Get(':id/mentionable')
+  mentionable(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): Promise<MentionableDto[]> {
+    return this.notes.mentionable(user, id);
   }
 
   @Get(':id/messages')
@@ -62,8 +109,8 @@ export class ConversationsController {
   updateStatus(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body('status') status: ConversationStatus,
+    @Body() dto: UpdateStatusDto,
   ): Promise<ConversationDto> {
-    return this.conversations.updateStatus(user, id, status);
+    return this.conversations.updateStatus(user, id, dto.status);
   }
 }

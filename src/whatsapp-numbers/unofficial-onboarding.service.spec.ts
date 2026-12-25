@@ -19,13 +19,21 @@ const enabled: Partial<Env> = {
 function numbersMock() {
   return {
     create: jest.fn(),
-    update: jest.fn(),
+    setConnected: jest.fn(),
+    replaceSession: jest.fn(),
+    dropSession: jest.fn(),
+    assertPhoneIsNew: jest.fn(),
     getEntity: jest.fn(),
-  } as unknown as jest.Mocked<Pick<WhatsAppNumbersService, 'create' | 'update' | 'getEntity'>>;
+  } as unknown as jest.Mocked<
+    Pick<
+      WhatsAppNumbersService,
+      'create' | 'setConnected' | 'replaceSession' | 'dropSession' | 'assertPhoneIsNew' | 'getEntity'
+    >
+  >;
 }
 
 function makeService(values: Partial<Env>, numbers = numbersMock()) {
-  const historySync = { syncInBackground: jest.fn() };
+  const historySync = { syncInBackground: jest.fn().mockResolvedValue(undefined) };
   const svc = new UnofficialOnboardingService(
     configWith(values),
     numbers as unknown as WhatsAppNumbersService,
@@ -42,7 +50,8 @@ const number = (over: Partial<WhatsAppNumber> = {}): WhatsAppNumber =>
     phoneNumberId: 'sess1',
     externalId: 'sess1',
     displayPhone: '+14155551234',
-    isActive: false,
+    isActive: true,
+    isConnected: false,
     ...over,
   }) as WhatsAppNumber;
 
@@ -58,7 +67,7 @@ describe('UnofficialOnboardingService', () => {
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it('connect creates and starts a gateway session, then persists an inactive UNOFFICIAL number', async () => {
+  it('connect creates and starts a gateway session, then persists an UNOFFICIAL number that is not connected yet', async () => {
     const numbers = numbersMock();
     numbers.create.mockResolvedValue({ id: 'n1' } as never);
     const fetchSpy = jest
@@ -80,11 +89,11 @@ describe('UnofficialOnboardingService', () => {
       displayName: 'Personal',
       accessToken: 'op-key',
       engine: 'BAILEYS',
-      isActive: false,
+      isConnected: false,
     });
   });
 
-  it('returns the QR while qr_ready, without activating', async () => {
+  it('returns the QR while qr_ready, without connecting', async () => {
     const numbers = numbersMock();
     numbers.getEntity.mockResolvedValue(number());
     jest
@@ -98,10 +107,10 @@ describe('UnofficialOnboardingService', () => {
     expect(res.status).toBe('qr_ready');
     expect(res.connected).toBe(false);
     expect(res.qrCode).toBe('QR-PAYLOAD');
-    expect(numbers.update).not.toHaveBeenCalled();
+    expect(numbers.setConnected).not.toHaveBeenCalled();
   });
 
-  it('activates the number when the session reaches ready and the phone matches', async () => {
+  it('connects the number when the session reaches ready and the phone matches', async () => {
     const numbers = numbersMock();
     numbers.getEntity.mockResolvedValue(number());
     jest
@@ -112,21 +121,106 @@ describe('UnofficialOnboardingService', () => {
     const res = await svc.getConnectionStatus('org1', 'n1');
 
     expect(res.connected).toBe(true);
-    expect(numbers.update).toHaveBeenCalledWith('org1', 'n1', { isActive: true });
+    expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true);
   });
 
-  it('does NOT activate when the linked phone does not match displayPhone', async () => {
+  it('unlinks another phone at once and forgets its session', async () => {
     const numbers = numbersMock();
     numbers.getEntity.mockResolvedValue(number());
-    jest
+    const fetchSpy = jest
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(json({ id: 'sess1', status: 'ready', phone: '19999999999' }));
+      .mockImplementation(async () => json({ id: 'sess1', status: 'ready', phone: '19999999999' }));
 
     const { svc } = makeService(enabled, numbers);
     const res = await svc.getConnectionStatus('org1', 'n1');
 
-    expect(res.connected).toBe(false);
-    expect(numbers.update).not.toHaveBeenCalledWith('org1', 'n1', { isActive: true });
+    expect(res).toMatchObject({ connected: false, problem: 'WRONG_PHONE' });
+    expect(numbers.setConnected).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls[1][0]).toBe('http://gw.internal:3000/sessions/sess1/logout');
+    expect(numbers.dropSession).toHaveBeenCalledWith('org1', 'n1', 'sess1');
+  });
+
+  it('keeps saying "wrong phone" after the session was dropped', async () => {
+    const { svc, numbers } = makeService(enabled);
+    numbers.getEntity.mockResolvedValue(number({ externalId: null }));
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    expect((await svc.getConnectionStatus('org1', 'n1')).problem).toBe('WRONG_PHONE');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('waits when the gateway is ready but does not say which phone it is', async () => {
+    const { svc, numbers } = makeService(enabled);
+    numbers.getEntity.mockResolvedValue(number());
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ id: 'sess1', status: 'ready' }));
+    const res = await svc.getConnectionStatus('org1', 'n1');
+    expect(res).toMatchObject({ connected: false });
+    expect(res.problem).toBeUndefined();
+    await expect(svc.handleSessionStatus(number(), 'ready')).rejects.toThrow(/phone/);
+    expect(numbers.setConnected).not.toHaveBeenCalled();
+  });
+
+  describe('isRightPhone', () => {
+    const gatewaySays = (session: object, status = 200) =>
+      jest.spyOn(globalThis, 'fetch').mockImplementation(async () => json(session, status));
+
+    it('trusts a connected number without asking', async () => {
+      const fetchSpy = gatewaySays({});
+      expect(await makeService(enabled).svc.isRightPhone(number({ isConnected: true }))).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses messages of another phone, also those that arrive after it was unlinked', async () => {
+      const { svc, numbers } = makeService(enabled);
+      gatewaySays({ status: 'ready', phone: '19999999999' });
+      expect(await svc.isRightPhone(number())).toBe(false);
+      expect(numbers.dropSession).toHaveBeenCalledTimes(1);
+      gatewaySays({ status: 'disconnected' });
+      expect(await svc.isRightPhone(number())).toBe(false);
+    });
+
+    it('keeps the session id when unlinking failed, so it is tried again', async () => {
+      const { svc, numbers } = makeService(enabled);
+      jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(json({ status: 'ready', phone: '19999999999' }))
+        .mockResolvedValueOnce(json({}, 500));
+      expect(await svc.isRightPhone(number())).toBe(false);
+      expect(numbers.dropSession).not.toHaveBeenCalled();
+    });
+
+    it('keeps late messages of a number that dropped or whose session is gone', async () => {
+      const { svc } = makeService(enabled);
+      gatewaySays({ status: 'disconnected' });
+      expect(await svc.isRightPhone(number())).toBe(true);
+      gatewaySays({}, 404);
+      expect(await svc.isRightPhone(number())).toBe(true);
+    });
+
+    it('throws when it cannot tell, so the message is tried again and not lost', async () => {
+      const { svc } = makeService(enabled);
+      gatewaySays({}, 500);
+      await expect(svc.isRightPhone(number())).rejects.toThrow();
+      for (const status of ['ready', 'authenticating', 'initializing']) {
+        gatewaySays({ status });
+        await expect(svc.isRightPhone(number())).rejects.toThrow(/phone/);
+      }
+    });
+  });
+
+  it('does not create a number that could never receive messages', async () => {
+    const { svc, numbers } = makeService({
+      ...enabled,
+      UNOFFICIAL_GATEWAY_INBOUND_URL: 'http://backend/webhooks/unofficial',
+    });
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (url) =>
+        String(url).endsWith('/webhooks') ? json({}, 500) : json({ id: 'sess1' }),
+      );
+    await expect(
+      svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(numbers.create).not.toHaveBeenCalled();
   });
 
   it('rejects a non-unofficial number', async () => {
@@ -201,7 +295,7 @@ describe('UnofficialOnboardingService', () => {
     const gatewaySays = (session: object) =>
       jest.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ id: 'sess1', ...session }));
 
-    it('activates on ready and imports history once, even if the session flaps', async () => {
+    it('connects on ready and imports history once, even if the session flaps', async () => {
       jest.useFakeTimers();
       try {
         const { svc, numbers, historySync } = makeService(enabled);
@@ -212,46 +306,137 @@ describe('UnofficialOnboardingService', () => {
         await svc.handleSessionStatus(number(), 'ready');
         jest.runAllTimers();
 
-        expect(numbers.update).toHaveBeenCalledWith('org1', 'n1', { isActive: true });
+        expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true);
         expect(historySync.syncInBackground).toHaveBeenCalledTimes(1);
       } finally {
         jest.useRealTimers();
       }
     });
 
-    it('does not activate when a different phone was linked', async () => {
+    it('does not connect when a different phone was linked', async () => {
       const { svc, numbers } = makeService(enabled);
       numbers.getEntity.mockResolvedValue(number());
       gatewaySays({ status: 'ready', phone: '19999999999' });
       await svc.handleSessionStatus(number(), 'ready');
-      expect(numbers.update).not.toHaveBeenCalled();
+      expect(numbers.setConnected).not.toHaveBeenCalled();
     });
 
-    it('deactivates when the session dropped, also when the gateway cannot be asked', async () => {
+    it('marks not connected when the session dropped, also when the gateway cannot be asked', async () => {
       const { svc, numbers } = makeService(enabled);
       gatewaySays({ status: 'disconnected' });
-      await svc.handleSessionStatus(number({ isActive: true }), 'disconnected');
+      await svc.handleSessionStatus(number({ isConnected: true }), 'disconnected');
       jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
-      await svc.handleSessionStatus(number({ isActive: true }), 'failed');
-      expect(numbers.update.mock.calls).toEqual([
-        ['org1', 'n1', { isActive: false }],
-        ['org1', 'n1', { isActive: false }],
+      await svc.handleSessionStatus(number({ isConnected: true }), 'failed');
+      expect(numbers.setConnected.mock.calls).toEqual([
+        ['org1', 'n1', false],
+        ['org1', 'n1', false],
       ]);
     });
 
     it('ignores a late disconnect when the session is ready again', async () => {
       const { svc, numbers } = makeService(enabled);
-      numbers.getEntity.mockResolvedValue(number({ isActive: true }));
+      numbers.getEntity.mockResolvedValue(number({ isConnected: true }));
       gatewaySays({ status: 'ready', phone: '14155551234' });
-      await svc.handleSessionStatus(number({ isActive: true }), 'disconnected');
-      expect(numbers.update).not.toHaveBeenCalled();
+      await svc.handleSessionStatus(number({ isConnected: true }), 'disconnected');
+      expect(numbers.setConnected).not.toHaveBeenCalled();
     });
 
     it('throws so the job retries when a ready session cannot be checked', async () => {
       const { svc, numbers } = makeService(enabled);
       jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
       await expect(svc.handleSessionStatus(number(), 'ready')).rejects.toThrow(/unreachable/);
-      expect(numbers.update).not.toHaveBeenCalled();
+      expect(numbers.setConnected).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('reconnect', () => {
+    /** A gateway holding one session; `calls` lists what was asked of it. */
+    const gateway = (session: object | null) => {
+      const calls: string[] = [];
+      jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const path = String(url).replace('http://gw.internal:3000', '');
+        calls.push(`${init?.method} ${path}`);
+        if (init?.method === 'GET' && path === '/sessions/sess1') {
+          return session ? json({ id: 'sess1', ...session }) : json({}, 404);
+        }
+        return json({ id: 'sess2', qrCode: 'QR', status: 'initializing' });
+      });
+      return calls;
+    };
+    const linked = (over: Partial<WhatsAppNumber> = {}) => {
+      const made = makeService(enabled);
+      made.numbers.getEntity.mockResolvedValue(number(over));
+      return made;
+    };
+
+    it('starts a stopped session again and keeps the number', async () => {
+      const { svc, numbers } = linked();
+      const calls = gateway({ status: 'disconnected' });
+      expect(await svc.reconnect('org1', 'n1')).toMatchObject({ connected: false });
+      expect(calls).toContain('POST /sessions/sess1/start');
+      expect(numbers.create).not.toHaveBeenCalled();
+      expect(numbers.replaceSession).not.toHaveBeenCalled();
+    });
+
+    it('moves the number to a new session when the gateway has lost the old one', async () => {
+      const { svc, numbers } = linked();
+      const calls = gateway(null);
+      await svc.reconnect('org1', 'n1');
+      expect(calls).toContain('POST /sessions/sess2/start');
+      expect(numbers.replaceSession).toHaveBeenCalledWith('org1', 'n1', {
+        sessionId: 'sess2',
+        accessToken: 'op-key',
+      });
+    });
+
+    it('shows the waiting QR code instead of starting twice', async () => {
+      const { svc } = linked();
+      const calls = gateway({ status: 'qr_ready' });
+      expect((await svc.reconnect('org1', 'n1')).qrCode).toBe('QR');
+      expect(calls.filter((c) => c.startsWith('POST'))).toEqual([]);
+    });
+
+    it('unlinks a wrong phone and starts over with a new session', async () => {
+      const { svc, numbers } = linked();
+      const calls = gateway({ status: 'ready', phone: '19999999999' });
+      await svc.reconnect('org1', 'n1');
+      expect(calls.filter((c) => c.startsWith('POST'))).toEqual([
+        'POST /sessions/sess1/logout',
+        'POST /sessions',
+        'POST /sessions/sess2/start',
+      ]);
+      expect(numbers.replaceSession).toHaveBeenCalledTimes(1);
+      expect(numbers.setConnected).not.toHaveBeenCalled();
+    });
+
+    it('never links the right phone to a session that was refused, even if unlinking failed', async () => {
+      const { svc, numbers } = linked();
+      const session = { status: 'ready', phone: '19999999999' };
+      jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const path = String(url);
+        if (path.endsWith('/logout')) return json({}, 500);
+        if (init?.method === 'POST') return json({ id: 'sess2' });
+        return json({ id: 'sess1', ...session });
+      });
+      await svc.getConnectionStatus('org1', 'n1');
+      expect(numbers.dropSession).not.toHaveBeenCalled();
+
+      session.status = 'qr_ready';
+      expect((await svc.getConnectionStatus('org1', 'n1')).problem).toBe('WRONG_PHONE');
+      await svc.reconnect('org1', 'n1');
+      expect(numbers.replaceSession).toHaveBeenCalledTimes(1);
+
+      session.status = 'ready';
+      session.phone = '14155551234';
+      await svc.handleSessionStatus(number(), 'ready');
+      expect(numbers.setConnected).not.toHaveBeenCalled();
+    });
+
+    it('creates one session when two people press Reconnect together', async () => {
+      const { svc, numbers } = linked();
+      gateway(null);
+      await Promise.all([svc.reconnect('org1', 'n1'), svc.reconnect('org1', 'n1')]);
+      expect(numbers.replaceSession).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -287,14 +472,14 @@ describe('UnofficialOnboardingService', () => {
         await expect(svc.getConnectionStatus('org1', 'n1')).rejects.toThrow(/turned off/);
         await expect(svc.requestPairingCode('org1', 'n1', '1')).rejects.toThrow(/turned off/);
         await svc.handleSessionStatus(number(), 'ready');
-        expect(numbers.update).not.toHaveBeenCalled();
+        expect(numbers.setConnected).not.toHaveBeenCalled();
       }
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
     it('still disconnects and logs out before delete', async () => {
       const { svc, numbers } = makeService(off);
-      numbers.getEntity.mockResolvedValue(number({ isActive: true }));
+      numbers.getEntity.mockResolvedValue(number({ isConnected: true }));
       const fetchSpy = jest
         .spyOn(globalThis, 'fetch')
         .mockImplementation(async () => json({ id: 'sess1', status: 'disconnected' }));
@@ -304,7 +489,7 @@ describe('UnofficialOnboardingService', () => {
         'http://gw.internal:3000/sessions/sess1/logout',
         'http://gw.internal:3000/sessions/sess1/logout',
       ]);
-      expect(numbers.update).toHaveBeenCalledWith('org1', 'n1', { isActive: false });
+      expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', false);
     });
   });
 });

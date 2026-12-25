@@ -18,6 +18,8 @@ import { redactMediaUrl } from './media/redact-media-url';
 import { ConversationsModule } from './conversations/conversations.module';
 import { MessagesModule } from './messages/messages.module';
 import { AssignmentsModule } from './assignments/assignments.module';
+import { LabelsModule } from './labels/labels.module';
+import { SavedRepliesModule } from './saved-replies/saved-replies.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { QueuesModule } from './queues/queues.module';
 import { WebhooksModule } from './webhooks/webhooks.module';
@@ -52,6 +54,8 @@ import type { Env } from './config/env.schema';
     ConversationsModule,
     MessagesModule,
     AssignmentsModule,
+    LabelsModule,
+    SavedRepliesModule,
     RealtimeModule,
     WebhooksModule,
   ],

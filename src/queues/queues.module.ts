@@ -22,7 +22,7 @@ import { QUEUE_NAMES } from './queue.constants';
         },
       }),
     }),
-    BullModule.registerQueue({ name: QUEUE_NAMES.WEBHOOK }, { name: QUEUE_NAMES.OUTBOUND }),
+    BullModule.registerQueue({ name: QUEUE_NAMES.WEBHOOK }, { name: QUEUE_NAMES.OUTBOUND }, { name: QUEUE_NAMES.MEDIA }),
   ],
   exports: [BullModule],
 })

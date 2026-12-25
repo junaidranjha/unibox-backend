@@ -4,6 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import {
   OnGatewayConnection,
   OnGatewayDisconnect,
+  SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
@@ -15,8 +16,16 @@ import {
   SessionEventsService,
   type SessionRevocation,
 } from 'src/common/session-events/session-events.service';
-import { canViewConversation } from 'src/conversations/conversation-visibility';
-import type { ConversationDto, MessageDto } from 'src/conversations/dto/conversation.dto';
+import {
+  findConversationViewers,
+  findNumberViewers,
+  type Viewer,
+} from 'src/conversations/conversation-viewers';
+import type {
+  ConversationDto,
+  MessageDto,
+  NoteDto,
+} from 'src/conversations/dto/conversation.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 
 export const SOCKET_EVENTS = {
@@ -25,6 +34,9 @@ export const SOCKET_EVENTS = {
   CONVERSATION_UPDATED: 'conversation.updated',
   CONVERSATION_CREATED: 'conversation.created',
   CONVERSATION_HIDDEN: 'conversation.hidden',
+  CONVERSATION_TYPING: 'conversation.typing',
+  NOTE_CREATED: 'note.created',
+  NUMBER_UPDATED: 'number.updated',
 } as const;
 
 interface MessagePayload {
@@ -34,6 +46,8 @@ interface MessagePayload {
 
 /** Longest delay setTimeout supports; a larger value would fire immediately. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** Ignore "is replying" signals that one socket sends faster than this. */
+const TYPING_INTERVAL_MS = 1_000;
 
 // CORS is set by CorsIoAdapter in main.ts, because CORS_ORIGINS is not loaded when this runs.
 @WebSocketGateway({ namespace: '/' })
@@ -135,6 +149,65 @@ export class RealtimeGateway
     );
   }
 
+  emitNoteCreated(organizationId: string, note: NoteDto): void {
+    this.deliver(organizationId, note.conversationId, SOCKET_EVENTS.NOTE_CREATED, {
+      conversationId: note.conversationId,
+      note,
+    });
+  }
+
+  /** Who may see a number now. Ask before a change that takes it away from them. */
+  numberViewers(organizationId: string, numberId: string): Promise<string[]> {
+    return findNumberViewers(this.prisma, organizationId, numberId);
+  }
+
+  /**
+   * A number was changed, deleted, or given to other people. Clients refetch what they may see.
+   * `earlierViewers` hear it too, so a number they lost disappears. Never throws.
+   */
+  emitNumberUpdated(organizationId: string, numberId: string, earlierViewers: string[] = []): void {
+    this.numberViewers(organizationId, numberId)
+      .then((viewers) =>
+        this.emitToMembers(
+          organizationId,
+          [...new Set([...viewers, ...earlierViewers])],
+          SOCKET_EVENTS.NUMBER_UPDATED,
+          { numberId },
+        ),
+      )
+      .catch((err) =>
+        this.logger.error(`Dropped number.updated for ${numberId}: ${(err as Error).message}`),
+      );
+  }
+
+  /**
+   * A teammate is writing a reply. Passed on only to colleagues who can see the chat, and only if
+   * the sender can see it too. The customer is never told.
+   */
+  @SubscribeMessage(SOCKET_EVENTS.CONVERSATION_TYPING)
+  async handleTyping(client: Socket, body: unknown): Promise<void> {
+    const user = client.data.user as JwtAccessPayload | undefined;
+    const conversationId = (body as { conversationId?: unknown } | null)?.conversationId;
+    if (!user || typeof conversationId !== 'string' || conversationId.length > 64) return;
+    const now = Date.now();
+    if (now - ((client.data.typingAt as number | undefined) ?? 0) < TYPING_INTERVAL_MS) return;
+    client.data.typingAt = now;
+
+    try {
+      const { allowed } = await findConversationViewers(this.prisma, user.org, conversationId);
+      const sender = allowed.find((v) => v.userId === user.sub);
+      if (!sender) return;
+      this.emitToMembers(
+        user.org,
+        allowed.filter((v) => v !== sender).map((v) => v.userId),
+        SOCKET_EVENTS.CONVERSATION_TYPING,
+        { conversationId, userId: sender.userId, userName: sender.name },
+      );
+    } catch (err) {
+      this.logger.warn(`Typing signal dropped: ${(err as Error).message}`);
+    }
+  }
+
   // ---------- delivery ----------
 
   /** Queue an event behind earlier ones for the same conversation. Never throws or rejects. */
@@ -167,48 +240,18 @@ export class RealtimeGateway
     event: string,
     payload: unknown,
   ): Promise<void> {
-    const { allowed, others } = await this.resolveRecipients(organizationId, conversationId);
-    this.emitToMembers(organizationId, allowed, event, payload);
+    const { allowed, others } = await findConversationViewers(
+      this.prisma,
+      organizationId,
+      conversationId,
+    );
+    const ids = (viewers: Viewer[]): string[] => viewers.map((v) => v.userId);
+    this.emitToMembers(organizationId, ids(allowed), event, payload);
     if (event === SOCKET_EVENTS.CONVERSATION_UPDATED) {
-      this.emitToMembers(organizationId, others, SOCKET_EVENTS.CONVERSATION_HIDDEN, {
+      this.emitToMembers(organizationId, ids(others), SOCKET_EVENTS.CONVERSATION_HIDDEN, {
         conversationId,
       });
     }
-  }
-
-  /** Split the org's current members into those who may see the conversation and the rest. */
-  private async resolveRecipients(
-    organizationId: string,
-    conversationId: string,
-  ): Promise<{ allowed: string[]; others: string[] }> {
-    const [conv, members] = await Promise.all([
-      this.prisma.conversation.findFirst({
-        where: { id: conversationId, organizationId },
-        select: {
-          assignment: { select: { userId: true } },
-          whatsappNumber: {
-            select: { assignments: { where: { organizationId }, select: { userId: true } } },
-          },
-        },
-      }),
-      this.prisma.membership.findMany({
-        where: { organizationId },
-        select: { userId: true, role: true },
-      }),
-    ]);
-    const allowed: string[] = [];
-    const others: string[] = [];
-    if (!conv) return { allowed, others };
-
-    const staff = new Set(conv.whatsappNumber.assignments.map((a) => a.userId));
-    for (const member of members) {
-      const visible = canViewConversation(member, {
-        assigneeId: conv.assignment?.userId ?? null,
-        isNumberStaff: staff.has(member.userId),
-      });
-      (visible ? allowed : others).push(member.userId);
-    }
-    return { allowed, others };
   }
 
   private emitToMembers(

@@ -7,6 +7,8 @@ import { AuthService } from './auth.service';
 import {
   AcceptInviteDto,
   AuthResponseDto,
+  InvitePreviewDto,
+  InviteTokenDto,
   LoginDto,
   RefreshDto,
   SignupDto,
@@ -46,6 +48,15 @@ export class AuthController {
   @HttpCode(204)
   async logout(@CurrentUser() user: AuthenticatedUser): Promise<void> {
     await this.auth.logout(user.userId);
+  }
+
+  /** What an invite is for, so the person sees it before typing a password. */
+  @Public()
+  @Post('invite-preview')
+  @HttpCode(200)
+  @ApiOkResponse({ type: InvitePreviewDto })
+  previewInvite(@Body() dto: InviteTokenDto): Promise<InvitePreviewDto> {
+    return this.auth.previewInvite(dto.token);
   }
 
   @Public()

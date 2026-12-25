@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Trim } from 'src/common/trim.decorator';
 
 export class MemberDto {
   @ApiProperty() id!: string; // membership id
@@ -14,7 +15,8 @@ export class MemberDto {
 
 export class InviteMemberDto {
   @ApiProperty()
-  @IsEmail()
+  @Trim()
+  @IsEmail({}, { message: 'Enter a full email address, such as name@example.com' })
   email!: string;
 
   @ApiProperty({ enum: Role, default: Role.AGENT })
@@ -46,6 +48,6 @@ export class CreatedInviteDto extends InviteDto {
 }
 
 export class UpdateProfileDto {
-  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) @MaxLength(120) name?: string;
+  @ApiPropertyOptional() @IsOptional() @Trim() @IsString() @MinLength(1) @MaxLength(120) name?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) avatarUrl?: string;
 }

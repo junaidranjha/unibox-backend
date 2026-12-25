@@ -1,0 +1,58 @@
+import { Processor, WorkerHost } from '@nestjs/bullmq';
+import type { Job } from 'bullmq';
+import { ConversationsService } from 'src/conversations/conversations.service';
+import { MediaStorageService } from 'src/media/media-storage.service';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { QUEUE_NAMES, type MediaJobData } from 'src/queues/queue.constants';
+import { RealtimeGateway } from 'src/realtime/realtime.gateway';
+import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
+
+/**
+ * Downloads photos, voice notes and documents that customers send. A separate queue, so a slow or
+ * failing download never delays messages. A failed download is retried by the queue.
+ */
+@Processor(QUEUE_NAMES.MEDIA, { concurrency: 4 })
+export class MediaProcessor extends WorkerHost {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly conversations: ConversationsService,
+    private readonly storage: MediaStorageService,
+    private readonly whatsapp: WhatsAppService,
+    private readonly realtime: RealtimeGateway,
+  ) {
+    super();
+  }
+
+  async process({ data }: Job<MediaJobData>): Promise<void> {
+    const message = await this.prisma.message.findUnique({
+      where: { id: data.messageId },
+      select: {
+        mediaUrl: true,
+        conversationId: true,
+        organizationId: true,
+        conversation: { select: { whatsappNumber: true } },
+      },
+    });
+    if (!message || message.mediaUrl) return; // deleted meanwhile, or already done
+    const { conversationId, organizationId } = message;
+    const number = message.conversation.whatsappNumber;
+
+    const file = await this.whatsapp.downloadMedia({
+      provider: number.provider,
+      phoneNumberId: number.phoneNumberId,
+      accessToken: number.accessToken,
+      mediaId: data.mediaId,
+      chatId: data.chatId,
+    });
+    const mediaUrl = await this.storage.save(conversationId, file.data, file.mimeType);
+    const updated = await this.conversations.attachMedia(data.messageId, mediaUrl);
+    if (!updated) {
+      await this.storage.remove(mediaUrl);
+      return;
+    }
+    this.realtime.emitMessageUpdated(organizationId, number.id, {
+      conversationId,
+      message: this.conversations.messageToDto(updated),
+    });
+  }
+}

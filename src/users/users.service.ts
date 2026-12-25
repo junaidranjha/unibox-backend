@@ -7,7 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InviteStatus, Role } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { AuthService } from 'src/auth/auth.service';
+import { AuthService, cancelInvites } from 'src/auth/auth.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -156,7 +156,10 @@ export class UsersService {
   }
 
   async removeMember(actor: AuthenticatedUser, membershipId: string): Promise<void> {
-    const membership = await this.prisma.membership.findUnique({ where: { id: membershipId } });
+    const membership = await this.prisma.membership.findUnique({
+      where: { id: membershipId },
+      include: { user: { select: { email: true } } },
+    });
     if (!membership || membership.organizationId !== actor.organizationId) {
       throw new NotFoundException();
     }
@@ -169,6 +172,7 @@ export class UsersService {
       await tx.membership.delete({ where: { id: membershipId } });
       await tx.numberAssignment.deleteMany({ where: scope });
       await tx.conversationAssignment.deleteMany({ where: scope });
+      await cancelInvites(tx, actor.organizationId, membership.user.email);
     });
     this.sessionEvents.revoke(scope);
   }

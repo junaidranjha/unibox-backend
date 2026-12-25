@@ -118,7 +118,7 @@ export class WhatsAppNumbersController {
     });
   }
 
-  /** Poll link state: returns the QR to scan while `qr_ready`, and flips the number active on `ready`. */
+  /** Poll link state: returns the QR to scan while `qr_ready`, and marks the number connected on `ready`. */
   @Get(':id/connection')
   @Roles(Role.OWNER, Role.ADMIN)
   unofficialConnectionStatus(
@@ -126,6 +126,19 @@ export class WhatsAppNumbersController {
     @Param('id') id: string,
   ): Promise<ConnectionStatusDto> {
     return this.unofficial.getConnectionStatus(user.organizationId, id);
+  }
+
+  /**
+   * Link a dropped or unfinished number again and keep its chats. Poll `GET :id/connection` after
+   * this for the QR code; it may also reconnect without one.
+   */
+  @Post(':id/reconnect')
+  @Roles(Role.OWNER, Role.ADMIN)
+  unofficialReconnect(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ): Promise<ConnectionStatusDto> {
+    return this.unofficial.reconnect(user.organizationId, id);
   }
 
   /** Alternative to QR: request an 8-char pairing code for the given phone number. */
@@ -139,7 +152,7 @@ export class WhatsAppNumbersController {
     return this.unofficial.requestPairingCode(user.organizationId, id, dto.phoneNumber);
   }
 
-  /** Log the gateway session out and mark the number inactive (re-link required to restore). */
+  /** Log the gateway session out and mark the number not connected (reconnect to restore). */
   @Post(':id/disconnect')
   @Roles(Role.OWNER, Role.ADMIN)
   unofficialDisconnect(
@@ -155,11 +168,11 @@ export class WhatsAppNumbersController {
    */
   @Post(':id/sync-history')
   @Roles(Role.OWNER, Role.ADMIN)
-  unofficialSyncHistory(
+  async unofficialSyncHistory(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-  ): { started: true } {
-    this.historySync.syncInBackground(user.organizationId, id);
+  ): Promise<{ started: true }> {
+    await this.historySync.syncInBackground(user.organizationId, id);
     return { started: true };
   }
 

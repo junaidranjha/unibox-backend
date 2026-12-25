@@ -1,0 +1,353 @@
+import {
+  ConversationStatus,
+  MessageDirection,
+  MessageStatus,
+  MessageType,
+  PrismaClient,
+  Role,
+} from '@prisma/client';
+import { AssignmentsService } from 'src/assignments/assignments.service';
+import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { ConversationsService } from 'src/conversations/conversations.service';
+import type { ListConversationsQueryDto } from 'src/conversations/dto/conversation.dto';
+import { NotesService } from 'src/conversations/notes.service';
+import { LabelsService } from 'src/labels/labels.service';
+import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
+
+/**
+ * Rules that live in SQL (filters, locks, unique keys), tested on a real PostgreSQL. Skipped unless
+ * TEST_DATABASE_URL points at a migrated database whose name contains "test":
+ *   DATABASE_URL=$TEST_DATABASE_URL npx prisma migrate deploy
+ *   TEST_DATABASE_URL=postgresql://... npx jest test/chat-rules
+ */
+const url = process.env.TEST_DATABASE_URL;
+if (url && !/\/[^/?]*test[^/?]*(\?|$)/.test(url)) {
+  throw new Error('TEST_DATABASE_URL must name a test database');
+}
+const suite = url ? describe : describe.skip;
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+const ago = (ms: number): Date => new Date(Date.now() - ms);
+
+suite('chat rules on a real database', () => {
+  let db: PrismaClient;
+  let chats: ConversationsService;
+  let notes: NotesService;
+  let labels: LabelsService;
+  let assignments: AssignmentsService;
+  let numbers: WhatsAppNumbersService;
+  const live = {
+    emitConversationUpdated: jest.fn(),
+    emitConversationCreated: jest.fn(),
+    emitNoteCreated: jest.fn(),
+    emitNumberUpdated: jest.fn(),
+    numberViewers: jest.fn().mockResolvedValue([]),
+  };
+
+  let orgId: string;
+  let otherOrgId: string;
+  let owner: AuthenticatedUser;
+  let sara: AuthenticatedUser; // works on `sales`
+  let omar: AuthenticatedUser; // works on `support`
+  let stranger: AuthenticatedUser; // owner of another organization
+  let sales: string;
+  let support: string;
+  let serial = 0;
+
+  const person = async (organizationId: string, name: string, role: Role): Promise<AuthenticatedUser> => {
+    const email = `${name}-${Date.now()}-${Math.random()}@example.test`;
+    const user = await db.user.create({ data: { email, name, passwordHash: 'x' } });
+    const membership = await db.membership.create({ data: { organizationId, userId: user.id, role } });
+    return { userId: user.id, email, organizationId, role, membershipId: membership.id };
+  };
+  const number = async (organizationId: string, displayName: string, staff: AuthenticatedUser[]) =>
+    (
+      await db.whatsAppNumber.create({
+        data: {
+          organizationId,
+          displayName,
+          displayPhone: '+1',
+          phoneNumberId: `${displayName}-${Date.now()}-${Math.random()}`,
+          accessToken: 't',
+          assignments: { create: staff.map(({ userId }) => ({ organizationId, userId })) },
+        },
+      })
+    ).id;
+  const chat = async (waId: string, whatsappNumberId = sales, organizationId = orgId) =>
+    (await chats.upsertFromInbound({ organizationId, whatsappNumberId, waId, profileName: waId }))
+      .conversation.id;
+  const receive = async (conversationId: string, text: string, timestamp = new Date(), organizationId = orgId) =>
+    (
+      await chats.recordInboundMessage({
+        conversationId,
+        organizationId,
+        waMessageId: `in-${++serial}`,
+        type: MessageType.TEXT,
+        text,
+        timestamp,
+      })
+    ).message;
+  const write = async (conversationId: string, text: string) =>
+    (
+      await chats.recordOutboundPlaceholder({
+        conversationId,
+        organizationId: orgId,
+        sentByUserId: sara.userId,
+        text,
+      })
+    ).message;
+  const phoneSent = (conversationId: string, waMessageId: string, text: string, timestamp = new Date()) =>
+    chats.recordSentElsewhere({
+      conversationId,
+      organizationId: orgId,
+      waMessageId,
+      type: MessageType.TEXT,
+      text,
+      timestamp,
+    });
+  const row = (id: string) => db.conversation.findUniqueOrThrow({ where: { id } });
+  const find = async (user: AuthenticatedUser, query: Partial<ListConversationsQueryDto>) =>
+    (await chats.list(user, { page: 1, limit: 50, ...query } as ListConversationsQueryDto)).data;
+  const ids = async (user: AuthenticatedUser, query: Partial<ListConversationsQueryDto>) =>
+    (await find(user, query)).map((c) => c.id);
+
+  beforeAll(async () => {
+    db = new PrismaClient({ datasourceUrl: url });
+    chats = new ConversationsService(
+      db as never,
+      { toClientUrl: (_id: string, stored: string | null) => stored } as never,
+      live as never,
+    );
+    notes = new NotesService(db as never, chats, live as never);
+    labels = new LabelsService(db as never, chats);
+    assignments = new AssignmentsService(db as never, chats);
+    numbers = new WhatsAppNumbersService(db as never, live as never);
+
+    const org = (name: string) =>
+      db.organization.create({ data: { name, slug: `${name}-${Date.now()}-${Math.random()}` } });
+    orgId = (await org('test-a')).id;
+    otherOrgId = (await org('test-b')).id;
+    owner = await person(orgId, 'Olivia', Role.OWNER);
+    sara = await person(orgId, 'Sara', Role.AGENT);
+    omar = await person(orgId, 'Omar', Role.AGENT);
+    stranger = await person(otherOrgId, 'Eve', Role.OWNER);
+    sales = await number(orgId, 'sales', [sara]);
+    support = await number(orgId, 'support', [omar]);
+  });
+
+  afterAll(async () => {
+    await db.organization.deleteMany({ where: { id: { in: [orgId, otherOrgId] } } });
+    await db.user.deleteMany({
+      where: { id: { in: [owner, sara, omar, stranger].map((u) => u.userId) } },
+    });
+    await db.$disconnect();
+  });
+
+  describe('who sees what', () => {
+    it("shows an agent the same customer's other chats only where the agent may see them", async () => {
+      const onSales = await chat('5550001');
+      const onSupport = await chat('5550001', support);
+      expect((await chats.related(owner, onSales)).map((c) => c.id)).toEqual([onSupport]);
+      expect(await chats.related(sara, onSales)).toEqual([]);
+    });
+
+    it('never finds hidden chats by searching, in messages, notes, names or labels', async () => {
+      const hidden = await chat('Zebediah', support);
+      await receive(hidden, 'the turquoise lamp');
+      await notes.create(owner, hidden, { text: 'wants turquoise only' });
+      await labels.attach(owner, hidden, (await labels.create(owner, 'turquoise-fans')).id);
+      for (const q of ['turquoise lamp', 'turquoise only', 'Zebediah', 'turquoise-fans']) {
+        expect(await ids(owner, { q })).toEqual([hidden]);
+        expect(await ids(omar, { q })).toEqual([hidden]);
+        expect(await ids(sara, { q })).toEqual([]);
+        expect(await ids(stranger, { q })).toEqual([]);
+      }
+    });
+
+    it('keeps notes, messages and labels from people who cannot open the chat', async () => {
+      const hidden = await chat('5550002', support);
+      await expect(notes.list(sara, hidden)).rejects.toThrow();
+      await expect(notes.create(sara, hidden, { text: 'x' })).rejects.toThrow();
+      await expect(notes.list(stranger, hidden)).rejects.toThrow();
+      await expect(chats.listMessages(sara, hidden, { limit: 10 } as never)).rejects.toThrow();
+      const label = await labels.create(owner, 'vip');
+      await expect(labels.attach(sara, hidden, label.id)).rejects.toThrow();
+    });
+
+    it("refuses another organization's label", async () => {
+      const mine = await chat('5550003');
+      const theirs = await labels.create(stranger, 'theirs');
+      await expect(labels.attach(owner, mine, theirs.id)).rejects.toThrow(/Label not found/);
+      await expect(labels.remove(owner, theirs.id)).rejects.toThrow();
+    });
+
+    it('drops mentions of people who cannot open the chat, and counts the rest until read', async () => {
+      const id = await chat('5550004');
+      const note = await notes.create(owner, id, {
+        text: 'hi',
+        mentionedUserIds: [sara.userId, omar.userId, stranger.userId, owner.userId],
+      });
+      expect(note.mentionedUserIds).toEqual([sara.userId]);
+      expect((await chats.counts(sara)).mentions).toEqual([id]);
+      expect((await chats.counts(omar)).mentions).toEqual([]);
+
+      // Losing access also ends the mention.
+      await assignments.assign(owner, id, omar.userId);
+      expect((await chats.counts(sara)).mentions).toEqual([]);
+      await assignments.unassign(owner, id);
+      await chats.markRead(sara, id);
+      expect((await chats.counts(sara)).mentions).toEqual([]);
+    });
+  });
+
+  describe('waiting for a reply', () => {
+    it('starts at the first unanswered message and ends with a reply from the phone', async () => {
+      const id = await chat('5551001');
+      const first = await receive(id, 'hello?', ago(10 * MINUTE));
+      await receive(id, 'anyone?', ago(5 * MINUTE));
+      expect((await row(id)).waitingSince).toEqual(first.createdAt);
+      await phoneSent(id, 'phone-1', 'yes');
+      expect(await row(id)).toMatchObject({ waitingSince: null, unreadCount: 0 });
+    });
+
+    it('is the same as before after Resolve and Undo', async () => {
+      const id = await chat('5551002');
+      await receive(id, 'an old question', ago(90 * DAY));
+      await chats.settleHistory(id); // imported history is not waiting
+      expect((await row(id)).waitingSince).toBeNull();
+      await chats.updateStatus(owner, id, ConversationStatus.RESOLVED);
+      await chats.updateStatus(owner, id, ConversationStatus.OPEN);
+      expect((await row(id)).waitingSince).toBeNull();
+
+      const fresh = await receive(id, 'a new question');
+      await chats.updateStatus(owner, id, ConversationStatus.RESOLVED);
+      expect((await row(id)).waitingSince).toBeNull();
+      await chats.updateStatus(owner, id, ConversationStatus.OPEN);
+      expect((await row(id)).waitingSince).toEqual(fresh.createdAt);
+    });
+
+    it('counts only new messages when a customer writes to a resolved chat', async () => {
+      const id = await chat('5551003');
+      await receive(id, 'thanks, bye', ago(20 * MINUTE));
+      await chats.updateStatus(owner, id, ConversationStatus.RESOLVED);
+      const next = await receive(id, 'one more thing');
+      expect(await row(id)).toMatchObject({ status: 'OPEN', waitingSince: next.createdAt });
+    });
+
+    it('keeps a message that arrives late in its place', async () => {
+      const id = await chat('5551004');
+      const newest = await receive(id, 'second');
+      await receive(id, 'first, delayed', ago(60 * MINUTE));
+      const stored = await row(id);
+      expect(stored).toMatchObject({ lastMessageId: newest.id, lastMessagePreview: 'second', unreadCount: 2 });
+      expect(Date.now() - stored.waitingSince!.getTime()).toBeGreaterThan(59 * MINUTE);
+    });
+  });
+
+  describe('our own sends coming back', () => {
+    const status = async (id: string) =>
+      db.message.findUniqueOrThrow({ where: { id }, select: { status: true, waMessageId: true } });
+
+    it('confirms the message being sent, not an older identical one', async () => {
+      const id = await chat('5552001');
+      const older = await write(id, 'ok');
+      await chats.markMessageFailed(older.id, { reason: 'unknown', canRetry: false });
+      const current = await write(id, 'ok');
+      expect((await phoneSent(id, 'echo-1', 'ok'))?.message.id).toBe(current.id);
+      await chats.markMessageSent(current.id, 'echo-1');
+      expect(await status(current.id)).toEqual({ status: 'SENT', waMessageId: 'echo-1' });
+      expect((await status(older.id)).status).toBe('FAILED');
+    });
+
+    it('only matches the same text', async () => {
+      const id = await chat('5552002');
+      const pending = await write(id, 'price is 40');
+      expect((await phoneSent(id, 'echo-2', 'something else'))?.created).toBe(true);
+      expect((await status(pending.id)).status).toBe('PENDING');
+    });
+
+    it('moves the id, with its receipt, to the message the provider answered for', async () => {
+      const id = await chat('5552003');
+      const older = await write(id, 'same');
+      await chats.markMessageFailed(older.id, { reason: 'unknown', canRetry: false });
+      await phoneSent(id, 'echo-3', 'same'); // taken for the older one
+      const current = await write(id, 'same');
+      await chats.updateMessageStatus(sales, 'echo-3', MessageStatus.DELIVERED);
+      await chats.markMessageSent(current.id, 'echo-3');
+      expect(await status(current.id)).toEqual({ status: 'DELIVERED', waMessageId: 'echo-3' });
+      expect(await status(older.id)).toEqual({ status: 'FAILED', waMessageId: null });
+    });
+
+    it('leaves one message when the event came before the answer', async () => {
+      const id = await chat('5552004');
+      const mine = await write(id, 'quick');
+      await db.message.create({
+        data: {
+          organizationId: orgId,
+          conversationId: id,
+          direction: MessageDirection.OUTBOUND,
+          text: 'quick',
+          status: MessageStatus.SENT,
+          waMessageId: 'echo-4',
+        },
+      });
+      await chats.markMessageSent(mine.id, 'echo-4');
+      expect(await db.message.count({ where: { conversationId: id } })).toBe(1);
+      expect((await row(id)).lastMessageId).toBe(mine.id);
+    });
+  });
+
+  it('stores messages that hit one chat at the same moment', async () => {
+    const id = await chat('5553001');
+    await receive(id, 'hello');
+    for (let round = 0; round < 8; round++) {
+      await Promise.all([
+        ...[1, 2, 3].map((n) => write(id, `reply ${round}-${n}`)),
+        ...[1, 2, 3].map((n) => receive(id, `question ${round}-${n}`)),
+        chats.refreshWaiting(id),
+        chats.refreshWaiting(id),
+      ]);
+    }
+    expect(await db.message.count({ where: { conversationId: id } })).toBe(49);
+  });
+
+  describe('lists and search', () => {
+    it('leaves finished chats out of "Unassigned"', async () => {
+      const open = await chat('5554001');
+      const done = await chat('5554002');
+      await chats.updateStatus(owner, done, ConversationStatus.RESOLVED);
+      const found = await ids(owner, { scope: 'unassigned' } as never);
+      expect(found).toContain(open);
+      expect(found).not.toContain(done);
+    });
+
+    it('shows the newest matching message and treats % and _ as plain text', async () => {
+      const id = await chat('5554003');
+      await receive(id, 'Discount of 25% please', ago(2 * MINUTE));
+      await receive(id, 'and 25% again', ago(MINUTE));
+      const [found] = await find(owner, { q: '25%' });
+      expect(found).toMatchObject({ id, matchedText: 'and 25% again' });
+      expect(await ids(owner, { q: '2_%' })).toEqual([]);
+    });
+  });
+
+  it('reuses a label in any letter case, but not one that merely looks similar', async () => {
+    const vip = await labels.create(owner, 'V-P');
+    expect((await labels.create(owner, 'v-p')).id).toBe(vip.id);
+    expect((await labels.create(owner, 'V_P')).id).not.toBe(vip.id);
+    expect((await labels.create(owner, '%')).name).toBe('%');
+  });
+
+  it('tells people who lose a number, not only those who keep it', async () => {
+    const id = await number(orgId, 'spare', [sara]);
+    live.numberViewers.mockResolvedValue([owner.userId, sara.userId]);
+    await numbers.assignUsers(orgId, id, { userIds: [omar.userId, stranger.userId] });
+    expect(live.emitNumberUpdated).toHaveBeenLastCalledWith(orgId, id, [owner.userId, sara.userId]);
+    expect(await db.numberAssignment.findMany({ where: { whatsappNumberId: id }, select: { userId: true } })).toEqual([
+      { userId: omar.userId },
+    ]);
+    await numbers.remove(orgId, id);
+    expect(live.emitNumberUpdated).toHaveBeenLastCalledWith(orgId, id, [owner.userId, sara.userId]);
+  });
+});

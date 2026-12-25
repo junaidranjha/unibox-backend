@@ -79,8 +79,6 @@ async function main(): Promise<void> {
         whatsappNumberId: number.id,
         contactId: contact.id,
         status: ConversationStatus.OPEN,
-        lastMessagePreview: 'Hi there!',
-        lastMessageAt: new Date(),
         unreadCount: 1,
       },
       update: {},
@@ -109,6 +107,16 @@ async function main(): Promise<void> {
         },
       ],
       skipDuplicates: true,
+    });
+
+    // The list shows the newest message through this pointer. Real chats keep theirs.
+    const last = await prisma.message.findFirstOrThrow({
+      where: { conversationId: conversation.id },
+      orderBy: [{ createdAt: 'desc' }, { direction: 'desc' }],
+    });
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { lastMessageId: last.id, lastMessageAt: last.createdAt, lastMessagePreview: last.text },
     });
   }
 

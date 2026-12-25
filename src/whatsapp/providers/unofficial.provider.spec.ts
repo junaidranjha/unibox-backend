@@ -103,9 +103,44 @@ describe('UnofficialProvider', () => {
       await expect(provider().sendText(baseReq)).rejects.toThrow(/no messageId/);
     });
 
-    it('surfaces a network/timeout error as a retriable failure', async () => {
-      jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('aborted'));
-      await expect(provider().sendText(baseReq)).rejects.toThrow(/gateway unreachable/);
+    it.each([
+      ['a timeout', new Error('aborted'), false],
+      ['a dropped connection', Object.assign(new Error('x'), { cause: { code: 'ECONNRESET' } }), false],
+      ['a gateway that is down', Object.assign(new Error('x'), { cause: { code: 'ECONNREFUSED' } }), true],
+    ])('allows another try after %s only if nothing was sent', async (_name, error, canRetry) => {
+      jest.spyOn(globalThis, 'fetch').mockRejectedValue(error);
+      await expect(provider().sendText(baseReq)).rejects.toMatchObject({ canRetry });
+    });
+
+    it.each([
+      [400, true],
+      [429, true],
+      [500, false],
+      [504, false],
+    ])('after a %s answer, canRetry is %s', async (status, canRetry) => {
+      jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('x', { status }));
+      await expect(provider().sendText(baseReq)).rejects.toMatchObject({ canRetry });
+    });
+
+    it('sends a file with its name and caption, and voice without a caption', async () => {
+      const fetchSpy = jest
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async () => new Response(JSON.stringify({ messageId: 'id1' })));
+      const file = { ...baseReq, data: Buffer.from('abc'), caption: 'Menu', fileName: 'menu.pdf' };
+      await provider().sendMedia({ ...file, kind: 'document', mimeType: 'application/pdf' });
+      await provider().sendMedia({ ...file, kind: 'audio', mimeType: 'audio/ogg' });
+      expect(fetchSpy.mock.calls.map((c) => String(c[0]).split('/').pop())).toEqual([
+        'send-document',
+        'send-audio',
+      ]);
+      expect(JSON.parse(fetchSpy.mock.calls[0][1]!.body as string)).toEqual({
+        chatId: '14155551234@c.us',
+        base64: 'YWJj',
+        mimetype: 'application/pdf',
+        filename: 'menu.pdf',
+        caption: 'Menu',
+      });
+      expect(JSON.parse(fetchSpy.mock.calls[1][1]!.body as string).caption).toBeUndefined();
     });
   });
 

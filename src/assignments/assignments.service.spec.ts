@@ -4,14 +4,12 @@ import { Role } from '@prisma/client';
 import { AssignmentsService } from './assignments.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 
 describe('AssignmentsService', () => {
   let service: AssignmentsService;
   let prisma: any;
-  let conversations: jest.Mocked<Pick<ConversationsService, 'toDto' | 'userCanAccess'>>;
-  let realtime: { emitConversationUpdated: jest.Mock };
+  let conversations: jest.Mocked<Pick<ConversationsService, 'publish' | 'userCanAccess'>>;
 
   const owner: AuthenticatedUser = {
     userId: 'u-owner',
@@ -30,7 +28,7 @@ describe('AssignmentsService', () => {
 
   beforeEach(async () => {
     prisma = {
-      conversation: { findUnique: jest.fn(), findUniqueOrThrow: jest.fn() },
+      conversation: { findUnique: jest.fn() },
       conversationAssignment: {
         upsert: jest.fn(),
         deleteMany: jest.fn(),
@@ -43,18 +41,15 @@ describe('AssignmentsService', () => {
       numberAssignment: { findMany: jest.fn(), findFirst: jest.fn() },
     };
     conversations = {
-      toDto: jest.fn().mockReturnValue({ id: 'c1' }),
+      publish: jest.fn().mockResolvedValue({ id: 'c1' }),
       userCanAccess: jest.fn(),
     };
-    realtime = { emitConversationUpdated: jest.fn() };
-    prisma.conversation.findUniqueOrThrow.mockResolvedValue({ id: 'c1' });
 
     const module = await Test.createTestingModule({
       providers: [
         AssignmentsService,
         { provide: PrismaService, useValue: prisma },
         { provide: ConversationsService, useValue: conversations },
-        { provide: RealtimeGateway, useValue: realtime },
       ],
     }).compile();
     service = module.get(AssignmentsService);
@@ -150,7 +145,7 @@ describe('AssignmentsService', () => {
       prisma.conversationAssignment.findUnique.mockResolvedValue(null);
       prisma.conversationAssignment.createMany.mockResolvedValue({ count: 1 });
       await expect(service.assign(agent, 'c1', agent.userId)).resolves.toEqual({ id: 'c1' });
-      expect(realtime.emitConversationUpdated).toHaveBeenCalledTimes(1);
+      expect(conversations.publish).toHaveBeenCalledTimes(1);
     });
 
     it('is refused when the agent is not on the number', async () => {
@@ -172,7 +167,7 @@ describe('AssignmentsService', () => {
       expect(prisma.conversationAssignment.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({ where: { conversationId: 'c1', userId: agent.userId } }),
       );
-      expect(realtime.emitConversationUpdated).not.toHaveBeenCalled();
+      expect(conversations.publish).not.toHaveBeenCalled();
     });
 
     it('can be repeated on their own conversation', async () => {
@@ -196,7 +191,7 @@ describe('AssignmentsService', () => {
       conversations.userCanAccess.mockResolvedValue(false);
       prisma.conversationAssignment.deleteMany.mockResolvedValue({ count: 1 });
       await expect(service.unassign(agent, 'c1')).resolves.toEqual({ id: 'c1' });
-      expect(realtime.emitConversationUpdated).toHaveBeenCalledTimes(1);
+      expect(conversations.publish).toHaveBeenCalledTimes(1);
     });
 
     it("is refused for a colleague's conversation", async () => {

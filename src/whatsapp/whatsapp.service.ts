@@ -7,7 +7,13 @@ import { MetaCloudProvider } from './providers/meta-cloud.provider';
 import { ThreeSixtyDialogProvider } from './providers/threesixty-dialog.provider';
 import { UnofficialProvider } from './providers/unofficial.provider';
 import type { IWhatsAppProvider } from './providers/whatsapp-provider.interface';
-import type { SendTextRequest, SendTextResponse } from './whatsapp.types';
+import type {
+  DownloadedMedia,
+  DownloadMediaRequest,
+  SendMediaRequest,
+  SendTextRequest,
+  SendTextResponse,
+} from './whatsapp.types';
 
 /** Header our 360dialog webhook registration asks 360dialog to send with every event. */
 export const THREESIXTY_WEBHOOK_SECRET_HEADER = 'X-Unibox-Webhook-Secret';
@@ -50,6 +56,15 @@ export class WhatsAppService {
 
   sendText(req: SendTextRequest): Promise<SendTextResponse> {
     return this.providers[req.provider].sendText(req);
+  }
+
+  sendMedia(req: SendMediaRequest): Promise<SendTextResponse> {
+    return this.providers[req.provider].sendMedia(req);
+  }
+
+  /** Fetch a file a customer sent. */
+  downloadMedia(req: DownloadMediaRequest): Promise<DownloadedMedia> {
+    return this.providers[req.provider].downloadMedia(req);
   }
 
   /**

@@ -40,6 +40,7 @@ const mkPrisma = () => {
     membership: { delete: jest.fn() },
     numberAssignment: table(seedRows()),
     conversationAssignment: table(seedRows()),
+    invite: { updateMany: jest.fn() },
   };
   return {
     tx,
@@ -60,7 +61,7 @@ describe('UsersService.removeMember', () => {
     role: Role.ADMIN,
     membershipId: 'm-admin',
   };
-  const member = { id: 'm1', organizationId: 'org1', userId: 'u-agent', role: Role.AGENT as Role };
+  const member = { id: 'm1', organizationId: 'org1', userId: 'u-agent', role: Role.AGENT as Role, user: { email: 'agent@x' } };
 
   beforeEach(async () => {
     prisma = mkPrisma();
@@ -88,6 +89,15 @@ describe('UsersService.removeMember', () => {
     expect(prisma.tx.membership.delete).toHaveBeenCalledWith({ where: { id: 'm1' } });
     expect(prisma.tx.numberAssignment.state.rows).toEqual(remaining);
     expect(prisma.tx.conversationAssignment.state.rows).toEqual(remaining);
+  });
+
+  it('cancels open invites, so an old link cannot let the person back in', async () => {
+    prisma.membership.findUnique.mockResolvedValue(member);
+    await service.removeMember(admin, 'm1');
+    expect(prisma.tx.invite.updateMany).toHaveBeenCalledWith({
+      where: { organizationId: 'org1', email: 'agent@x', status: 'PENDING' },
+      data: { status: 'REVOKED' },
+    });
   });
 
   it('ends live sessions in this organization only after the removal commits', async () => {

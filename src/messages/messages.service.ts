@@ -1,18 +1,40 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import type { Message, WhatsAppNumber } from '@prisma/client';
+import { MessageType } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
-import { ConversationsService } from 'src/conversations/conversations.service';
+import { OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
+import { ConversationsService, type ConversationRow } from 'src/conversations/conversations.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
-import type { MessageDto, SendMessageDto } from 'src/conversations/dto/conversation.dto';
+import type {
+  MessageDto,
+  SendMediaDto,
+  SendMessageDto,
+} from 'src/conversations/dto/conversation.dto';
+import { checkFile, kindOf, MESSAGE_TYPES, type UploadedFile } from './outgoing-file';
 
+/**
+ * Sending. Once a message is stored, a provider's refusal is part of the message (status FAILED and
+ * a reason), not an error response: the message exists and can be tried again.
+ */
 @Injectable()
 export class MessagesService {
+  private readonly logger = new Logger(MessagesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly conversations: ConversationsService,
     private readonly whatsapp: WhatsAppService,
     private readonly realtime: RealtimeGateway,
+    private readonly storage: MediaStorageService,
   ) {}
 
   async send(
@@ -21,57 +43,155 @@ export class MessagesService {
     dto: SendMessageDto,
   ): Promise<MessageDto> {
     const text = dto.text.trim();
-    if (!text) throw new BadRequestException('text required');
+    if (!text) throw new BadRequestException('Write a message first');
+    const { conv, number } = await this.loadForSending(user, conversationId);
 
+    const { message, created } = await this.conversations.recordOutboundPlaceholder({
+      conversationId,
+      organizationId: user.organizationId,
+      sentByUserId: user.userId,
+      text,
+      clientId: dto.clientId,
+    });
+    return created ? this.deliver(conv, number, message, 'created') : this.dto(message);
+  }
+
+  async sendMedia(
+    user: AuthenticatedUser,
+    conversationId: string,
+    file: UploadedFile | undefined,
+    dto: SendMediaDto,
+  ): Promise<MessageDto> {
+    const { kind, mimeType, fileName } = checkFile(file);
+    const caption = dto.caption?.replace(/\0/g, '').trim() || undefined;
+    if (caption && kind === 'audio') {
+      throw new BadRequestException('WhatsApp does not allow text with an audio file. Send it separately.');
+    }
+    const { conv, number } = await this.loadForSending(user, conversationId);
+
+    const mediaUrl = await this.storage.save(conversationId, file!.buffer, mimeType);
+    let recorded: Awaited<ReturnType<ConversationsService['recordOutboundPlaceholder']>>;
+    try {
+      recorded = await this.conversations.recordOutboundPlaceholder({
+        conversationId,
+        organizationId: user.organizationId,
+        sentByUserId: user.userId,
+        type: MESSAGE_TYPES[kind],
+        text: caption,
+        mediaUrl,
+        fileName,
+        clientId: dto.clientId,
+      });
+    } catch (err) {
+      await this.storage.remove(mediaUrl);
+      throw err;
+    }
+    if (recorded.created) return this.deliver(conv, number, recorded.message, 'created');
+    await this.storage.remove(mediaUrl); // a repeated request: the first one's file is in use
+    return this.dto(recorded.message);
+  }
+
+  /** Try a refused message again. The same message is reused, so there is never a second copy. */
+  async retry(
+    user: AuthenticatedUser,
+    conversationId: string,
+    messageId: string,
+  ): Promise<MessageDto> {
+    const { conv, number } = await this.loadForSending(user, conversationId);
+    const message = await this.conversations.claimForRetry(conversationId, messageId);
+    if (!message) {
+      const exists = await this.prisma.message.findFirst({
+        where: { id: messageId, conversationId },
+        select: { id: true },
+      });
+      if (!exists) throw new NotFoundException();
+      throw new ConflictException('This message cannot be sent again. It may already be on its way.');
+    }
+    return this.deliver(conv, number, message, 'updated');
+  }
+
+  private async loadForSending(
+    user: AuthenticatedUser,
+    conversationId: string,
+  ): Promise<{ conv: ConversationRow; number: WhatsAppNumber }> {
     const conv = await this.conversations.loadAccessible(user, conversationId);
     const number = await this.prisma.whatsAppNumber.findUniqueOrThrow({
       where: { id: conv.whatsappNumberId },
     });
     if (!number.isActive) {
-      throw new BadRequestException(
-        'This WhatsApp number is disabled or disconnected. Reconnect it before sending messages.',
-      );
+      throw new BadRequestException(`${number.displayName} is turned off, so nothing was sent.`);
     }
+    if (!number.isConnected) {
+      throw new BadRequestException(`${number.displayName} is not connected, so nothing was sent.`);
+    }
+    return { conv, number };
+  }
 
-    const placeholder = await this.conversations.recordOutboundPlaceholder({
-      conversationId,
-      organizationId: user.organizationId,
-      sentByUserId: user.userId,
-      text,
-    });
+  private async deliver(
+    conv: ConversationRow,
+    number: WhatsAppNumber,
+    message: Message,
+    event: 'created' | 'updated',
+  ): Promise<MessageDto> {
+    const { organizationId, id: conversationId } = conv;
+    const payload = { conversationId, message: this.dto(message) };
+    // Tell the team at once, so everyone sees the message as "sending".
+    if (event === 'created') this.realtime.emitMessageCreated(organizationId, number.id, payload);
+    else this.realtime.emitMessageUpdated(organizationId, number.id, payload);
 
-    // Emit optimistic update immediately so the sender's UI reflects pending status.
-    this.realtime.emitMessageCreated(user.organizationId, conv.whatsappNumberId, {
-      conversationId,
-      message: this.conversations.messageToDto(placeholder),
-    });
-
+    let result: Message;
     try {
-      const { waMessageId } = await this.whatsapp.sendText({
-        provider: number.provider,
-        phoneNumberId: number.phoneNumberId,
-        accessToken: number.accessToken,
-        to: conv.contact.waId,
-        body: text,
-      });
-      const sent = await this.conversations.markMessageSent(placeholder.id, waMessageId);
-      const dtoSent = this.conversations.messageToDto(sent);
-      this.realtime.emitMessageUpdated(user.organizationId, conv.whatsappNumberId, {
-        conversationId,
-        message: dtoSent,
-      });
-      return dtoSent;
+      const { waMessageId } = await this.sendToProvider(number, conv.contact.waId, message);
+      result = await this.conversations.markMessageSent(message.id, waMessageId);
     } catch (err) {
-      const failed = await this.conversations.markMessageFailed(
-        placeholder.id,
-        err instanceof Error ? err.message : 'send failed',
+      this.logger.warn(`Message ${message.id} not sent: ${(err as Error).message}`);
+      result = await this.conversations.markMessageFailed(
+        message.id,
+        err instanceof WhatsAppSendError
+          ? err
+          : { reason: OUTCOME_UNKNOWN, canRetry: false },
       );
-      const dtoFailed = this.conversations.messageToDto(failed);
-      this.realtime.emitMessageUpdated(user.organizationId, conv.whatsappNumberId, {
-        conversationId,
-        message: dtoFailed,
-      });
-      throw new BadRequestException(dtoFailed.errorMessage ?? 'send failed');
     }
+    const dto = this.dto(result);
+    this.realtime.emitMessageUpdated(organizationId, number.id, { conversationId, message: dto });
+    await this.conversations.publish(conversationId);
+    return dto;
+  }
+
+  private async sendToProvider(
+    number: WhatsAppNumber,
+    to: string,
+    message: Message,
+  ): Promise<{ waMessageId: string }> {
+    const route = {
+      provider: number.provider,
+      phoneNumberId: number.phoneNumberId,
+      accessToken: number.accessToken,
+      to,
+    };
+    if (message.type === MessageType.TEXT) {
+      return this.whatsapp.sendText({ ...route, body: message.text ?? '' });
+    }
+    let file: { data: Buffer; mimeType: string };
+    try {
+      file = await this.storage.read(message.mediaUrl);
+    } catch (err) {
+      throw new WhatsAppSendError(
+        `stored file missing: ${(err as Error).message}`,
+        'The file is no longer available. Attach it again.',
+        false,
+      );
+    }
+    return this.whatsapp.sendMedia({
+      ...route,
+      ...file,
+      kind: kindOf(file.mimeType),
+      fileName: message.fileName ?? undefined,
+      caption: message.text ?? undefined,
+    });
+  }
+
+  private dto(message: Message): MessageDto {
+    return this.conversations.messageToDto(message);
   }
 }

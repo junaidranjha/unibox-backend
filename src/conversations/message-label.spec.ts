@@ -25,7 +25,7 @@ describe('message labels', () => {
   });
 
   it('names media and leaves text messages alone', () => {
-    expect(previewOf(IMAGE, 'a caption')).toBe('Photo');
+    expect(previewOf(IMAGE, 'a caption')).toBe('Photo: a caption');
     expect(previewOf(AUDIO, null, { type: 'voice' })).toBe('Voice message');
     expect(previewOf(TEXT, 'x'.repeat(200))).toBe('x'.repeat(160));
     expect(messageLabel(TEXT, null)).toBeNull();
