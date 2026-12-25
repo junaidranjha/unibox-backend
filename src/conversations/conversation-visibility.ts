@@ -32,3 +32,23 @@ export function visibleConversationsWhere(viewer: {
     ],
   };
 }
+
+/**
+ * Which numbers a user may list. An agent gets the numbers they staff, plus any number that has a
+ * conversation assigned to them, so every conversation they can open still shows its number.
+ */
+export function visibleNumbersWhere(viewer: {
+  userId: string;
+  role: Role;
+  organizationId: string;
+}): Prisma.WhatsAppNumberWhereInput {
+  const { userId, role, organizationId } = viewer;
+  if (role === Role.OWNER || role === Role.ADMIN) return { organizationId };
+  return {
+    organizationId,
+    OR: [
+      { assignments: { some: { organizationId, userId } } },
+      { conversations: { some: { organizationId, assignment: { userId } } } },
+    ],
+  };
+}

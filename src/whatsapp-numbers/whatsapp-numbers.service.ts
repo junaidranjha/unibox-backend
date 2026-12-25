@@ -1,5 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
+import { WhatsAppProvider, type Role, type WhatsAppNumber } from '@prisma/client';
+import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
 import { PrismaService } from 'src/prisma/prisma.service';
 import type {
   AssignUsersDto,
@@ -20,9 +21,14 @@ export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId
 export class WhatsAppNumbersService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async list(organizationId: string): Promise<WhatsAppNumberDto[]> {
+  /** The numbers this user may see; agents do not get the whole organization's list. */
+  async list(viewer: {
+    userId: string;
+    role: Role;
+    organizationId: string;
+  }): Promise<WhatsAppNumberDto[]> {
     const numbers = await this.prisma.whatsAppNumber.findMany({
-      where: { organizationId },
+      where: visibleNumbersWhere(viewer),
       include: { assignments: true },
       orderBy: { createdAt: 'asc' },
     });

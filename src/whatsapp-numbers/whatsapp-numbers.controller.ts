@@ -36,7 +36,7 @@ export class WhatsAppNumbersController {
 
   @Get()
   list(@CurrentUser() user: AuthenticatedUser): Promise<WhatsAppNumberDto[]> {
-    return this.numbers.list(user.organizationId);
+    return this.numbers.list(user);
   }
 
   @Post()
