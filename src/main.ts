@@ -9,6 +9,7 @@ import { AppModule } from './app.module';
 import { setUpHttp } from './http-setup';
 import { CorsIoAdapter } from './realtime/cors-io.adapter';
 import type { Env } from './config/env.schema';
+import { APP_NAME } from 'src/common/brand';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -41,7 +42,7 @@ async function bootstrap(): Promise<void> {
   const docs = config.get('NODE_ENV', { infer: true }) !== 'production';
   if (docs) {
     const swagger = new DocumentBuilder()
-      .setTitle('Unibox API')
+      .setTitle(`${APP_NAME} API`)
       .setDescription('Multi-tenant WhatsApp Business inbox')
       .setVersion('1.0')
       .addBearerAuth()
@@ -52,7 +53,7 @@ async function bootstrap(): Promise<void> {
   const port = config.get('PORT', { infer: true });
   await app.listen(port);
   // eslint-disable-next-line no-console
-  console.log(`Unibox API listening on :${port}${docs ? ' (docs: /api/docs)' : ''}`);
+  console.log(`${APP_NAME} API listening on :${port}${docs ? ' (docs: /api/docs)' : ''}`);
 }
 
 void bootstrap();

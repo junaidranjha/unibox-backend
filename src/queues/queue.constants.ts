@@ -2,6 +2,8 @@ export const QUEUE_NAMES = {
   WEBHOOK: 'whatsapp-webhook',
   OUTBOUND: 'whatsapp-outbound',
   MEDIA: 'whatsapp-media',
+  MAIL: 'mail',
+  CLEANUP: 'cleanup',
 } as const;
 
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
@@ -37,4 +39,10 @@ export interface MediaJobData {
   mediaId: string;
   /** Gateway only. */
   chatId?: string;
+}
+
+/** Only the address: the worker makes the link, so no usable link is ever stored in Redis. */
+export interface MailJobData {
+  kind: 'password-reset' | 'password-changed';
+  email: string;
 }

@@ -1,5 +1,5 @@
 // Shape of relevant Meta WhatsApp Cloud API payloads.
-// Narrow to what Unibox consumes; extend as more types are supported.
+// Narrow to what ingeniousTrio consumes; extend as more types are supported.
 
 export interface MetaWebhookChange {
   value: {

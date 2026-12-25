@@ -1,6 +1,6 @@
-# Unibox Backend
+# ingeniousTrio Backend
 
-NestJS 10 + Prisma + Postgres + Redis + BullMQ + Socket.IO. Multi-tenant API for the Unibox
+NestJS 10 + Prisma + Postgres + Redis + BullMQ + Socket.IO. Multi-tenant API for the ingeniousTrio
 WhatsApp Business inbox.
 
 ## Stack
@@ -22,7 +22,7 @@ WhatsApp Business inbox.
 ```bash
 cp .env.example .env
 npm install
-docker compose up -d          # postgres + redis
+docker compose up -d          # postgres, redis and a test mailbox (http://localhost:8025)
 npm run prisma:migrate        # creates schema
 npm run seed                  # demo org + users + conversations
 npm run dev                   # http://localhost:4000, docs at /api/docs
@@ -49,6 +49,8 @@ a send that cannot be made is stored as `FAILED`. The app still boots with only 
 
 Production does not start without `TOKEN_ENCRYPTION_KEY` (encrypts saved WhatsApp tokens),
 `TRUST_PROXY` (how many proxies are in front, for the sign-in limits) and two different, real JWT secrets.
+
+Without `SMTP_HOST`, "Forgot password?" is off in production, and elsewhere mails are written to the log.
 
 ## Scripts
 
@@ -118,7 +120,7 @@ ngrok http 4000
 
 ## Embedded Signup (feature-flagged)
 
-Unibox ships with Meta's Embedded Signup wired in but **off by default**. Flip the two flags
+ingeniousTrio ships with Meta's Embedded Signup wired in but **off by default**. Flip the two flags
 below only after you've completed Meta App Review for `whatsapp_business_management` +
 `whatsapp_business_messaging` and configured an Embedded Signup "configuration" in your app.
 
@@ -173,7 +175,7 @@ Flow ([threesixty-dialog-onboarding.service.ts](src/whatsapp-numbers/threesixty-
    the customer there to sign in and connect their WhatsApp number.
 2. 360dialog redirects back to `/numbers/360dialog/callback?channels=["<id>"]`.
 3. `POST /whatsapp-numbers/360dialog/connect` uses your **partner** credentials to generate a
-   channel API key, read the number's details, point the channel webhook at Unibox, and persist
+   channel API key, read the number's details, point the channel webhook at ingeniousTrio, and persist
    the number as a `THREESIXTYDIALOG` row.
 
 > Some 360dialog Partner API endpoints/field names are version-sensitive. The service marks those

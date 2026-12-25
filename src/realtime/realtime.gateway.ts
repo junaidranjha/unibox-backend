@@ -11,7 +11,7 @@ import {
 import type { Subscription } from 'rxjs';
 import { Server, Socket } from 'socket.io';
 import type { Env } from 'src/config/env.schema';
-import type { JwtAccessPayload } from 'src/auth/strategies/jwt.strategy';
+import { isFromOldPassword, type JwtAccessPayload } from 'src/auth/strategies/jwt.strategy';
 import {
   SessionEventsService,
   type SessionRevocation,
@@ -99,11 +99,16 @@ export class RealtimeGateway
 
       const membership = await this.prisma.membership.findUnique({
         where: { id: payload.mid },
-        select: { userId: true, organizationId: true },
+        select: {
+          userId: true,
+          organizationId: true,
+          user: { select: { passwordChangedAt: true } },
+        },
       });
       if (membership?.userId !== payload.sub || membership.organizationId !== payload.org) {
         throw new Error('Membership no longer exists');
       }
+      if (isFromOldPassword(payload, membership.user)) throw new Error('Password was changed');
       if (!client.connected) return;
       this.disconnectAtExpiry(client, payload.exp * 1000);
       this.logger.debug(`socket connected user=${payload.sub} org=${payload.org}`);

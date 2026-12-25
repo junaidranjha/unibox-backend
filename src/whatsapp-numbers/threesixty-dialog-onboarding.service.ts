@@ -41,7 +41,7 @@ interface ChannelDetails {
  * 2. Customer completes WhatsApp signup inside 360dialog's hosted flow.
  * 3. 360dialog redirects back with ?client=<id>&channels=["<channelId>"].
  * 4. connect(): using PARTNER credentials, generate a channel API key, read the
- *    number details, point the channel webhook at Unibox, and persist the number.
+ *    number details, point the channel webhook at ingeniousTrio, and persist the number.
  */
 @Injectable()
 export class ThreeSixtyDialogOnboardingService {
@@ -166,7 +166,7 @@ export class ThreeSixtyDialogOnboardingService {
   }
 
   /**
-   * Point this channel's webhook at Unibox so inbound messages flow in. 360dialog does not sign
+   * Point this channel's webhook at ingeniousTrio so inbound messages flow in. 360dialog does not sign
    * events; it sends back the custom headers registered here, which is how we authenticate it.
    */
   private async setChannelWebhook(apiKey: string): Promise<void> {

@@ -125,7 +125,7 @@ suite('chat rules on a real database', () => {
     notes = new NotesService(db as never, chats, live as never);
     labels = new LabelsService(db as never, chats);
     assignments = new AssignmentsService(db as never, chats, live as never);
-    numbers = new WhatsAppNumbersService(db as never, live as never, noKey);
+    numbers = new WhatsAppNumbersService(db as never, live as never, noKey, { markChats: jest.fn(), start: jest.fn() } as never);
 
     const org = (name: string) =>
       db.organization.create({ data: { name, slug: `${name}-${Date.now()}-${Math.random()}` } });

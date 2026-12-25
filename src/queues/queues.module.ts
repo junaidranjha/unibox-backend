@@ -17,12 +17,13 @@ import { QUEUE_NAMES } from './queue.constants';
         defaultJobOptions: {
           attempts: 5,
           backoff: { type: 'exponential', delay: 2000 },
-          removeOnComplete: 500,
-          removeOnFail: 1000,
+          // Jobs hold customer messages, so they must not outlive their use.
+          removeOnComplete: true,
+          removeOnFail: { age: 7 * 24 * 60 * 60, count: 1000 },
         },
       }),
     }),
-    BullModule.registerQueue({ name: QUEUE_NAMES.WEBHOOK }, { name: QUEUE_NAMES.OUTBOUND }, { name: QUEUE_NAMES.MEDIA }),
+    BullModule.registerQueue(...Object.values(QUEUE_NAMES).map((name) => ({ name }))),
   ],
   exports: [BullModule],
 })

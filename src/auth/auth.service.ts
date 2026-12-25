@@ -25,6 +25,10 @@ import type {
   LoginDto,
   SignupDto,
 } from './dto/auth.dto';
+import { APP_NAME } from 'src/common/brand';
+
+/** For long random tokens only, never for passwords. */
+export const hashToken = (token: string): string => createHash('sha256').update(token).digest('hex');
 
 @Injectable()
 export class AuthService {
@@ -56,6 +60,7 @@ export class AuthService {
     const slug = await this.uniqueSlug(orgName);
 
     const { user, membership, organization } = await this.prisma.$transaction(async (tx) => {
+      if (existing) await this.holdAccount(tx, existing);
       const organization = await tx.organization.create({
         data: { name: orgName, slug },
       });
@@ -92,6 +97,21 @@ export class AuthService {
       );
     }
     return this.buildAuthResponse(user, membership, membership.organization.name);
+  }
+
+  /**
+   * Ask for the password again before something that cannot be undone. A wrong one is a 400, because
+   * the app takes a 401 for an expired session.
+   */
+  async confirmPassword(user: { userId: string; email: string }, password: string, ip: string): Promise<void> {
+    const account = await this.prisma.user.findUnique({
+      where: { id: user.userId },
+      select: { passwordHash: true },
+    });
+    if (!account) throw new UnauthorizedException('Invalid session'); // just deleted by another request
+    if (!(await this.passwordMatches(user.email, account.passwordHash, password, ip))) {
+      throw new BadRequestException('That password is not right. Nothing was deleted.');
+    }
   }
 
   /**
@@ -132,7 +152,7 @@ export class AuthService {
     const membership = user?.memberships[0];
     if (!user || !membership || !user.refreshTokenHash) throw new UnauthorizedException('Session expired');
 
-    const hashed = this.hashToken(refreshToken);
+    const hashed = hashToken(refreshToken);
     if (hashed !== user.refreshTokenHash) throw new UnauthorizedException('Session expired');
 
     return this.buildAuthResponse(user, membership, membership.organization.name);
@@ -156,7 +176,7 @@ export class AuthService {
     if (existingMember) throw new ConflictException('User already a member');
 
     const token = randomBytes(32).toString('base64url');
-    const tokenHash = this.hashToken(token);
+    const tokenHash = hashToken(token);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
     await this.prisma.$transaction([
@@ -193,7 +213,7 @@ export class AuthService {
   /** The invite this link belongs to, or an error that says why it cannot be used. */
   private async findOpenInvite(token: string) {
     const invite = await this.prisma.invite.findUnique({
-      where: { tokenHash: this.hashToken(token) },
+      where: { tokenHash: hashToken(token) },
       include: { organization: true, invitedBy: { select: { name: true } } },
     });
     if (!invite) throw new NotFoundException('This invite link is not valid. Ask for a new one.');
@@ -233,13 +253,14 @@ export class AuthService {
       !(await this.passwordMatches(existing.email, existing.passwordHash, dto.password, ip))
     ) {
       throw new UnauthorizedException(
-        'This email already has a Unibox account. Enter its existing password to join.',
+        `This email already has an ${APP_NAME} account. Enter its existing password to join.`,
       );
     }
     const passwordHash = existing?.passwordHash ?? (await argon2.hash(dto.password));
 
     const { user, membership } = await this.prisma.$transaction(async (tx) => {
-      // Consume the invite first: only one concurrent request can move it out of PENDING.
+      if (existing) await this.holdAccount(tx, existing);
+      // Consume the invite before joining: only one concurrent request can move it out of PENDING.
       const consumed = await tx.invite.updateMany({
         where: { id: invite.id, status: InviteStatus.PENDING },
         data: { status: InviteStatus.ACCEPTED, acceptedAt: new Date() },
@@ -268,6 +289,15 @@ export class AuthService {
 
     await this.limits.remember(placeOf(user.email, ip), KNOWN_PLACE_MS);
     return this.buildAuthResponse(user, membership, invite.organization.name);
+  }
+
+  /**
+   * Keeps an account that is about to join a workspace from being deleted meanwhile. Writing the row
+   * locks it, and finds nothing if the account was deleted or its password changed since we read it.
+   */
+  private async holdAccount(tx: Prisma.TransactionClient, { id, passwordHash }: User): Promise<void> {
+    const { count } = await tx.user.updateMany({ where: { id, passwordHash }, data: { passwordHash } });
+    if (count !== 1) throw new ConflictException('This account just changed. Try again.');
   }
 
   private async createUser(
@@ -304,10 +334,12 @@ export class AuthService {
       secret: this.config.get('JWT_REFRESH_SECRET', { infer: true }),
       expiresIn: this.config.get('JWT_REFRESH_TTL', { infer: true }),
     });
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { refreshTokenHash: this.hashToken(refreshToken) },
+    // Not if the password was changed since we read it: that must end this session too.
+    const { count } = await this.prisma.user.updateMany({
+      where: { id: user.id, passwordHash: user.passwordHash },
+      data: { refreshTokenHash: hashToken(refreshToken) },
     });
+    if (count !== 1) throw new UnauthorizedException('Session expired');
 
     return {
       tokens: { accessToken, refreshToken },
@@ -321,10 +353,6 @@ export class AuthService {
         canHandOver: membership.canHandOver,
       },
     };
-  }
-
-  private hashToken(token: string): string {
-    return createHash('sha256').update(token).digest('hex');
   }
 
   private async uniqueSlug(name: string): Promise<string> {

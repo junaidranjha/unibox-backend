@@ -1,16 +1,19 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InviteStatus, Role, type Membership, type User } from '@prisma/client';
+import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthService, cancelInvites } from 'src/auth/auth.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { closeAccount, leaveWorkspace, lockUser } from './close-account';
 import type {
   CreatedInviteDto,
   InviteDto,
@@ -174,13 +177,38 @@ export class UsersService {
     // The user may belong to other organizations, so only this one's assignments are cleared.
     const scope = { organizationId: actor.organizationId, userId: membership.userId };
     await this.prisma.$transaction(async (tx) => {
-      await tx.membership.delete({ where: { id: membershipId } });
-      await tx.numberAssignment.deleteMany({ where: scope });
-      await tx.conversationAssignment.deleteMany({ where: scope });
-      await cancelInvites(tx, actor.organizationId, { email: membership.user.email });
-      await cancelInvites(tx, actor.organizationId, { invitedById: membership.userId });
+      await leaveWorkspace(tx, { ...scope, email: membership.user.email });
     });
     this.sessionEvents.revoke(scope);
+  }
+
+  /** Deletes the person's account and takes them out of every workspace. Owners delete the workspace. */
+  async deleteMe(user: AuthenticatedUser, password: string, ip: string): Promise<void> {
+    await this.auth.confirmPassword(user, password, ip);
+    await retryDeadlock(() =>
+      this.prisma.$transaction(async (tx) => {
+        await lockUser(tx, user.userId); // before looking, or they could join another workspace meanwhile
+        const memberships = await tx.membership.findMany({
+          where: { userId: user.userId },
+          select: { organizationId: true, role: true, organization: { select: { name: true } } },
+        });
+        const owned = memberships.find((m) => m.role === Role.OWNER);
+        if (owned) {
+          throw new ConflictException(
+            `You own the workspace "${owned.organization.name}". Sign in to it and delete it first.`,
+          );
+        }
+        const organizationIds = memberships.map((m) => m.organizationId);
+        for (const organizationId of organizationIds) {
+          await leaveWorkspace(tx, { organizationId, userId: user.userId, email: user.email });
+        }
+        await tx.invite.deleteMany({
+          where: { organizationId: { in: organizationIds }, email: user.email },
+        });
+        await closeAccount(tx, user.userId);
+      }, DELETE_TX),
+    );
+    this.sessionEvents.revoke({ userId: user.userId });
   }
 }
 

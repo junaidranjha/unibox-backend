@@ -5,9 +5,11 @@ import {
   NotFoundException,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
-import { NumberColor, WhatsAppProvider, type Role, type WhatsAppNumber } from '@prisma/client';
+import { NumberColor, Prisma, WhatsAppProvider, type Role, type WhatsAppNumber } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
+import { FileCleanupService } from 'src/media/file-cleanup.service';
+import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type {
@@ -16,6 +18,7 @@ import type {
   UpdateWhatsAppNumberDto,
   WhatsAppNumberDto,
 } from './dto/whatsapp-number.dto';
+import { APP_NAME } from 'src/common/brand';
 
 export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId'> {
   provider?: WhatsAppProvider;
@@ -33,6 +36,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
     private readonly credentials: CredentialsService,
+    private readonly files: FileCleanupService,
   ) {}
 
   /** Encrypt tokens saved before there was a key, or with an older key. */
@@ -79,7 +83,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     const exists = await this.prisma.whatsAppNumber.findUnique({
       where: { phoneNumberId: dto.phoneNumberId },
     });
-    if (exists) throw new ConflictException('This number is already connected to Unibox');
+    if (exists) throw new ConflictException(`This number is already connected to ${APP_NAME}`);
 
     const { provider, externalId, accessToken, ...rest } = dto;
     const number = await this.prisma.whatsAppNumber.create({
@@ -182,10 +186,20 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     return this.toDto(updated, updated.assignments.map((a) => a.userId));
   }
 
+  /** Deletes the number with its chats, their files, and the contacts that had no other chat. */
   async remove(organizationId: string, id: string): Promise<void> {
     await this.getOrThrow(organizationId, id);
     const viewers = await this.realtime.numberViewers(organizationId, id);
-    await this.prisma.whatsAppNumber.delete({ where: { id } });
+    await retryDeadlock(() =>
+      this.prisma.$transaction(async (tx) => {
+        // New chats need this row, so none can start between listing the chats and deleting them.
+        await tx.$queryRaw`SELECT 1 FROM "WhatsAppNumber" WHERE "id" = ${id} FOR UPDATE`;
+        await this.files.markChats(tx, Prisma.sql`"whatsappNumberId" = ${id}`);
+        await tx.whatsAppNumber.delete({ where: { id, organizationId } });
+        await deleteContactsWithoutChats(tx, organizationId);
+      }, DELETE_TX),
+    );
+    await this.files.start();
     this.realtime.emitNumberUpdated(organizationId, id, viewers);
   }
 
@@ -263,4 +277,13 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       assignedUserIds,
     };
   }
+}
+
+async function deleteContactsWithoutChats(tx: Prisma.TransactionClient, organizationId: string): Promise<void> {
+  const withoutChats = Prisma.sql`c."organizationId" = ${organizationId}
+    AND NOT EXISTS (SELECT 1 FROM "Conversation" v WHERE v."contactId" = c."id")`;
+  // Lock first and look again after: a chat that starts right now would be deleted with its contact.
+  const found = await tx.$queryRaw<{ id: string }[]>`SELECT c."id" FROM "Contact" c WHERE ${withoutChats} FOR UPDATE`;
+  const ids = found.map((c) => c.id);
+  await tx.$executeRaw`DELETE FROM "Contact" c WHERE c."id" = ANY(${ids}) AND ${withoutChats}`;
 }

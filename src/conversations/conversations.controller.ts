@@ -69,7 +69,7 @@ export class ConversationsController {
     return this.notes.list(user, id);
   }
 
-  /** Internal: a note never leaves Unibox. */
+  /** Internal: a note never leaves ingeniousTrio. */
   @Post(':id/notes')
   createNote(
     @CurrentUser() user: AuthenticatedUser,

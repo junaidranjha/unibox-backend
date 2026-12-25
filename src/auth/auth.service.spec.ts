@@ -21,7 +21,13 @@ const IP = '203.0.113.7';
 
 const mkPrisma = () => {
   const models = {
-    user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), upsert: jest.fn() },
+    user: {
+      findUnique: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      upsert: jest.fn(),
+    },
     organization: { findUnique: jest.fn(), create: jest.fn() },
     membership: { create: jest.fn(), upsert: jest.fn(), findFirst: jest.fn() },
     invite: {
@@ -92,7 +98,6 @@ describe('AuthService', () => {
       prisma.organization.create.mockResolvedValue({ id: 'o1', name: 'Acme', slug: 'acme' } as any);
       prisma.user.create.mockResolvedValue({ id: 'u1', email: 'a@b.c', name: 'A' } as any);
       prisma.membership.create.mockResolvedValue({ id: 'm1', organizationId: 'o1', userId: 'u1', role: Role.OWNER } as any);
-      prisma.user.update.mockResolvedValue({} as any);
 
       const result = await service.signup({
         email: 'A@B.c',
@@ -206,7 +211,13 @@ describe('AuthService', () => {
       prisma.user.findUnique.mockResolvedValue(await account());
       limits.hit.mockRejectedValue(new Error('429'));
       await expect(service.login({ email: 'a@b.c', password: 'right-password' }, IP)).rejects.toThrow('429');
-      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('gives no session when the password was changed while signing in', async () => {
+      prisma.user.findUnique.mockResolvedValue(await account());
+      prisma.user.updateMany.mockResolvedValue({ count: 0 });
+      await expect(service.login({ email: 'a@b.c', password: 'right-password' }, IP)).rejects.toThrow('Session expired');
     });
 
     it('treats an unknown email the same way as a wrong password', async () => {
@@ -264,10 +275,11 @@ describe('AuthService', () => {
       const attempt = service.acceptInvite(dto, IP);
       await expect(attempt).rejects.toBeInstanceOf(UnauthorizedException);
       await expect(attempt).rejects.toThrow(
-        /^This email already has a Unibox account\. Enter its existing password to join\.$/,
+        /^This email already has an ingeniousTrio account\. Enter its existing password to join\.$/,
       );
 
       expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
       expect(prisma.user.upsert).not.toHaveBeenCalled();
       expect(prisma.user.create).not.toHaveBeenCalled();
       expect(prisma.membership.create).not.toHaveBeenCalled();
@@ -288,9 +300,12 @@ describe('AuthService', () => {
       });
       expect(prisma.user.create).not.toHaveBeenCalled();
       expect(prisma.user.upsert).not.toHaveBeenCalled();
-      // The only user write is the new session's refresh token.
-      expect(prisma.user.update.mock.calls).toEqual([
-        [{ where: { id: 'u1' }, data: { refreshTokenHash: expect.any(String) } }],
+      // The first write only locks the account. The other is the new session's refresh token.
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      const { passwordHash } = await prisma.user.findUnique.mock.results[0].value;
+      expect(prisma.user.updateMany.mock.calls).toEqual([
+        [{ where: { id: 'u1', passwordHash }, data: { passwordHash } }],
+        [{ where: { id: 'u1', passwordHash: expect.any(String) }, data: { refreshTokenHash: expect.any(String) } }],
       ]);
     });
 

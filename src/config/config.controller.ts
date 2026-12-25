@@ -2,6 +2,7 @@ import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import { Public } from 'src/common/decorators/public.decorator';
+import { mailWorks } from 'src/mail/mail.service';
 import type { Env } from './env.schema';
 
 export interface PublicConfigDto {
@@ -15,6 +16,9 @@ export interface PublicConfigDto {
     enabled: boolean;
   };
   unofficial: {
+    enabled: boolean;
+  };
+  passwordReset: {
     enabled: boolean;
   };
 }
@@ -47,6 +51,7 @@ export class ConfigController {
             (this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }) &&
               this.config.get('NODE_ENV', { infer: true }) !== 'production')),
       },
+      passwordReset: { enabled: mailWorks(this.config) },
     };
   }
 }

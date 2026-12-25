@@ -37,7 +37,11 @@ describe('RealtimeGateway', () => {
       conversation: { findFirst: jest.fn().mockResolvedValue(conversation(null)) },
       membership: {
         findMany: jest.fn().mockResolvedValue(members),
-        findUnique: jest.fn().mockResolvedValue({ userId: 'staff', organizationId: 'org1' }),
+        findUnique: jest.fn().mockResolvedValue({
+          userId: 'staff',
+          organizationId: 'org1',
+          user: { passwordChangedAt: null },
+        }),
       },
     };
     jwt = { verifyAsync: jest.fn() };
@@ -226,6 +230,22 @@ describe('RealtimeGateway', () => {
       const c = client();
       await gateway.handleConnection(c);
       expect(c.disconnect).toHaveBeenCalledWith(true);
+    });
+
+    it('rejects a token from before the password was changed', async () => {
+      const iat = 1_700_000_000;
+      prisma.membership.findUnique.mockResolvedValue({
+        userId: 'staff',
+        organizationId: 'org1',
+        user: { passwordChangedAt: new Date(iat * 1000 + 500) },
+      });
+      const disconnects = async (issuedAt: number): Promise<boolean> => {
+        jwt.verifyAsync.mockResolvedValue({ ...(tokenFor(900) as object), iat: issuedAt });
+        const c = client();
+        await gateway.handleConnection(c);
+        return c.disconnect.mock.calls.length > 0;
+      };
+      expect([await disconnects(iat), await disconnects(iat + 1)]).toEqual([true, false]);
     });
 
     it('ends one organization or every session on revocation', () => {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { APP_NAME } from 'src/common/brand';
 
 /** Matches the gateway's own minimum; it refuses to register a webhook with a shorter secret. */
 const MIN_WEBHOOK_SECRET_LENGTH = 16;
@@ -24,11 +25,18 @@ const webhookSecretList = z
     message: `each comma-separated secret must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters`,
   });
 
+const LOCAL_SENDER = `${APP_NAME} <no-reply@localhost>`;
+
 const envFields = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   APP_URL: z.string().url().default('http://localhost:4000'),
-  FRONTEND_URL: z.string().url().default('http://localhost:3000'),
+  // Base of the links in mails and invites.
+  FRONTEND_URL: z
+    .string()
+    .url()
+    .default('http://localhost:3000')
+    .transform((v) => v.replace(/\/+$/, '')),
   // How many proxies (load balancer, nginx) stand in front of this server. Limits on sign-in count per
   // client address: too low counts everybody as one client, too high lets a client invent its address.
   // Production must say it, also when it is 0; elsewhere empty means 0.
@@ -107,7 +115,7 @@ const envFields = z.object({
   // Base URL of the OpenWA gateway tier including its /api prefix, e.g. http://wa-gateway:2785/api.
   // Empty => sends return a fake id so local dev works offline; in production they fail instead.
   UNOFFICIAL_GATEWAY_URL: z.string().optional().default(''),
-  // Operator-role API key Unibox uses to manage gateway sessions (create/start/qr/pairing/logout)
+  // Operator-role API key ingeniousTrio uses to manage gateway sessions (create/start/qr/pairing/logout)
   // and to send. Stored per-number in accessToken at connect time. Day one this is one shared key;
   // per-session scoped keys are the Chapter 3 hardening follow-up.
   UNOFFICIAL_GATEWAY_API_KEY: z.string().optional().default(''),
@@ -132,6 +140,14 @@ const envFields = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // Outgoing mail. Without a host, "Forgot password?" is off in production; elsewhere mails are
+  // written to the log.
+  SMTP_HOST: z.string().optional().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASSWORD: z.string().optional().default(''),
+  MAIL_FROM: z.string().default(LOCAL_SENDER),
+
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 });
 
@@ -155,6 +171,12 @@ export const envSchema = envFields.superRefine((env, ctx) => {
   }
   if (!parseSecretList(env.TOKEN_ENCRYPTION_KEY).length) {
     problem('TOKEN_ENCRYPTION_KEY', 'is required in production (openssl rand -hex 32)');
+  }
+  if (!/^https:\/\/(?!localhost\b|127\.)/i.test(env.FRONTEND_URL)) {
+    problem('FRONTEND_URL', 'must be the public https address of the web app in production');
+  }
+  if (env.SMTP_HOST && env.MAIL_FROM === LOCAL_SENDER) {
+    problem('MAIL_FROM', 'is required in production when SMTP_HOST is set');
   }
 });
 

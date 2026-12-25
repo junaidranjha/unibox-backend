@@ -21,6 +21,7 @@ import type {
   SendMessageDto,
 } from 'src/conversations/dto/conversation.dto';
 import { checkFile, kindOf, MESSAGE_TYPES, type UploadedFile } from './outgoing-file';
+import { APP_NAME } from 'src/common/brand';
 
 /**
  * Sending. Once a message is stored, a provider's refusal is part of the message (status FAILED and
@@ -171,7 +172,7 @@ export class MessagesService {
     } catch (err) {
       throw new WhatsAppSendError(
         `token of number ${number.id} not readable: ${(err as Error).message}`,
-        'Unibox could not use this number. Tell the person who runs your Unibox server.',
+        `${APP_NAME} could not use this number. Tell the person who runs your ${APP_NAME} server.`,
         true,
       );
     }

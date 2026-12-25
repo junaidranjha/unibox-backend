@@ -1,6 +1,7 @@
-import { Body, Controller, Get, Patch } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Ip, Patch, Post } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
+import { ConfirmPasswordDto } from 'src/auth/dto/auth.dto';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -24,5 +25,17 @@ export class OrganizationsController {
     @Body() dto: UpdateOrganizationDto,
   ): Promise<OrganizationDto> {
     return this.orgs.update(user.organizationId, dto);
+  }
+
+  /** Permanently deletes everything in the workspace. A POST, because it needs the password. */
+  @Post('delete')
+  @HttpCode(204)
+  @Roles(Role.OWNER)
+  async delete(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ConfirmPasswordDto,
+    @Ip() ip: string,
+  ): Promise<void> {
+    await this.orgs.delete(user, dto.password, ip);
   }
 }
