@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InviteStatus, Role } from '@prisma/client';
+import { InviteStatus, Role, type Membership, type User } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthService, cancelInvites } from 'src/auth/auth.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
@@ -16,6 +16,7 @@ import type {
   InviteDto,
   InviteMemberDto,
   MemberDto,
+  UpdateMemberPermissionsDto,
   UpdateMemberRoleDto,
   UpdateProfileDto,
 } from './dto/user.dto';
@@ -35,15 +36,7 @@ export class UsersService {
       include: { user: true },
       orderBy: { createdAt: 'asc' },
     });
-    return memberships.map((m) => ({
-      id: m.id,
-      userId: m.userId,
-      email: m.user.email,
-      name: m.user.name,
-      avatarUrl: m.user.avatarUrl,
-      role: m.role,
-      createdAt: m.createdAt,
-    }));
+    return memberships.map(toMember);
   }
 
   async getMe(user: AuthenticatedUser): Promise<MemberDto> {
@@ -52,15 +45,7 @@ export class UsersService {
       include: { user: true },
     });
     if (!membership) throw new NotFoundException('Membership not found');
-    return {
-      id: membership.id,
-      userId: membership.userId,
-      email: membership.user.email,
-      name: membership.user.name,
-      avatarUrl: membership.user.avatarUrl,
-      role: membership.role,
-      createdAt: membership.createdAt,
-    };
+    return toMember(membership);
   }
 
   async updateProfile(user: AuthenticatedUser, dto: UpdateProfileDto): Promise<MemberDto> {
@@ -139,20 +124,34 @@ export class UsersService {
     if (membership.role === Role.OWNER) throw new ForbiddenException('Cannot change the OWNER role');
     if (dto.role === Role.OWNER) throw new ForbiddenException('Only one OWNER allowed');
 
-    await this.prisma.membership.update({ where: { id: membershipId }, data: { role: dto.role } });
-    const updated = await this.prisma.membership.findUniqueOrThrow({
+    const updated = await this.prisma.membership.update({
       where: { id: membershipId },
+      // Someone who becomes an agent again starts without extra permissions.
+      data: { role: dto.role, canHandOver: false },
       include: { user: true },
     });
-    return {
-      id: updated.id,
-      userId: updated.userId,
-      email: updated.user.email,
-      name: updated.user.name,
-      avatarUrl: updated.user.avatarUrl,
-      role: updated.role,
-      createdAt: updated.createdAt,
-    };
+    return toMember(updated);
+  }
+
+  /** What an agent may do beyond the usual. Owners and admins need no permissions. */
+  async updatePermissions(
+    actor: AuthenticatedUser,
+    membershipId: string,
+    dto: UpdateMemberPermissionsDto,
+  ): Promise<MemberDto> {
+    const membership = await this.prisma.membership.findUnique({ where: { id: membershipId } });
+    if (!membership || membership.organizationId !== actor.organizationId) {
+      throw new NotFoundException();
+    }
+    if (membership.role !== Role.AGENT) {
+      throw new BadRequestException('Owners and admins can always hand over chats');
+    }
+    const updated = await this.prisma.membership.update({
+      where: { id: membershipId },
+      data: { canHandOver: dto.canHandOver },
+      include: { user: true },
+    });
+    return toMember(updated);
   }
 
   async removeMember(actor: AuthenticatedUser, membershipId: string): Promise<void> {
@@ -177,3 +176,14 @@ export class UsersService {
     this.sessionEvents.revoke(scope);
   }
 }
+
+const toMember = (m: Membership & { user: User }): MemberDto => ({
+  id: m.id,
+  userId: m.userId,
+  email: m.user.email,
+  name: m.user.name,
+  avatarUrl: m.user.avatarUrl,
+  role: m.role,
+  canHandOver: m.canHandOver,
+  createdAt: m.createdAt,
+});

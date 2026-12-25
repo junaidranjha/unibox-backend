@@ -27,6 +27,10 @@ export class ConversationAssignmentDto {
   @ApiProperty() userId!: string;
   @ApiProperty() userName!: string;
   @ApiProperty() assignedAt!: Date;
+  @ApiPropertyOptional({ description: 'Who gave it to them. Null when they took it, or it was automatic' })
+  givenById?: string | null;
+  @ApiPropertyOptional() givenByName?: string | null;
+  @ApiProperty({ description: 'Given to them, and they have not opened it since' }) isNew!: boolean;
 }
 
 export class LabelDto {
@@ -86,6 +90,10 @@ export class ConversationCountsDto {
   @ApiProperty({ description: 'Unread chats per number id' }) unreadByNumber!: Record<string, number>;
   @ApiProperty() unread!: number;
   @ApiProperty() needsReply!: number;
+  @ApiProperty({ description: 'Chats given to you that you have not opened since, per number id' })
+  givenByNumber!: Record<string, number>;
+  @ApiProperty({ description: 'Chats that are unread, given to you and not opened, or both' })
+  attention!: number;
   @ApiProperty({ type: [String], description: 'Chats with a note that mentions you, not yet opened' })
   mentions!: string[];
 }

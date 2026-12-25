@@ -93,6 +93,7 @@ export class SessionUserDto {
   @ApiProperty() organizationId!: string;
   @ApiProperty() organizationName!: string;
   @ApiProperty({ enum: ['OWNER', 'ADMIN', 'AGENT'] }) role!: 'OWNER' | 'ADMIN' | 'AGENT';
+  @ApiProperty({ description: 'For an AGENT: may give their chats to a teammate' }) canHandOver!: boolean;
 }
 
 export class AuthResponseDto {

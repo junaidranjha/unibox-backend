@@ -129,3 +129,47 @@ describe('UsersService.removeMember', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 });
+
+describe('UsersService permissions', () => {
+  const admin = {
+    userId: 'u-admin',
+    email: 'admin@x',
+    organizationId: 'org1',
+    role: Role.ADMIN,
+    membershipId: 'm-admin',
+  };
+  const agent = { id: 'm1', organizationId: 'org1', userId: 'u1', role: Role.AGENT };
+  const user = { email: 'a@x', name: 'Agent', avatarUrl: null };
+  const setUp = (found: object | null) => {
+    const membership = {
+      findUnique: jest.fn().mockResolvedValue(found),
+      update: jest.fn(({ data }) => Promise.resolve({ ...found, ...data, user })),
+    };
+    const service = new UsersService({ membership } as never, {} as never, {} as never, {} as never);
+    return { service, membership };
+  };
+
+  it('lets a manager allow an agent to hand over chats', async () => {
+    const { service } = setUp(agent);
+    expect(await service.updatePermissions(admin, 'm1', { canHandOver: true })).toMatchObject({
+      id: 'm1',
+      canHandOver: true,
+    });
+  });
+
+  it('refuses other organizations and people who are not agents', async () => {
+    for (const found of [null, { ...agent, organizationId: 'org2' }, { ...agent, role: Role.ADMIN }]) {
+      const { service, membership } = setUp(found);
+      await expect(service.updatePermissions(admin, 'm1', { canHandOver: true })).rejects.toThrow();
+      expect(membership.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it('takes the permission back when the role changes', async () => {
+    const { service } = setUp({ ...agent, canHandOver: true });
+    expect(await service.updateRole(admin, 'm1', { role: Role.ADMIN })).toMatchObject({
+      role: Role.ADMIN,
+      canHandOver: false,
+    });
+  });
+});

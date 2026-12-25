@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
-import { IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Trim } from 'src/common/trim.decorator';
 
 export class MemberDto {
@@ -10,6 +10,7 @@ export class MemberDto {
   @ApiProperty() name!: string;
   @ApiPropertyOptional() avatarUrl?: string | null;
   @ApiProperty({ enum: Role }) role!: Role;
+  @ApiProperty({ description: 'For an AGENT: may give their chats to a teammate' }) canHandOver!: boolean;
   @ApiProperty() createdAt!: Date;
 }
 
@@ -28,6 +29,12 @@ export class UpdateMemberRoleDto {
   @ApiProperty({ enum: Role })
   @IsEnum(Role)
   role!: Role;
+}
+
+export class UpdateMemberPermissionsDto {
+  @ApiProperty()
+  @IsBoolean()
+  canHandOver!: boolean;
 }
 
 export class InviteDto {

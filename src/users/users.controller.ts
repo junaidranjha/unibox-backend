@@ -10,6 +10,7 @@ import {
   InviteDto,
   InviteMemberDto,
   MemberDto,
+  UpdateMemberPermissionsDto,
   UpdateMemberRoleDto,
   UpdateProfileDto,
 } from './dto/user.dto';
@@ -45,6 +46,16 @@ export class UsersController {
     @Body() dto: UpdateMemberRoleDto,
   ): Promise<MemberDto> {
     return this.users.updateRole(user, membershipId, dto);
+  }
+
+  @Patch('members/:id/permissions')
+  @Roles(Role.OWNER, Role.ADMIN)
+  updatePermissions(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') membershipId: string,
+    @Body() dto: UpdateMemberPermissionsDto,
+  ): Promise<MemberDto> {
+    return this.users.updatePermissions(user, membershipId, dto);
   }
 
   @Delete('members/:id')

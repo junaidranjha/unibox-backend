@@ -43,6 +43,7 @@ suite('chat rules on a real database', () => {
     emitNoteCreated: jest.fn(),
     emitNumberUpdated: jest.fn(),
     numberViewers: jest.fn().mockResolvedValue([]),
+    emitConversationAssigned: jest.fn(),
   };
 
   let orgId: string;
@@ -121,7 +122,7 @@ suite('chat rules on a real database', () => {
     );
     notes = new NotesService(db as never, chats, live as never);
     labels = new LabelsService(db as never, chats);
-    assignments = new AssignmentsService(db as never, chats);
+    assignments = new AssignmentsService(db as never, chats, live as never);
     numbers = new WhatsAppNumbersService(db as never, live as never);
 
     const org = (name: string) =>
@@ -337,6 +338,102 @@ suite('chat rules on a real database', () => {
     expect((await labels.create(owner, 'v-p')).id).toBe(vip.id);
     expect((await labels.create(owner, 'V_P')).id).not.toBe(vip.id);
     expect((await labels.create(owner, '%')).name).toBe('%');
+  });
+
+  describe('handing a chat to a teammate', () => {
+    const holder = async (conversationId: string) =>
+      (await db.conversationAssignment.findUnique({ where: { conversationId } }))?.userId;
+    const allow = (user: AuthenticatedUser, canHandOver: boolean) =>
+      db.membership.update({ where: { id: user.membershipId }, data: { canHandOver } });
+
+    beforeEach(() => live.emitConversationAssigned.mockClear());
+    afterEach(() => allow(sara, false));
+
+    it('needs permission, which nobody has at first', async () => {
+      const id = await chat('ho-1');
+      await assignments.assign(sara, id, sara.userId);
+      await expect(assignments.assign(sara, id, omar.userId)).rejects.toThrow(/Ask an owner/);
+      expect(await holder(id)).toBe(sara.userId);
+    });
+
+    it('moves their own or an unassigned chat, also to someone on another number', async () => {
+      await allow(sara, true);
+      const own = await chat('ho-2');
+      await assignments.assign(sara, own, sara.userId);
+      const free = await chat('ho-3');
+      for (const id of [own, free]) {
+        await assignments.assign(sara, id, omar.userId);
+        expect(await holder(id)).toBe(omar.userId);
+        expect(live.emitConversationAssigned).toHaveBeenLastCalledWith(
+          orgId,
+          omar.userId,
+          expect.objectContaining({ assignedByName: 'Sara' }),
+        );
+      }
+      expect(await ids(omar, {})).toEqual(expect.arrayContaining([own, free]));
+      const left = await ids(sara, {});
+      expect(left).not.toContain(own);
+      expect(left).not.toContain(free);
+    });
+
+    it('is new to whoever got it, until that person opens it', async () => {
+      await allow(sara, true);
+      const id = await chat('ho-8');
+      await assignments.assign(sara, id, sara.userId);
+      expect((await chats.get(sara, id)).assignment).toMatchObject({ isNew: false, givenByName: null });
+      const before = await chats.counts(omar);
+      await assignments.assign(sara, id, omar.userId);
+      const given = { isNew: true, givenById: sara.userId, givenByName: 'Sara' };
+      expect((await chats.get(omar, id)).assignment).toMatchObject(given);
+      const after = await chats.counts(omar);
+      const newOnSales = (c: { givenByNumber: Record<string, number> }) => c.givenByNumber[sales] ?? 0;
+      expect([newOnSales(after), after.attention]).toEqual([newOnSales(before) + 1, before.attention + 1]);
+      const newer = await chat('ho-9', support);
+      await receive(newer, 'hello', new Date());
+      await assignments.assign(omar, newer, omar.userId);
+      const place = async (chatId: string) => (await ids(omar, { scope: 'mine' })).indexOf(chatId);
+      expect(await place(id)).toBeLessThan(await place(newer)); // however old it is
+
+      await chats.markRead(owner, id); // somebody else looking does not count
+      expect((await chats.get(omar, id)).assignment).toMatchObject(given);
+      await chats.markRead(omar, id);
+      expect((await chats.get(omar, id)).assignment).toMatchObject({ ...given, isNew: false });
+      expect((await chats.counts(omar)).givenByNumber).toEqual(before.givenByNumber);
+      expect(await place(id)).toBeGreaterThan(await place(newer));
+
+      // Assigning the same person again is no news. Coming back to them later is.
+      await assignments.assign(owner, id, omar.userId);
+      expect((await chats.get(omar, id)).assignment?.isNew).toBe(false);
+      await assignments.assign(owner, id, sara.userId);
+      await assignments.assign(owner, id, omar.userId);
+      expect((await chats.get(omar, id)).assignment?.isNew).toBe(true);
+    });
+
+    it("never moves a colleague's chat or one on a number they do not work on", async () => {
+      await allow(sara, true);
+      const theirs = await chat('ho-4');
+      await assignments.assign(owner, theirs, omar.userId);
+      const elsewhere = await chat('ho-5', support);
+      live.emitConversationAssigned.mockClear();
+      for (const id of [theirs, elsewhere]) {
+        await expect(assignments.assign(sara, id, owner.userId)).rejects.toThrow(/no longer yours/);
+      }
+      expect(await holder(theirs)).toBe(omar.userId);
+      expect(await holder(elsewhere)).toBeUndefined();
+      expect(live.emitConversationAssigned).not.toHaveBeenCalled();
+    });
+
+    it('stays inside the team, and does not choose by itself', async () => {
+      await allow(sara, true);
+      const id = await chat('ho-6');
+      await expect(assignments.assign(sara, id, stranger.userId)).rejects.toThrow(/your team/);
+      await expect(assignments.assign(sara, id, undefined)).rejects.toThrow(/Choose who/);
+      const foreign = await number(otherOrgId, 'foreign', []);
+      const hidden = await chat('ho-7', foreign, otherOrgId);
+      await expect(assignments.assign(sara, hidden, omar.userId)).rejects.toThrow();
+      expect(await holder(id)).toBeUndefined();
+      expect(await holder(hidden)).toBeUndefined();
+    });
   });
 
   it('tells people who lose a number, not only those who keep it', async () => {

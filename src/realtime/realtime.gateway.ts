@@ -34,6 +34,7 @@ export const SOCKET_EVENTS = {
   CONVERSATION_UPDATED: 'conversation.updated',
   CONVERSATION_CREATED: 'conversation.created',
   CONVERSATION_HIDDEN: 'conversation.hidden',
+  CONVERSATION_ASSIGNED: 'conversation.assigned',
   CONVERSATION_TYPING: 'conversation.typing',
   NOTE_CREATED: 'note.created',
   NUMBER_UPDATED: 'number.updated',
@@ -149,6 +150,21 @@ export class RealtimeGateway
     );
   }
 
+  /** Tell one person that a teammate gave them this chat. Sent only if they can see it by then. */
+  emitConversationAssigned(
+    organizationId: string,
+    userId: string,
+    payload: { conversation: ConversationDto; assignedByName: string },
+  ): void {
+    this.deliver(
+      organizationId,
+      payload.conversation.id,
+      SOCKET_EVENTS.CONVERSATION_ASSIGNED,
+      payload,
+      userId,
+    );
+  }
+
   emitNoteCreated(organizationId: string, note: NoteDto): void {
     this.deliver(organizationId, note.conversationId, SOCKET_EVENTS.NOTE_CREATED, {
       conversationId: note.conversationId,
@@ -216,10 +232,11 @@ export class RealtimeGateway
     conversationId: string,
     event: string,
     payload: unknown,
+    onlyTo?: string,
   ): void {
     const previous = this.deliveries.get(conversationId) ?? Promise.resolve();
     const current = previous
-      .then(() => this.send(organizationId, conversationId, event, payload))
+      .then(() => this.send(organizationId, conversationId, event, payload, onlyTo))
       .catch((err) =>
         // Drop the event: sending it without knowing who may see it would leak the chat.
         this.logger.error(
@@ -239,6 +256,7 @@ export class RealtimeGateway
     conversationId: string,
     event: string,
     payload: unknown,
+    onlyTo?: string,
   ): Promise<void> {
     const { allowed, others } = await findConversationViewers(
       this.prisma,
@@ -246,7 +264,8 @@ export class RealtimeGateway
       conversationId,
     );
     const ids = (viewers: Viewer[]): string[] => viewers.map((v) => v.userId);
-    this.emitToMembers(organizationId, ids(allowed), event, payload);
+    const recipients = ids(allowed).filter((id) => !onlyTo || id === onlyTo);
+    this.emitToMembers(organizationId, recipients, event, payload);
     if (event === SOCKET_EVENTS.CONVERSATION_UPDATED) {
       this.emitToMembers(organizationId, ids(others), SOCKET_EVENTS.CONVERSATION_HIDDEN, {
         conversationId,

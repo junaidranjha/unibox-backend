@@ -9,12 +9,14 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { ConversationDto } from 'src/conversations/dto/conversation.dto';
+import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 
 @Injectable()
 export class AssignmentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly conversations: ConversationsService,
+    private readonly realtime: RealtimeGateway,
   ) {}
 
   async assign(
@@ -26,9 +28,8 @@ export class AssignmentsService {
     if (!conv || conv.organizationId !== actor.organizationId) throw new NotFoundException();
 
     if (actor.role === Role.AGENT) {
-      if (!targetUserId || targetUserId !== actor.userId) {
-        throw new ForbiddenException('Agents can only claim conversations for themselves');
-      }
+      if (!targetUserId) throw new ForbiddenException('Choose who gets this chat');
+      if (targetUserId !== actor.userId) return this.handOver(actor, conv, targetUserId);
       await this.claim(actor, conv);
       return this.conversations.publish(conv.id);
     }
@@ -37,11 +38,11 @@ export class AssignmentsService {
       targetUserId ?? (await this.pickRoundRobin(actor.organizationId, conv.whatsappNumberId));
     if (!userId) throw new BadRequestException('No eligible assignee');
 
-    const member = await this.prisma.membership.findFirst({
-      where: { organizationId: actor.organizationId, userId },
+    await this.assertMember(actor.organizationId, userId);
+    const before = await this.prisma.conversationAssignment.findUnique({
+      where: { conversationId },
+      select: { userId: true },
     });
-    if (!member) throw new BadRequestException('User not in organization');
-
     await this.prisma.conversationAssignment.upsert({
       where: { conversationId },
       create: {
@@ -49,10 +50,86 @@ export class AssignmentsService {
         conversationId,
         userId,
         assignedById: actor.userId,
+        isNew: userId !== actor.userId,
       },
-      update: { userId, assignedById: actor.userId, assignedAt: new Date() },
+      update: {
+        userId,
+        assignedById: actor.userId,
+        assignedAt: new Date(),
+        ...(before?.userId === userId ? {} : { isNew: userId !== actor.userId }),
+      },
     });
-    return this.conversations.publish(conv.id);
+    return this.announce(actor, conv.id, before?.userId === userId ? null : userId);
+  }
+
+  /**
+   * An agent gives a chat they can see to a teammate, on any number, as admins can. An owner or admin
+   * must have allowed it. The agent usually loses sight of the chat, so there is no access check
+   * afterwards. The writes are conditional: a chat that someone else just took stays theirs.
+   */
+  private async handOver(
+    actor: AuthenticatedUser,
+    conv: Conversation,
+    userId: string,
+  ): Promise<ConversationDto> {
+    const membership = await this.prisma.membership.findUnique({
+      where: { id: actor.membershipId },
+      select: { canHandOver: true },
+    });
+    if (!membership?.canHandOver) {
+      throw new ForbiddenException('You cannot hand over chats. Ask an owner or admin to allow it.');
+    }
+    await this.assertMember(actor.organizationId, userId);
+
+    const given = { userId, assignedById: actor.userId, assignedAt: new Date(), isNew: true };
+    let { count } = await this.prisma.conversationAssignment.updateMany({
+      where: { conversationId: conv.id, userId: actor.userId },
+      data: given,
+    });
+    if (count === 0) {
+      const canSee = await this.conversations.userCanAccess(actor, {
+        organizationId: conv.organizationId,
+        whatsappNumberId: conv.whatsappNumberId,
+        assignment: null,
+      });
+      if (canSee) {
+        // conversationId is unique, so this inserts nothing if the chat belongs to someone.
+        ({ count } = await this.prisma.conversationAssignment.createMany({
+          data: [{ ...given, organizationId: actor.organizationId, conversationId: conv.id }],
+          skipDuplicates: true,
+        }));
+      }
+    }
+    if (count === 0) throw new ForbiddenException('This chat is no longer yours, so it was not handed over.');
+    return this.announce(actor, conv.id, userId);
+  }
+
+  /** Update everyone's screens, and tell the new holder who gave them the chat. */
+  private async announce(
+    actor: AuthenticatedUser,
+    conversationId: string,
+    newHolder: string | null,
+  ): Promise<ConversationDto> {
+    const conversation = await this.conversations.publish(conversationId);
+    if (newHolder && newHolder !== actor.userId) {
+      const giver = await this.prisma.user.findUnique({
+        where: { id: actor.userId },
+        select: { name: true },
+      });
+      this.realtime.emitConversationAssigned(actor.organizationId, newHolder, {
+        conversation,
+        assignedByName: giver?.name ?? 'A teammate',
+      });
+    }
+    return conversation;
+  }
+
+  private async assertMember(organizationId: string, userId: string): Promise<void> {
+    const member = await this.prisma.membership.findFirst({
+      where: { organizationId, userId },
+      select: { id: true },
+    });
+    if (!member) throw new BadRequestException('This person is no longer in your team');
   }
 
   async unassign(actor: AuthenticatedUser, conversationId: string): Promise<ConversationDto> {

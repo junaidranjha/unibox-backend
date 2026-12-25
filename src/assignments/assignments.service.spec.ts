@@ -4,11 +4,13 @@ import { Role } from '@prisma/client';
 import { AssignmentsService } from './assignments.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 
 describe('AssignmentsService', () => {
   let service: AssignmentsService;
   let prisma: any;
+  const live = { emitConversationAssigned: jest.fn() };
   let conversations: jest.Mocked<Pick<ConversationsService, 'publish' | 'userCanAccess'>>;
 
   const owner: AuthenticatedUser = {
@@ -27,6 +29,7 @@ describe('AssignmentsService', () => {
   };
 
   beforeEach(async () => {
+    live.emitConversationAssigned.mockClear();
     prisma = {
       conversation: { findUnique: jest.fn() },
       conversationAssignment: {
@@ -37,7 +40,8 @@ describe('AssignmentsService', () => {
         createMany: jest.fn(),
         updateMany: jest.fn(),
       },
-      membership: { findFirst: jest.fn(), findMany: jest.fn() },
+      membership: { findFirst: jest.fn(), findMany: jest.fn(), findUnique: jest.fn() },
+      user: { findUnique: jest.fn().mockResolvedValue({ name: 'Giver' }) },
       numberAssignment: { findMany: jest.fn(), findFirst: jest.fn() },
     };
     conversations = {
@@ -50,6 +54,7 @@ describe('AssignmentsService', () => {
         AssignmentsService,
         { provide: PrismaService, useValue: prisma },
         { provide: ConversationsService, useValue: conversations },
+        { provide: RealtimeGateway, useValue: live },
       ],
     }).compile();
     service = module.get(AssignmentsService);
@@ -71,9 +76,20 @@ describe('AssignmentsService', () => {
         create: expect.objectContaining({ userId: 'u-agent' }),
       }),
     );
+    expect(live.emitConversationAssigned).toHaveBeenCalledWith('org1', 'u-agent', {
+      conversation: { id: 'c1' },
+      assignedByName: 'Giver',
+    });
+
+    // The same person again, or oneself, is no news to anyone.
+    live.emitConversationAssigned.mockClear();
+    prisma.conversationAssignment.findUnique.mockResolvedValue({ userId: 'u-agent' });
+    await service.assign(owner, 'c1', 'u-agent');
+    await service.assign(owner, 'c1', owner.userId);
+    expect(live.emitConversationAssigned).not.toHaveBeenCalled();
   });
 
-  it('agent cannot assign another user', async () => {
+  it('agent cannot hand over a chat without permission', async () => {
     prisma.conversation.findUnique.mockResolvedValue({
       id: 'c1',
       organizationId: 'org1',

@@ -36,6 +36,7 @@ describe('ConversationsService', () => {
         update: jest.fn(),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
+      conversationAssignment: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       message: {
         createManyAndReturn: jest.fn(),
         findUniqueOrThrow: jest.fn(),
@@ -191,12 +192,15 @@ describe('ConversationsService', () => {
       );
     });
 
-    it('emits after mark-read only when something was unread', async () => {
+    it('emits after mark-read only when something was unread or new', async () => {
       await service.markRead(agent, 'c1');
       expect(realtime.emitConversationUpdated).toHaveBeenCalledTimes(1);
       prisma.conversation.updateMany.mockResolvedValue({ count: 0 });
       await service.markRead(agent, 'c1');
       expect(realtime.emitConversationUpdated).toHaveBeenCalledTimes(1);
+      prisma.conversationAssignment.updateMany.mockResolvedValueOnce({ count: 1 }); // it was new to them
+      await service.markRead(agent, 'c1');
+      expect(realtime.emitConversationUpdated).toHaveBeenCalledTimes(2);
     });
   });
 

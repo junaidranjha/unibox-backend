@@ -278,6 +278,7 @@ export class AuthService {
         organizationId: membership.organizationId,
         organizationName,
         role: membership.role,
+        canHandOver: membership.canHandOver,
       },
     };
   }

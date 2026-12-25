@@ -99,6 +99,17 @@ describe('RealtimeGateway', () => {
       ]);
     });
 
+    it('tells only the new holder that they were given a chat, and only if they can see it', async () => {
+      const given = { conversation: dto(), assignedByName: 'Sara' };
+      prisma.conversation.findFirst.mockResolvedValue(conversation('other'));
+      gateway.emitConversationAssigned('org1', 'other', given);
+      gateway.emitConversationAssigned('org1', 'staff', given);
+      await flush();
+      expect(sent).toEqual([
+        { rooms: rooms('other'), event: 'conversation.assigned', payload: given },
+      ]);
+    });
+
     it('never emits to an empty room list, which Socket.IO would broadcast', async () => {
       prisma.membership.findMany.mockResolvedValue([{ userId: 'other', role: Role.AGENT }]);
       gateway.emitMessageCreated('org1', 'n1', messageEvent('m1'));

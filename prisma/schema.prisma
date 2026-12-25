@@ -106,6 +106,7 @@ model User {
   invitesSent             Invite[]                 @relation("InvitesSent")
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
+  chatsGiven              ConversationAssignment[] @relation("ChatsGiven")
   notes                   ConversationNote[]
   noteMentions            NoteMention[]
   savedReplies            SavedReply[]
@@ -117,6 +118,8 @@ model Membership {
   organizationId String
   userId         String
   role           Role     @default(AGENT)
+  /// Lets an AGENT give their chats to a teammate. Owners and admins always can.
+  canHandOver    Boolean  @default(false)
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -251,10 +254,13 @@ model ConversationAssignment {
   userId         String
   assignedAt     DateTime @default(now())
   assignedById   String?
+  /// Somebody else gave it to the holder, who has not opened it since.
+  isNew          Boolean  @default(false)
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy   User?        @relation("ChatsGiven", fields: [assignedById], references: [id], onDelete: SetNull)
 
   @@index([organizationId])
   @@index([userId])

@@ -59,7 +59,9 @@ type MessageRow = Message & { sentBy?: { name: string } | null };
 
 const CONVERSATION_INCLUDE = {
   contact: true,
-  assignment: { include: { user: { select: { name: true } } } },
+  assignment: {
+    include: { user: { select: { name: true } }, assignedBy: { select: { name: true } } },
+  },
   lastMessage: {
     select: {
       id: true,
@@ -108,7 +110,12 @@ export class ConversationsService {
         orderBy:
           query.scope === 'needs-reply'
             ? [{ waitingSince: 'asc' }, { id: 'asc' }]
-            : [{ lastMessageAt: { sort: 'desc', nulls: 'last' } }, { id: 'desc' }],
+            : [
+                // A chat somebody gave you may be old, and must not wait unseen below the others.
+                ...(query.scope === 'mine' ? [{ assignment: { isNew: 'desc' as const } }] : []),
+                { lastMessageAt: { sort: 'desc', nulls: 'last' } },
+                { id: 'desc' },
+              ],
         skip: (query.page - 1) * query.limit,
         take: query.limit,
       }),
@@ -143,13 +150,22 @@ export class ConversationsService {
 
   async counts(user: AuthenticatedUser): Promise<ConversationCountsDto> {
     const visible = visibleConversationsWhere(user);
-    const [unread, needsReply, mentions] = await Promise.all([
+    const given: Prisma.ConversationWhereInput = {
+      assignment: { userId: user.userId, isNew: true },
+    };
+    const [unread, needsReply, givenToYou, givenAndRead, mentions] = await Promise.all([
       this.prisma.conversation.groupBy({
         by: ['whatsappNumberId'],
         where: { AND: [visible, { unreadCount: { gt: 0 } }] },
         _count: { _all: true },
       }),
       this.prisma.conversation.count({ where: { AND: [visible, { waitingSince: { not: null } }] } }),
+      this.prisma.conversation.groupBy({
+        by: ['whatsappNumberId'],
+        where: { AND: [visible, given] },
+        _count: { _all: true },
+      }),
+      this.prisma.conversation.count({ where: { AND: [visible, given, { unreadCount: 0 }] } }),
       this.prisma.conversationNote.findMany({
         where: {
           organizationId: user.organizationId,
@@ -161,10 +177,13 @@ export class ConversationsService {
         take: 500,
       }),
     ]);
+    const unreadChats = unread.reduce((sum, n) => sum + n._count._all, 0);
     return {
       unreadByNumber: Object.fromEntries(unread.map((n) => [n.whatsappNumberId, n._count._all])),
-      unread: unread.reduce((sum, n) => sum + n._count._all, 0),
+      unread: unreadChats,
       needsReply,
+      givenByNumber: Object.fromEntries(givenToYou.map((n) => [n.whatsappNumberId, n._count._all])),
+      attention: unreadChats + givenAndRead,
       mentions: mentions.map((m) => m.conversationId),
     };
   }
@@ -205,18 +224,22 @@ export class ConversationsService {
     return messages.reverse().map((m) => this.messageToDto(m));
   }
 
-  /** Clears the unread count for the whole team, and this user's own mentions. */
+  /** Clears the unread count for the whole team, and what was new to this user: mentions and a chat they were given. */
   async markRead(user: AuthenticatedUser, conversationId: string): Promise<void> {
     await this.loadAccessible(user, conversationId);
     await this.prisma.noteMention.updateMany({
       where: { userId: user.userId, seenAt: null, note: { conversationId } },
       data: { seenAt: new Date() },
     });
+    const { count: seen } = await this.prisma.conversationAssignment.updateMany({
+      where: { conversationId, userId: user.userId, isNew: true },
+      data: { isNew: false },
+    });
     const { count } = await this.prisma.conversation.updateMany({
       where: { id: conversationId, unreadCount: { gt: 0 } },
       data: { unreadCount: 0 },
     });
-    if (count > 0) await this.publish(conversationId);
+    if (count + seen > 0) await this.publish(conversationId);
   }
 
   async updateStatus(
@@ -898,6 +921,7 @@ export class ConversationsService {
   toDto(conv: ConversationRow): ConversationDto {
     const { contact, assignment, lastMessage: last, notes, labels } = conv;
     const [note] = notes;
+    const given = !!assignment?.assignedById && assignment.assignedById !== assignment.userId;
     return {
       id: conv.id,
       whatsappNumberId: conv.whatsappNumberId,
@@ -937,6 +961,9 @@ export class ConversationsService {
             userId: assignment.userId,
             userName: assignment.user.name,
             assignedAt: assignment.assignedAt,
+            givenById: given ? assignment.assignedById : null,
+            givenByName: given ? assignment.assignedBy?.name ?? null : null,
+            isNew: assignment.isNew,
           }
         : null,
       createdAt: conv.createdAt,
