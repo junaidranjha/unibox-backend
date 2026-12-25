@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -17,9 +16,12 @@ import {
   type Message,
   type User,
 } from '@prisma/client';
+import { MediaUrlService } from 'src/media/media-url.service';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
+import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
 import type {
   ConversationDto,
   ListConversationsQueryDto,
@@ -27,9 +29,30 @@ import type {
   MessageDto,
 } from './dto/conversation.dto';
 
+/**
+ * Statuses each new status may replace, so late or repeated provider events cannot move a message
+ * backwards. A delivery receipt outranks an earlier FAILED, because it proves the message arrived.
+ */
+const REPLACEABLE_STATUSES: Record<MessageStatus, MessageStatus[]> = {
+  PENDING: [],
+  SENT: [MessageStatus.PENDING],
+  FAILED: [MessageStatus.PENDING, MessageStatus.SENT],
+  DELIVERED: [MessageStatus.PENDING, MessageStatus.SENT, MessageStatus.FAILED],
+  READ: [
+    MessageStatus.PENDING,
+    MessageStatus.SENT,
+    MessageStatus.FAILED,
+    MessageStatus.DELIVERED,
+  ],
+};
+
 @Injectable()
 export class ConversationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mediaUrls: MediaUrlService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
   // ---------- queries ----------
 
@@ -37,7 +60,7 @@ export class ConversationsService {
     user: AuthenticatedUser,
     query: ListConversationsQueryDto,
   ): Promise<PaginatedResult<ConversationDto>> {
-    const where = await this.buildListFilter(user, query);
+    const where = this.buildListFilter(user, query);
     const [total, rows] = await this.prisma.$transaction([
       this.prisma.conversation.count({ where }),
       this.prisma.conversation.findMany({
@@ -96,10 +119,11 @@ export class ConversationsService {
 
   async markRead(user: AuthenticatedUser, conversationId: string): Promise<void> {
     await this.loadAccessible(user, conversationId);
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
+    const { count } = await this.prisma.conversation.updateMany({
+      where: { id: conversationId, unreadCount: { gt: 0 } },
       data: { unreadCount: 0 },
     });
+    if (count > 0) await this.emitUpdated(conversationId);
   }
 
   async updateStatus(
@@ -112,17 +136,24 @@ export class ConversationsService {
       where: { id: conversationId },
       data: { status },
     });
-    return this.get(user, conversationId);
+    return this.emitUpdated(conversationId);
+  }
+
+  /** Tell everyone who can see the conversation about its current state, and return that state. */
+  private async emitUpdated(conversationId: string): Promise<ConversationDto> {
+    const conv = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+      include: { contact: true, assignment: { include: { user: true } } },
+    });
+    if (!conv) throw new NotFoundException();
+    const dto = this.toDto(conv, conv.contact, conv.assignment);
+    this.realtime.emitConversationUpdated(conv.organizationId, conv.whatsappNumberId, dto);
+    return dto;
   }
 
   // ---------- access-control helpers ----------
 
-  /**
-   * Returns true if the given user can access a given conversation.
-   * - OWNER/ADMIN: any conversation in the org.
-   * - AGENT: conversations assigned to them, OR unassigned conversations whose
-   *   WhatsApp number they are assigned to.
-   */
+  /** Returns true if the given user can access a given conversation (see canViewConversation). */
   async userCanAccess(
     user: AuthenticatedUser,
     conv: Pick<Conversation, 'organizationId' | 'whatsappNumberId'> & {
@@ -130,17 +161,22 @@ export class ConversationsService {
     },
   ): Promise<boolean> {
     if (conv.organizationId !== user.organizationId) return false;
-    if (user.role === Role.OWNER || user.role === Role.ADMIN) return true;
-    if (conv.assignment) return conv.assignment.userId === user.userId;
-    const assignment = await this.prisma.numberAssignment.findFirst({
-      where: {
-        organizationId: user.organizationId,
-        whatsappNumberId: conv.whatsappNumberId,
-        userId: user.userId,
-      },
-      select: { id: true },
+    // Being on the number only matters to agents, and only while nobody is assigned.
+    const numberAssignment =
+      user.role === Role.AGENT && !conv.assignment
+        ? await this.prisma.numberAssignment.findFirst({
+            where: {
+              organizationId: user.organizationId,
+              whatsappNumberId: conv.whatsappNumberId,
+              userId: user.userId,
+            },
+            select: { id: true },
+          })
+        : null;
+    return canViewConversation(user, {
+      assigneeId: conv.assignment?.userId ?? null,
+      isNumberStaff: !!numberAssignment,
     });
-    return !!assignment;
   }
 
   async loadAccessible(
@@ -157,26 +193,13 @@ export class ConversationsService {
     return conv;
   }
 
-  private async buildListFilter(
+  private buildListFilter(
     user: AuthenticatedUser,
     query: ListConversationsQueryDto,
-  ): Promise<Prisma.ConversationWhereInput> {
-    const base: Prisma.ConversationWhereInput = { organizationId: user.organizationId };
+  ): Prisma.ConversationWhereInput {
+    const base = visibleConversationsWhere(user);
     if (query.whatsappNumberId) base.whatsappNumberId = query.whatsappNumberId;
     if (query.status) base.status = query.status;
-
-    if (user.role === Role.AGENT) {
-      const numberAssignments = await this.prisma.numberAssignment.findMany({
-        where: { organizationId: user.organizationId, userId: user.userId },
-        select: { whatsappNumberId: true },
-      });
-      const numberIds = numberAssignments.map((n) => n.whatsappNumberId);
-
-      base.OR = [
-        { assignment: { userId: user.userId } },
-        { assignment: null, whatsappNumberId: { in: numberIds } },
-      ];
-    }
 
     switch (query.scope) {
       case 'mine':
@@ -223,17 +246,34 @@ export class ConversationsService {
     });
     if (existing) return { conversation: existing, contact, created: false };
 
-    const conversation = await this.prisma.conversation.create({
-      data: {
-        organizationId: params.organizationId,
-        whatsappNumberId: params.whatsappNumberId,
-        contactId: contact.id,
-        status: ConversationStatus.OPEN,
+    // Another worker may create it first; then the insert is skipped and we read that row.
+    const [inserted] = await this.prisma.conversation.createManyAndReturn({
+      data: [
+        {
+          organizationId: params.organizationId,
+          whatsappNumberId: params.whatsappNumberId,
+          contactId: contact.id,
+          status: ConversationStatus.OPEN,
+        },
+      ],
+      skipDuplicates: true,
+    });
+    if (inserted) return { conversation: inserted, contact, created: true };
+    const conversation = await this.prisma.conversation.findUniqueOrThrow({
+      where: {
+        whatsappNumberId_contactId: {
+          whatsappNumberId: params.whatsappNumberId,
+          contactId: contact.id,
+        },
       },
     });
-    return { conversation, contact, created: true };
+    return { conversation, contact, created: false };
   }
 
+  /**
+   * Store an inbound message once. The insert decides which delivery of a repeated event wins, even
+   * across workers; only that one touches the unread count, status and preview.
+   */
   async recordInboundMessage(params: {
     conversationId: string;
     organizationId: string;
@@ -242,23 +282,35 @@ export class ConversationsService {
     text?: string;
     mediaUrl?: string;
     metadata?: Prisma.InputJsonValue;
-  }): Promise<Message> {
+  }): Promise<{ message: Message; created: boolean }> {
     return this.prisma.$transaction(async (tx) => {
-      const message = await tx.message.upsert({
-        where: { waMessageId: params.waMessageId },
-        create: {
-          organizationId: params.organizationId,
-          conversationId: params.conversationId,
-          direction: MessageDirection.INBOUND,
-          type: params.type,
-          text: params.text,
-          mediaUrl: params.mediaUrl,
-          status: MessageStatus.DELIVERED,
-          waMessageId: params.waMessageId,
-          metadata: params.metadata,
-        },
-        update: {},
+      const [message] = await tx.message.createManyAndReturn({
+        data: [
+          {
+            organizationId: params.organizationId,
+            conversationId: params.conversationId,
+            direction: MessageDirection.INBOUND,
+            type: params.type,
+            text: params.text,
+            mediaUrl: params.mediaUrl,
+            status: MessageStatus.DELIVERED,
+            waMessageId: params.waMessageId,
+            metadata: params.metadata,
+          },
+        ],
+        skipDuplicates: true,
       });
+      if (!message) {
+        const existing = await tx.message.findUniqueOrThrow({
+          where: {
+            conversationId_waMessageId: {
+              conversationId: params.conversationId,
+              waMessageId: params.waMessageId,
+            },
+          },
+        });
+        return { message: existing, created: false };
+      }
       await tx.conversation.update({
         where: { id: params.conversationId },
         data: {
@@ -268,12 +320,13 @@ export class ConversationsService {
           status: ConversationStatus.OPEN,
         },
       });
-      return message;
+      return { message, created: true };
     });
   }
 
   /**
-   * Record a historical message pulled from a gateway's stored history (idempotent on waMessageId).
+   * Record a historical message pulled from a gateway's stored history (idempotent on
+   * waMessageId within the conversation).
    * Handles both directions and preserves the original timestamp. Does not touch unreadCount —
    * backfilled history should not inflate the unread badge. Returns null if the row already existed.
    */
@@ -288,39 +341,41 @@ export class ConversationsService {
     timestamp: Date;
     metadata?: Prisma.InputJsonValue;
   }): Promise<Message | null> {
-    const existing = await this.prisma.message.findUnique({
-      where: { waMessageId: params.waMessageId },
-      select: { id: true, mediaUrl: true },
-    });
-    if (existing) {
-      // Already imported — but backfill media onto it if a prior run stored it without one.
-      if (params.mediaUrl && !existing.mediaUrl) {
-        await this.prisma.message.update({
-          where: { id: existing.id },
-          data: { mediaUrl: params.mediaUrl },
-        });
-      }
-      return null;
-    }
-
     return this.prisma.$transaction(async (tx) => {
-      const message = await tx.message.create({
-        data: {
-          organizationId: params.organizationId,
-          conversationId: params.conversationId,
-          direction: params.direction,
-          type: params.type,
-          text: params.text,
-          mediaUrl: params.mediaUrl,
-          status:
-            params.direction === MessageDirection.OUTBOUND
-              ? MessageStatus.SENT
-              : MessageStatus.DELIVERED,
-          waMessageId: params.waMessageId,
-          metadata: params.metadata,
-          createdAt: params.timestamp,
-        },
+      const [message] = await tx.message.createManyAndReturn({
+        data: [
+          {
+            organizationId: params.organizationId,
+            conversationId: params.conversationId,
+            direction: params.direction,
+            type: params.type,
+            text: params.text,
+            mediaUrl: params.mediaUrl,
+            status:
+              params.direction === MessageDirection.OUTBOUND
+                ? MessageStatus.SENT
+                : MessageStatus.DELIVERED,
+            waMessageId: params.waMessageId,
+            metadata: params.metadata,
+            createdAt: params.timestamp,
+          },
+        ],
+        skipDuplicates: true,
       });
+      if (!message) {
+        // Already imported — but backfill media onto it if a prior run stored it without one.
+        if (params.mediaUrl) {
+          await tx.message.updateMany({
+            where: {
+              conversationId: params.conversationId,
+              waMessageId: params.waMessageId,
+              mediaUrl: null,
+            },
+            data: { mediaUrl: params.mediaUrl },
+          });
+        }
+        return null;
+      }
       // Advance the conversation's last-message pointer only when this historical row is newer.
       await tx.conversation.updateMany({
         where: {
@@ -381,15 +436,29 @@ export class ConversationsService {
     });
   }
 
-  async updateMessageStatus(waMessageId: string, status: MessageStatus): Promise<Message | null> {
-    try {
-      return await this.prisma.message.update({
-        where: { waMessageId },
-        data: { status },
-      });
-    } catch {
-      return null;
-    }
+  /**
+   * Apply a provider status to a message on the given number. Returns null when nothing changed:
+   * unknown message, repeated status, or one that would move it backwards. Database errors throw so
+   * the webhook job is retried.
+   */
+  async updateMessageStatus(
+    whatsappNumberId: string,
+    waMessageId: string,
+    status: MessageStatus,
+  ): Promise<Message | null> {
+    const replaceable = { status: { in: REPLACEABLE_STATUSES[status] } };
+    const target = await this.prisma.message.findFirst({
+      where: { waMessageId, conversation: { whatsappNumberId }, ...replaceable },
+      select: { id: true },
+    });
+    if (!target) return null;
+    // Re-check the status in the write itself, in case another worker changed it since the read.
+    const { count } = await this.prisma.message.updateMany({
+      where: { id: target.id, ...replaceable },
+      data: { status },
+    });
+    if (count === 0) return null;
+    return this.prisma.message.findUnique({ where: { id: target.id } });
   }
 
   // ---------- mapping ----------
@@ -431,7 +500,7 @@ export class ConversationsService {
       direction: m.direction,
       type: m.type,
       text: m.text,
-      mediaUrl: m.mediaUrl,
+      mediaUrl: this.mediaUrls.toClientUrl(m.id, m.mediaUrl),
       status: m.status,
       errorMessage: m.errorMessage,
       sentByUserId: m.sentByUserId,

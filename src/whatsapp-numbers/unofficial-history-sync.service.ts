@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MessageDirection, MessageType, Prisma, WhatsAppProvider } from '@prisma/client';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -72,8 +72,11 @@ export class UnofficialHistorySyncService {
     private readonly prisma: PrismaService,
   ) {}
 
-  /** Fire-and-forget wrapper used by the connect flow; never throws. */
+  /** Fire-and-forget: throws only when QR numbers are turned off; sync errors are logged. */
   syncInBackground(organizationId: string, numberId: string): void {
+    if (!this.config.get('UNOFFICIAL_ENABLED', { infer: true })) {
+      throw new ServiceUnavailableException('QR-linked numbers are turned off on this server');
+    }
     void this.sync(organizationId, numberId).catch((err) =>
       this.logger.error(`History sync for ${numberId} failed: ${(err as Error).message}`),
     );
@@ -157,7 +160,7 @@ export class UnofficialHistorySyncService {
         let mediaUrl: string | undefined;
         if (MEDIA_TYPES.has(type)) {
           const inline = mediaMap.get(waMessageId);
-          if (inline) mediaUrl = await this.saveBase64Media(waMessageId, inline);
+          if (inline) mediaUrl = await this.saveBase64Media(conversation.id, waMessageId, inline);
         }
         const saved = await this.conversations.recordHistoricalMessage({
           conversationId: conversation.id,
@@ -272,6 +275,7 @@ export class UnofficialHistorySyncService {
 
   /** Decode inline base64 media to a file in the media dir; return its servable /media/... URL. */
   private async saveBase64Media(
+    conversationId: string,
     messageId: string,
     media: { mimetype?: string; data?: string },
   ): Promise<string | undefined> {
@@ -283,7 +287,9 @@ export class UnofficialHistorySyncService {
       if (buf.length === 0) return undefined;
       const dir = this.config.get('MEDIA_STORAGE_DIR', { infer: true });
       if (!existsSync(dir)) await mkdir(dir, { recursive: true });
-      const filename = `${messageId.replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`;
+      // WhatsApp message ids are unique only within a conversation, and conversations may belong to
+      // different organizations, so the id alone could overwrite someone else's file.
+      const filename = `${conversationId}_${messageId.replace(/[^a-zA-Z0-9_-]/g, '_')}.${ext}`;
       await writeFile(join(dir, filename), buf);
       return `/media/${filename}`;
     } catch (err) {

@@ -1,5 +1,25 @@
 import { z } from 'zod';
 
+/** Matches the gateway's own minimum; it refuses to register a webhook with a shorter secret. */
+const MIN_WEBHOOK_SECRET_LENGTH = 16;
+
+/** Split a comma-separated secret setting. The first entry is the current secret. */
+export function parseSecretList(value: string): string[] {
+  return value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Optional comma-separated secrets, so an old and a new one both work during a rotation. */
+const webhookSecretList = z
+  .string()
+  .optional()
+  .default('')
+  .refine((v) => parseSecretList(v).every((s) => s.length >= MIN_WEBHOOK_SECRET_LENGTH), {
+    message: `each comma-separated secret must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters`,
+  });
+
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -23,8 +43,10 @@ export const envSchema = z.object({
   // the whole app back to direct Facebook/Meta onboarding.
   WHATSAPP_PROVIDER: z.enum(['meta', '360dialog']).default('meta'),
 
-  META_GRAPH_API_URL: z.string().url().default('https://graph.facebook.com/v20.0'),
+  META_GRAPH_API_URL: z.string().url().default('https://graph.facebook.com/v26.0'),
   META_APP_ID: z.string().optional().default(''),
+  // Verifies Meta webhooks (X-Hub-Signature-256). Outside production, leaving it empty also makes
+  // Meta sends return a fake id. In production sends are always real and need only the number's token.
   META_APP_SECRET: z.string().optional().default(''),
   META_WEBHOOK_VERIFY_TOKEN: z.string().min(1),
 
@@ -42,22 +64,34 @@ export const envSchema = z.object({
   THREESIXTY_PARTNER_ID: z.string().optional().default(''),
   THREESIXTY_PARTNER_USERNAME: z.string().optional().default(''),
   THREESIXTY_PARTNER_PASSWORD: z.string().optional().default(''),
+  // Shared secret(s) 360dialog must send back in the X-Unibox-Webhook-Secret header, because it does
+  // not sign webhooks. Comma-separated during a rotation; the first one is registered on new channels.
+  THREESIXTY_WEBHOOK_SECRET: webhookSecretList,
   THREESIXTY_ONBOARDING_ENABLED: z
     .union([z.literal('true'), z.literal('false')])
     .default('false')
     .transform((v) => v === 'true'),
 
   // ---------- Unofficial self-hosted gateway (OpenWA; Baileys/wwebjs) ----------
-  // Base URL of the OpenWA gateway tier, e.g. http://wa-gateway.internal:3000. Empty => stub mode:
-  // UnofficialProvider returns a fake message id so local dev works offline (mirrors the Meta stub).
+  // Master switch for QR-linked numbers, off by default. They automate WhatsApp through an unofficial
+  // client, which breaks WhatsApp's terms, and WhatsApp can ban the customer's number without warning.
+  // The gateway URL and stub flag below do nothing while this is false. Disconnecting and deleting
+  // existing QR numbers always works.
+  UNOFFICIAL_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Base URL of the OpenWA gateway tier including its /api prefix, e.g. http://wa-gateway:2785/api.
+  // Empty => sends return a fake id so local dev works offline; in production they fail instead.
   UNOFFICIAL_GATEWAY_URL: z.string().optional().default(''),
   // Operator-role API key Unibox uses to manage gateway sessions (create/start/qr/pairing/logout)
   // and to send. Stored per-number in accessToken at connect time. Day one this is one shared key;
   // per-session scoped keys are the Chapter 3 hardening follow-up.
   UNOFFICIAL_GATEWAY_API_KEY: z.string().optional().default(''),
-  // HMAC-SHA256 secret(s) the gateway signs inbound webhooks with (header: x-unibox-gateway-signature).
-  // Comma-separated to accept multiple during a rotation window; empty => gateway webhooks are rejected.
-  UNOFFICIAL_GATEWAY_WEBHOOK_SECRET: z.string().optional().default(''),
+  // HMAC-SHA256 secret(s) the gateway signs inbound webhooks with (header: X-OpenWA-Signature).
+  // Comma-separated during a rotation; the first one is registered on new sessions. Empty => gateway
+  // webhooks are rejected in production and accepted unsigned elsewhere.
+  UNOFFICIAL_GATEWAY_WEBHOOK_SECRET: webhookSecretList,
   // URL the OpenWA gateway should POST events to, as reachable FROM the gateway container.
   // In Docker that's http://backend:4000/webhooks/unofficial; in a local-process setup that's
   // http://host.docker.internal:4000/... Set this and the backend will auto-register a webhook
@@ -69,7 +103,7 @@ export const envSchema = z.object({
   // Where downloaded chat media (images/video/audio/docs) is stored and served from under /media.
   MEDIA_STORAGE_DIR: z.string().default('/app/media'),
   // Dev-only: run the unofficial connect flow WITHOUT a real gateway — serves a placeholder QR and
-  // flips to "ready" after a few polls so the QR UI can be exercised locally. Never enable in prod.
+  // flips to "ready" after a few polls so the QR UI can be exercised locally. Ignored in production.
   UNOFFICIAL_GATEWAY_STUB: z
     .union([z.literal('true'), z.literal('false')])
     .default('false')

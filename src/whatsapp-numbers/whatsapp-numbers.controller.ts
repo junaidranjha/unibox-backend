@@ -64,6 +64,8 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<void> {
+    // Unlink the customer's device first; once the row is gone we no longer know its session.
+    await this.unofficial.logoutBeforeDelete(user.organizationId, id);
     await this.numbers.remove(user.organizationId, id);
   }
 

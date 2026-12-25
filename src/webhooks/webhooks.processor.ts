@@ -2,13 +2,20 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Job } from 'bullmq';
-import { MessageStatus, MessageType, Prisma } from '@prisma/client';
+import {
+  MessageStatus,
+  MessageType,
+  Prisma,
+  WhatsAppProvider,
+  type WhatsAppNumber,
+} from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { AssignmentsService } from 'src/assignments/assignments.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { Env } from 'src/config/env.schema';
-import { QUEUE_NAMES, type WebhookJobData } from 'src/queues/queue.constants';
+import { QUEUE_NAMES, type WebhookJobData, type WebhookSource } from 'src/queues/queue.constants';
+import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
 import type { MetaInboundMessage, MetaWebhookPayload } from 'src/whatsapp/whatsapp.types';
 
 @Processor(QUEUE_NAMES.WEBHOOK)
@@ -21,6 +28,7 @@ export class WebhookProcessor extends WorkerHost {
     private readonly assignments: AssignmentsService,
     private readonly realtime: RealtimeGateway,
     private readonly config: ConfigService<Env, true>,
+    private readonly unofficial: UnofficialOnboardingService,
   ) {
     super();
   }
@@ -43,21 +51,26 @@ export class WebhookProcessor extends WorkerHost {
         const phoneNumberId = value.metadata?.phone_number_id;
         if (!phoneNumberId) continue;
 
-        const number = await this.prisma.whatsAppNumber.findUnique({
-          where: { phoneNumberId },
-        });
-        if (!number) {
-          this.logger.warn(`Received message for unknown phone_number_id=${phoneNumberId}`);
-          continue;
-        }
+        const number = await this.findNumber(phoneNumberId, cloudProviders(job.data.source));
+        if (!number) continue;
 
         for (const msg of value.messages ?? []) {
-          await this.handleInbound(number.organizationId, number.id, value.contacts, msg);
+          await this.ingestInbound(number, {
+            waId: msg.from,
+            profileName: value.contacts?.find((c) => c.wa_id === msg.from)?.profile.name,
+            waMessageId: msg.id,
+            ...extractContent(msg),
+            metadata: msg as unknown as Prisma.InputJsonValue,
+          });
         }
         for (const status of value.statuses ?? []) {
           const mapped = statusMap[status.status];
           if (!mapped) continue;
-          const updated = await this.conversations.updateMessageStatus(status.id, mapped);
+          const updated = await this.conversations.updateMessageStatus(
+            number.id,
+            status.id,
+            mapped,
+          );
           if (updated) {
             this.realtime.emitMessageUpdated(number.organizationId, number.id, {
               conversationId: updated.conversationId,
@@ -69,41 +82,63 @@ export class WebhookProcessor extends WorkerHost {
     }
   }
 
-  private async handleInbound(
-    organizationId: string,
-    whatsappNumberId: string,
-    contacts: MetaWebhookPayload['entry'][number]['changes'][number]['value']['contacts'],
-    msg: MetaInboundMessage,
+  /** Find the number an event is for, ignoring numbers the event's source has no authority over. */
+  private async findNumber(
+    phoneNumberId: string,
+    providers: WhatsAppProvider[],
+  ): Promise<WhatsAppNumber | null> {
+    const number = await this.prisma.whatsAppNumber.findUnique({ where: { phoneNumberId } });
+    if (!number) {
+      this.logger.warn(`Webhook for unknown phoneNumberId=${phoneNumberId}`);
+      return null;
+    }
+    if (!providers.includes(number.provider)) {
+      this.logger.warn(
+        `Dropped webhook for ${number.provider} number ${number.id}: source may only act for ${providers.join(', ')}`,
+      );
+      return null;
+    }
+    return number;
+  }
+
+  /**
+   * Store one inbound message, whichever provider it came from. Inactive numbers are deliberately
+   * included: `isActive` stops sending, but a customer's message must never be lost.
+   */
+  private async ingestInbound(
+    number: WhatsAppNumber,
+    inbound: {
+      waId: string;
+      profileName?: string;
+      waMessageId: string;
+      type: MessageType;
+      text?: string;
+      mediaUrl?: string;
+      metadata: Prisma.InputJsonValue;
+    },
   ): Promise<void> {
-    const profileName = contacts?.find((c) => c.wa_id === msg.from)?.profile.name;
+    const { organizationId, id: whatsappNumberId } = number;
+    const { waId, profileName, ...content } = inbound;
 
     const { conversation, contact, created } = await this.conversations.upsertFromInbound({
       organizationId,
       whatsappNumberId,
-      waId: msg.from,
+      waId,
       profileName,
     });
-
-    const { type, text, mediaUrl } = extractContent(msg);
-    const message = await this.conversations.recordInboundMessage({
+    const { message, created: messageCreated } = await this.conversations.recordInboundMessage({
       conversationId: conversation.id,
       organizationId,
-      waMessageId: msg.id,
-      type,
-      text,
-      mediaUrl,
-      metadata: msg as unknown as Prisma.InputJsonValue,
+      ...content,
     });
+    if (!messageCreated) return; // redelivery
 
-    // Round-robin auto-assign on first message of a brand new conversation.
-    if (created) {
-      const userId = await this.assignments.pickRoundRobin(organizationId, whatsappNumberId);
-      if (userId) {
-        await this.prisma.conversationAssignment.create({
-          data: { organizationId, conversationId: conversation.id, userId },
-        });
-      }
-    }
+    // A retry can find the conversation already created by a failed attempt, so also treat a
+    // conversation holding only this message as new.
+    const isNew =
+      created ||
+      (await this.prisma.message.count({ where: { conversationId: conversation.id }, take: 2 })) === 1;
+    if (isNew) await this.autoAssign(number, conversation.id);
 
     const convFull = await this.prisma.conversation.findUniqueOrThrow({
       where: { id: conversation.id },
@@ -111,7 +146,7 @@ export class WebhookProcessor extends WorkerHost {
     });
     const convDto = this.conversations.toDto(convFull, contact, convFull.assignment);
 
-    if (created) {
+    if (isNew) {
       this.realtime.emitConversationCreated(organizationId, convDto);
     } else {
       this.realtime.emitConversationUpdated(organizationId, whatsappNumberId, convDto);
@@ -123,6 +158,23 @@ export class WebhookProcessor extends WorkerHost {
   }
 
   /**
+   * Round-robin on the first message of a new conversation. A failure is logged, not thrown: the
+   * message is already stored, so a job retry would skip it and the live update would be lost too.
+   */
+  private async autoAssign(number: WhatsAppNumber, conversationId: string): Promise<void> {
+    try {
+      const userId = await this.assignments.pickRoundRobin(number.organizationId, number.id);
+      if (!userId) return;
+      await this.prisma.conversationAssignment.createMany({
+        data: [{ organizationId: number.organizationId, conversationId, userId }],
+        skipDuplicates: true, // someone may have claimed it first
+      });
+    } catch (err) {
+      this.logger.error(`Auto-assign of ${conversationId} failed: ${(err as Error).message}`);
+    }
+  }
+
+  /**
    * Translate an OpenWA (unofficial gateway) event into our model.
    * Session id === WhatsAppNumber.phoneNumberId (see UnofficialOnboardingService.connect).
    */
@@ -130,22 +182,22 @@ export class WebhookProcessor extends WorkerHost {
     job: Extract<WebhookJobData, { kind: 'unofficial' }>,
   ): Promise<void> {
     const { event, sessionId, payload } = job;
-    if (!['message.received', 'message.sent', 'message.ack'].includes(event)) {
-      // Session/status/presence/etc. — not interesting for the inbox day one.
+    if (!['message.received', 'message.sent', 'message.ack', 'session.status'].includes(event)) {
+      // Presence, reactions, etc. — not interesting for the inbox day one.
       return;
     }
 
-    const number = await this.prisma.whatsAppNumber.findUnique({
-      where: { phoneNumberId: sessionId },
-    });
-    if (!number) {
-      this.logger.warn(`Unofficial event ${event} for unknown session ${sessionId}`);
-      return;
-    }
+    const number = await this.findNumber(sessionId, [WhatsAppProvider.UNOFFICIAL]);
+    if (!number) return;
 
     const data = extractUnofficialData(payload);
     if (!data) {
       this.logger.warn(`Unofficial event ${event} has no recognizable data payload`);
+      return;
+    }
+
+    if (event === 'session.status') {
+      if (data.status) await this.unofficial.handleSessionStatus(number, data.status);
       return;
     }
 
@@ -158,7 +210,11 @@ export class WebhookProcessor extends WorkerHost {
     if (event === 'message.ack') {
       const mapped = ackStatusMap[data.status ?? ''];
       if (!mapped || !data.waMessageId) return;
-      const updated = await this.conversations.updateMessageStatus(data.waMessageId, mapped);
+      const updated = await this.conversations.updateMessageStatus(
+        number.id,
+        data.waMessageId,
+        mapped,
+      );
       if (updated) {
         this.realtime.emitMessageUpdated(number.organizationId, number.id, {
           conversationId: updated.conversationId,
@@ -186,49 +242,13 @@ export class WebhookProcessor extends WorkerHost {
     const waMessageId = data.waMessageId ?? data.id;
     if (!waMessageId) return;
 
-    const { conversation, contact, created } = await this.conversations.upsertFromInbound({
-      organizationId: number.organizationId,
-      whatsappNumberId: number.id,
+    await this.ingestInbound(number, {
       waId,
       profileName: data.chatName ?? undefined,
-    });
-
-    const message = await this.conversations.recordInboundMessage({
-      conversationId: conversation.id,
-      organizationId: number.organizationId,
       waMessageId,
       type: mapUnofficialType(data.type ?? 'text'),
       text: data.body ?? undefined,
       metadata: payload as Prisma.InputJsonValue,
-    });
-
-    if (created) {
-      const userId = await this.assignments.pickRoundRobin(number.organizationId, number.id);
-      if (userId) {
-        await this.prisma.conversationAssignment.create({
-          data: {
-            organizationId: number.organizationId,
-            conversationId: conversation.id,
-            userId,
-          },
-        });
-      }
-    }
-
-    const convFull = await this.prisma.conversation.findUniqueOrThrow({
-      where: { id: conversation.id },
-      include: { contact: true, assignment: { include: { user: true } } },
-    });
-    const convDto = this.conversations.toDto(convFull, contact, convFull.assignment);
-
-    if (created) {
-      this.realtime.emitConversationCreated(number.organizationId, convDto);
-    } else {
-      this.realtime.emitConversationUpdated(number.organizationId, number.id, convDto);
-    }
-    this.realtime.emitMessageCreated(number.organizationId, number.id, {
-      conversationId: conversation.id,
-      message: this.conversations.messageToDto(message),
     });
   }
 
@@ -260,6 +280,18 @@ export class WebhookProcessor extends WorkerHost {
       this.logger.warn(`LID resolve ${lid} errored: ${(err as Error).message}`);
       return undefined;
     }
+  }
+}
+
+/** Providers a request authenticated on the shared Meta / 360dialog route may act for. */
+function cloudProviders(source: WebhookSource | undefined): WhatsAppProvider[] {
+  switch (source) {
+    case 'META':
+      return [WhatsAppProvider.META];
+    case 'THREESIXTYDIALOG':
+      return [WhatsAppProvider.THREESIXTYDIALOG];
+    default:
+      return [WhatsAppProvider.META, WhatsAppProvider.THREESIXTYDIALOG];
   }
 }
 

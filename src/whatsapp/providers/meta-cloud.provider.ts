@@ -8,8 +8,9 @@ import type { SendTextRequest, SendTextResponse } from '../whatsapp.types';
 /**
  * Direct Meta WhatsApp Cloud API client.
  *
- * TODO: When plugging in real Meta credentials, the stub path returns a fake
- * id; it is used whenever META_APP_SECRET is unset so local dev works offline.
+ * Stub rule: outside production, an empty META_APP_SECRET makes sends return a
+ * fake id so local dev works offline. A send itself needs only the number's
+ * access token, so in production it is always real, with or without the secret.
  */
 @Injectable()
 export class MetaCloudProvider implements IWhatsAppProvider {
@@ -20,7 +21,9 @@ export class MetaCloudProvider implements IWhatsAppProvider {
 
   constructor(config: ConfigService<Env, true>) {
     this.graphUrl = config.get('META_GRAPH_API_URL', { infer: true });
-    this.stubMode = !config.get('META_APP_SECRET', { infer: true });
+    this.stubMode =
+      config.get('NODE_ENV', { infer: true }) !== 'production' &&
+      !config.get('META_APP_SECRET', { infer: true });
   }
 
   async sendText(req: SendTextRequest): Promise<SendTextResponse> {

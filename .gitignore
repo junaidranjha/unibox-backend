@@ -7,3 +7,6 @@ coverage
 .DS_Store
 .idea
 .vscode
+
+# Local chat media (MEDIA_STORAGE_DIR=./media). Anchored so it does not match src/media.
+/media/

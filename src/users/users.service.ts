@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { InviteStatus, Role } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthService } from 'src/auth/auth.service';
+import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type {
@@ -25,6 +26,7 @@ export class UsersService {
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
     private readonly config: ConfigService<Env, true>,
+    private readonly sessionEvents: SessionEventsService,
   ) {}
 
   async listMembers(organizationId: string): Promise<MemberDto[]> {
@@ -160,6 +162,14 @@ export class UsersService {
     }
     if (membership.role === Role.OWNER) throw new ForbiddenException('Cannot remove the OWNER');
     if (membership.userId === actor.userId) throw new BadRequestException('Use leave endpoint');
-    await this.prisma.membership.delete({ where: { id: membershipId } });
+
+    // The user may belong to other organizations, so only this one's assignments are cleared.
+    const scope = { organizationId: actor.organizationId, userId: membership.userId };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.membership.delete({ where: { id: membershipId } });
+      await tx.numberAssignment.deleteMany({ where: scope });
+      await tx.conversationAssignment.deleteMany({ where: scope });
+    });
+    this.sessionEvents.revoke(scope);
   }
 }

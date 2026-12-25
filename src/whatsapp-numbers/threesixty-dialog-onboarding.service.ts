@@ -7,7 +7,8 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { WhatsAppProvider } from '@prisma/client';
-import type { Env } from 'src/config/env.schema';
+import { parseSecretList, type Env } from 'src/config/env.schema';
+import { THREESIXTY_WEBHOOK_SECRET_HEADER } from 'src/whatsapp/whatsapp.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 
@@ -66,6 +67,12 @@ export class ThreeSixtyDialogOnboardingService {
     channelId: string;
   }): Promise<WhatsAppNumberDto> {
     this.assertEnabled();
+    // Without the secret every inbound event would be rejected, so refuse before creating anything.
+    if (this.config.get('NODE_ENV', { infer: true }) === 'production' && !this.webhookSecret) {
+      throw new ServiceUnavailableException(
+        'THREESIXTY_WEBHOOK_SECRET must be set before connecting 360dialog numbers',
+      );
+    }
 
     const partnerToken = await this.getPartnerToken();
     const { api_key } = await this.generateChannelApiKey(params.channelId, partnerToken);
@@ -100,6 +107,11 @@ export class ThreeSixtyDialogOnboardingService {
         'THREESIXTY_PARTNER_ID/USERNAME/PASSWORD must be set when onboarding is enabled',
       );
     }
+  }
+
+  /** The current secret; later entries are old ones still accepted during a rotation. */
+  private get webhookSecret(): string | undefined {
+    return parseSecretList(this.config.get('THREESIXTY_WEBHOOK_SECRET', { infer: true }))[0];
   }
 
   private async getPartnerToken(): Promise<string> {
@@ -153,14 +165,21 @@ export class ThreeSixtyDialogOnboardingService {
     return (await res.json()) as ChannelDetails;
   }
 
-  /** Point this channel's webhook at Unibox so inbound messages flow in. */
+  /**
+   * Point this channel's webhook at Unibox so inbound messages flow in. 360dialog does not sign
+   * events; it sends back the custom headers registered here, which is how we authenticate it.
+   */
   private async setChannelWebhook(apiKey: string): Promise<void> {
     const apiBase = this.config.get('THREESIXTY_API_BASE', { infer: true });
     const appUrl = this.config.get('APP_URL', { infer: true });
+    const secret = this.webhookSecret;
     const res = await fetch(`${apiBase}/v1/configs/webhook`, {
       method: 'POST',
       headers: { 'D360-API-KEY': apiKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: `${appUrl}/webhooks/whatsapp` }),
+      body: JSON.stringify({
+        url: `${appUrl.replace(/\/+$/, '')}/webhooks/whatsapp`,
+        ...(secret ? { headers: { [THREESIXTY_WEBHOOK_SECRET_HEADER]: secret } } : {}),
+      }),
     });
     if (!res.ok) {
       // Non-fatal: the number still connects; webhook can be set later in the hub.

@@ -28,7 +28,7 @@ export class ConfigController {
   @Get()
   getPublicConfig(): PublicConfigDto {
     const url = this.config.get('META_GRAPH_API_URL', { infer: true });
-    const version = url.split('/').pop() ?? 'v20.0';
+    const version = url.split('/').pop() ?? 'v26.0';
     return {
       defaultProvider: this.config.get('WHATSAPP_PROVIDER', { infer: true }),
       embeddedSignup: {
@@ -40,10 +40,12 @@ export class ConfigController {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),
       },
       unofficial: {
-        // Available once the self-hosted gateway is configured, or when the dev stub is on.
+        // Off unless switched on, and then only with a gateway configured or the dev stub on.
         enabled:
-          !!this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }) ||
-          this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }),
+          this.config.get('UNOFFICIAL_ENABLED', { infer: true }) &&
+          (!!this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }) ||
+            (this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }) &&
+              this.config.get('NODE_ENV', { infer: true }) !== 'production')),
       },
     };
   }

@@ -10,13 +10,19 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
+    const clientStatus = middlewareClientErrorStatus(exception);
     const status =
-      exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      exception instanceof HttpException
+        ? exception.getStatus()
+        : (clientStatus ?? HttpStatus.INTERNAL_SERVER_ERROR);
 
     const payload =
       exception instanceof HttpException
         ? exception.getResponse()
-        : { statusCode: status, message: 'Internal server error' };
+        : {
+            statusCode: status,
+            message: clientStatus ? (exception as Error).message : 'Internal server error',
+          };
 
     if (status >= 500) {
       this.logger.error(
@@ -31,4 +37,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
         : { ...(payload as object), path: request.url },
     );
   }
+}
+
+/**
+ * 4xx status of an Express middleware error, such as 413 from the body parser. These are not
+ * HttpExceptions; `expose` marks the ones whose message is safe to show to the client.
+ */
+function middlewareClientErrorStatus(exception: unknown): number | null {
+  if (!(exception instanceof Error)) return null;
+  const { status, expose } = exception as Error & { status?: unknown; expose?: unknown };
+  return expose === true && typeof status === 'number' && status >= 400 && status < 500
+    ? status
+    : null;
 }

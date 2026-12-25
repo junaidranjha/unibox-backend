@@ -230,7 +230,7 @@ model Message {
   type           MessageType      @default(TEXT)
   text           String?
   mediaUrl       String?
-  waMessageId    String?          @unique // provider id (from Meta)
+  waMessageId    String? // provider id; unique only within a conversation, never across tenants
   status         MessageStatus    @default(PENDING)
   errorMessage   String?
   sentByUserId   String? // null for inbound
@@ -241,6 +241,8 @@ model Message {
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
+  @@unique([conversationId, waMessageId])
   @@index([organizationId])
   @@index([conversationId, createdAt])
+  @@index([waMessageId]) // provider status updates
 }

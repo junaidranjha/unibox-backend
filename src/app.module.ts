@@ -6,12 +6,15 @@ import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ConfigModule } from './config/config.module';
+import { SessionEventsModule } from './common/session-events/session-events.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
 import { AuthModule } from './auth/auth.module';
 import { OrganizationsModule } from './organizations/organizations.module';
 import { UsersModule } from './users/users.module';
 import { WhatsAppNumbersModule } from './whatsapp-numbers/whatsapp-numbers.module';
+import { MediaModule } from './media/media.module';
+import { redactMediaUrl } from './media/redact-media-url';
 import { ConversationsModule } from './conversations/conversations.module';
 import { MessagesModule } from './messages/messages.module';
 import { AssignmentsModule } from './assignments/assignments.module';
@@ -33,16 +36,19 @@ import type { Env } from './config/env.schema';
               ? { target: 'pino-pretty', options: { singleLine: true } }
               : undefined,
           redact: ['req.headers.authorization'],
+          serializers: { req: redactMediaUrl },
         },
       }),
     }),
     PrismaModule,
+    SessionEventsModule,
     WhatsAppModule,
     QueuesModule,
     AuthModule,
     OrganizationsModule,
     UsersModule,
     WhatsAppNumbersModule,
+    MediaModule,
     ConversationsModule,
     MessagesModule,
     AssignmentsModule,

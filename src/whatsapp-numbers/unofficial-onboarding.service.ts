@@ -5,9 +5,9 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { WhatsAppProvider } from '@prisma/client';
+import { WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import type { Env } from 'src/config/env.schema';
+import { parseSecretList, type Env } from 'src/config/env.schema';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { buildStubQr } from './stub-qr';
@@ -25,7 +25,8 @@ interface GatewaySession {
   id: string;
   name: string;
   status: string; // SessionStatus: disconnected|initializing|qr_ready|authenticating|ready|action_required|failed
-  phoneNumber?: string | null;
+  phone?: string | null; // public OpenWA
+  phoneNumber?: string | null; // other gateway builds
   pushName?: string | null;
 }
 interface GatewayQrCode {
@@ -39,13 +40,19 @@ interface GatewayPairingCode {
 
 const GATEWAY_READY = 'ready';
 const GATEWAY_QR_READY = 'qr_ready';
+/** Session states in which nothing can be sent. The rest (e.g. initializing) are transitions. */
+const GATEWAY_DOWN = new Set(['disconnected', 'failed', 'action_required', GATEWAY_QR_READY]);
+const HISTORY_SYNC_DELAY_MS = 45_000;
 
 /**
  * Unofficial (OpenWA gateway) onboarding — the QR / pairing-code link flow.
  *
  * Unlike Meta/360dialog there is no phone_number_id, WABA, or access token to collect. A number is
  * created, a gateway session is started, and the customer links it by scanning a QR (or entering a
- * pairing code) in WhatsApp → Linked Devices. The UI polls getConnectionStatus until `ready`.
+ * pairing code) in WhatsApp → Linked Devices. The number becomes active on `ready`, seen either by the
+ * UI polling getConnectionStatus or by the gateway's session.status webhook (handleSessionStatus).
+ *
+ * Off unless UNOFFICIAL_ENABLED is true. Disconnect and delete keep working either way.
  *
  * See docs/providers/unofficial-wa-provider.spec.md, Chapter 2 (Session Lifecycle).
  *
@@ -59,6 +66,8 @@ export class UnofficialOnboardingService {
   private readonly logger = new Logger(UnofficialOnboardingService.name);
   /** Stub-mode only: per-number poll counter used to simulate the qr_ready → ready transition. */
   private readonly stubPolls = new Map<string, number>();
+  /** Numbers whose history sync this process already scheduled, so a flapping session syncs once. */
+  private readonly historyScheduled = new Set<string>();
 
   constructor(
     private readonly config: ConfigService<Env, true>,
@@ -66,8 +75,12 @@ export class UnofficialOnboardingService {
     private readonly historySync: UnofficialHistorySyncService,
   ) {}
 
+  private get isProduction(): boolean {
+    return this.config.get('NODE_ENV', { infer: true }) === 'production';
+  }
+
   private get stubMode(): boolean {
-    return this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }) === true;
+    return !this.isProduction && this.config.get('UNOFFICIAL_GATEWAY_STUB', { infer: true }) === true;
   }
 
   async connect(params: {
@@ -78,6 +91,12 @@ export class UnofficialOnboardingService {
   }): Promise<WhatsAppNumberDto> {
     this.assertEnabled();
     const apiKey = this.config.get('UNOFFICIAL_GATEWAY_API_KEY', { infer: true });
+    // Without the secret every inbound event would be rejected, so refuse before creating anything.
+    if (this.isProduction && !this.webhookSecret) {
+      throw new ServiceUnavailableException(
+        'UNOFFICIAL_GATEWAY_WEBHOOK_SECRET must be set before connecting numbers',
+      );
+    }
 
     // Session name: alphanumeric + hyphens, matching the gateway's CreateSessionDto constraint.
     const name = `uw-${randomUUID().replace(/-/g, '')}`;
@@ -114,6 +133,7 @@ export class UnofficialOnboardingService {
   }
 
   async getConnectionStatus(organizationId: string, numberId: string): Promise<ConnectionStatusDto> {
+    this.assertEnabled();
     const { sessionId, isActive } = await this.resolveSession(organizationId, numberId);
 
     if (this.stubMode) {
@@ -146,6 +166,7 @@ export class UnofficialOnboardingService {
     numberId: string,
     phoneNumber: string,
   ): Promise<UnofficialPairingCodeResponseDto> {
+    this.assertEnabled();
     const { sessionId } = await this.resolveSession(organizationId, numberId);
     if (this.stubMode) {
       return { pairingCode: 'STUB1234', status: 'qr_ready' };
@@ -163,14 +184,58 @@ export class UnofficialOnboardingService {
     if (this.stubMode) {
       this.stubPolls.delete(numberId);
     } else {
-      try {
-        await this.gatewayFetch<GatewaySession>('POST', `/sessions/${sessionId}/logout`);
-      } catch (err) {
-        // Logging out a session that is already gone is not an error worth failing the request over.
-        this.logger.warn(`Logout of session ${sessionId} failed (continuing): ${(err as Error).message}`);
-      }
+      await this.logoutSession(sessionId);
     }
+    this.historyScheduled.delete(numberId); // a later re-link imports history again
     return this.numbers.update(organizationId, numberId, { isActive: false });
+  }
+
+  /** Best effort: unlink the device before its number is deleted. Never blocks the deletion. */
+  async logoutBeforeDelete(organizationId: string, numberId: string): Promise<void> {
+    const number = await this.numbers.getEntity(organizationId, numberId);
+    if (number.provider !== WhatsAppProvider.UNOFFICIAL || !number.externalId || this.stubMode) return;
+    await this.logoutSession(number.externalId);
+  }
+
+  private async logoutSession(sessionId: string): Promise<void> {
+    try {
+      await this.gatewayFetch<GatewaySession>('POST', `/sessions/${sessionId}/logout`);
+    } catch (err) {
+      // Logging out a session that is already gone is not an error worth failing the request over.
+      this.logger.warn(`Logout of session ${sessionId} failed (continuing): ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Apply a gateway session.status event. Events can arrive late or out of order, so the session's
+   * current state decides; the event only says when to look.
+   */
+  async handleSessionStatus(number: WhatsAppNumber, eventStatus: string): Promise<void> {
+    // A job queued before QR numbers were turned off must not activate anything.
+    if (!this.config.get('UNOFFICIAL_ENABLED', { infer: true }) || this.stubMode) return;
+    if (eventStatus !== GATEWAY_READY && !GATEWAY_DOWN.has(eventStatus)) return;
+
+    let session: GatewaySession;
+    try {
+      session = await this.gatewayFetch<GatewaySession>('GET', `/sessions/${number.phoneNumberId}`);
+    } catch (err) {
+      // We cannot check the phone, so let the queue retry rather than activate blindly.
+      if (eventStatus === GATEWAY_READY) throw err;
+      await this.deactivate(number, eventStatus);
+      return;
+    }
+
+    if (session.status === GATEWAY_READY) {
+      await this.reconcileReady(number.organizationId, number.id, session, number.isActive);
+    } else if (GATEWAY_DOWN.has(session.status) || eventStatus !== GATEWAY_READY) {
+      await this.deactivate(number, session.status);
+    }
+  }
+
+  private async deactivate(number: WhatsAppNumber, status: string): Promise<void> {
+    if (!number.isActive) return;
+    this.logger.warn(`Number ${number.id} session is ${status} — marking inactive`);
+    await this.numbers.update(number.organizationId, number.id, { isActive: false });
   }
 
   /** Dev stub: serve a placeholder QR for a few polls, then report ready and activate the number. */
@@ -200,7 +265,7 @@ export class UnofficialOnboardingService {
     session: GatewaySession,
     alreadyActive: boolean,
   ): Promise<boolean> {
-    const reported = session.phoneNumber ? session.phoneNumber.replace(/\D/g, '') : '';
+    const reported = (session.phone ?? session.phoneNumber ?? '').replace(/\D/g, '');
     const expected = (await this.numbers.getEntity(organizationId, numberId)).displayPhone.replace(/\D/g, '');
 
     if (reported && expected && reported !== expected) {
@@ -213,18 +278,28 @@ export class UnofficialOnboardingService {
 
     if (!alreadyActive) {
       await this.numbers.update(organizationId, numberId, { isActive: true });
-      // First time this number goes ready: backfill history in the background. The wwebjs engine
-      // needs time after link to index chats in WhatsApp Web, so give it a generous head start.
-      setTimeout(() => this.historySync.syncInBackground(organizationId, numberId), 45_000).unref();
+      this.scheduleHistorySync(organizationId, numberId);
     }
     return true;
+  }
+
+  /**
+   * Backfill history in the background once per link. The wwebjs engine needs time after link to
+   * index chats in WhatsApp Web, so give it a generous head start.
+   */
+  private scheduleHistorySync(organizationId: string, numberId: string): void {
+    if (this.historyScheduled.has(numberId)) return;
+    this.historyScheduled.add(numberId);
+    setTimeout(
+      () => this.historySync.syncInBackground(organizationId, numberId),
+      HISTORY_SYNC_DELAY_MS,
+    ).unref();
   }
 
   private async resolveSession(
     organizationId: string,
     numberId: string,
   ): Promise<{ sessionId: string; isActive: boolean }> {
-    this.assertEnabled();
     const number = await this.numbers.getEntity(organizationId, numberId);
     if (number.provider !== WhatsAppProvider.UNOFFICIAL) {
       throw new BadRequestException('Not an unofficial number');
@@ -236,6 +311,9 @@ export class UnofficialOnboardingService {
   }
 
   private assertEnabled(): void {
+    if (!this.config.get('UNOFFICIAL_ENABLED', { infer: true })) {
+      throw new ServiceUnavailableException('QR-linked numbers are turned off on this server');
+    }
     if (this.stubMode) return;
     const url = this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true });
     const apiKey = this.config.get('UNOFFICIAL_GATEWAY_API_KEY', { infer: true });
@@ -246,6 +324,11 @@ export class UnofficialOnboardingService {
     }
   }
 
+  /** The current secret; later entries are old ones still accepted during a rotation. */
+  private get webhookSecret(): string | undefined {
+    return parseSecretList(this.config.get('UNOFFICIAL_GATEWAY_WEBHOOK_SECRET', { infer: true }))[0];
+  }
+
   private async registerWebhook(sessionId: string): Promise<void> {
     const url = this.config.get('UNOFFICIAL_GATEWAY_INBOUND_URL', { infer: true });
     if (!url) {
@@ -254,14 +337,13 @@ export class UnofficialOnboardingService {
       );
       return;
     }
-    const secret =
-      this.config.get('UNOFFICIAL_GATEWAY_WEBHOOK_SECRET', { infer: true }) || undefined;
+    const secret = this.webhookSecret;
     const body: Record<string, unknown> = {
       url,
       events: ['message.received', 'message.sent', 'message.ack', 'session.status'],
       retryCount: 3,
     };
-    if (secret && secret.length >= 16) body.secret = secret;
+    if (secret) body.secret = secret;
     try {
       await this.gatewayFetch<unknown>('POST', `/sessions/${sessionId}/webhooks`, body);
       this.logger.log(`Registered inbound webhook for session ${sessionId} -> ${url}`);

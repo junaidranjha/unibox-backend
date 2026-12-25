@@ -10,8 +10,9 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
 import { randomBytes, createHash } from 'node:crypto';
-import { InviteStatus, Role, type Membership, type User } from '@prisma/client';
+import { InviteStatus, Prisma, Role, type Membership, type User } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
 import type { JwtAccessPayload } from './strategies/jwt.strategy';
 import type { AcceptInviteDto, AuthResponseDto, LoginDto, SignupDto } from './dto/auth.dto';
@@ -24,6 +25,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService<Env, true>,
+    private readonly sessionEvents: SessionEventsService,
   ) {}
 
   async signup(dto: SignupDto): Promise<AuthResponseDto> {
@@ -93,6 +95,7 @@ export class AuthService {
 
   async logout(userId: string): Promise<void> {
     await this.prisma.user.update({ where: { id: userId }, data: { refreshTokenHash: null } });
+    this.sessionEvents.revoke({ userId });
   }
 
   async createInvite(params: {
@@ -134,30 +137,63 @@ export class AuthService {
     if (!invite) throw new NotFoundException('Invite not found');
     if (invite.status !== InviteStatus.PENDING) throw new BadRequestException('Invite already used');
     if (invite.expiresAt < new Date()) {
-      await this.prisma.invite.update({ where: { id: invite.id }, data: { status: InviteStatus.EXPIRED } });
+      await this.prisma.invite.updateMany({
+        where: { id: invite.id, status: InviteStatus.PENDING },
+        data: { status: InviteStatus.EXPIRED },
+      });
       throw new BadRequestException('Invite expired');
     }
 
-    const passwordHash = await argon2.hash(dto.password);
+    // The inviter also holds the token, so it does not prove who is accepting. An existing
+    // account must prove itself with its own password and is never modified here.
+    const existing = await this.prisma.user.findUnique({ where: { email: invite.email } });
+    if (existing && !(await argon2.verify(existing.passwordHash, dto.password))) {
+      throw new UnauthorizedException(
+        'This email already has a Unibox account. Enter its existing password to join.',
+      );
+    }
+    const passwordHash = existing?.passwordHash ?? (await argon2.hash(dto.password));
+
     const { user, membership } = await this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.upsert({
-        where: { email: invite.email },
-        create: { email: invite.email, passwordHash, name: dto.name.trim() },
-        update: { passwordHash, name: dto.name.trim() },
+      // Consume the invite first: only one concurrent request can move it out of PENDING.
+      const consumed = await tx.invite.updateMany({
+        where: { id: invite.id, status: InviteStatus.PENDING },
+        data: { status: InviteStatus.ACCEPTED, acceptedAt: new Date() },
       });
+      if (consumed.count !== 1) throw new BadRequestException('Invite already used');
+
+      const user =
+        existing ??
+        (await this.createInvitedUser(tx, {
+          email: invite.email,
+          passwordHash,
+          name: dto.name.trim(),
+        }));
+      // Someone who is already a member keeps their current role.
       const membership = await tx.membership.upsert({
         where: { organizationId_userId: { organizationId: invite.organizationId, userId: user.id } },
         create: { organizationId: invite.organizationId, userId: user.id, role: invite.role },
-        update: { role: invite.role },
-      });
-      await tx.invite.update({
-        where: { id: invite.id },
-        data: { status: InviteStatus.ACCEPTED, acceptedAt: new Date() },
+        update: {},
       });
       return { user, membership };
     });
 
     return this.buildAuthResponse(user, membership, invite.organization.name);
+  }
+
+  private async createInvitedUser(
+    tx: Prisma.TransactionClient,
+    data: Pick<User, 'email' | 'passwordHash' | 'name'>,
+  ): Promise<User> {
+    try {
+      return await tx.user.create({ data });
+    } catch (err) {
+      // The email was registered after we looked it up. Roll back so the invite stays usable.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException('Email already registered');
+      }
+      throw err;
+    }
   }
 
   private async buildAuthResponse(

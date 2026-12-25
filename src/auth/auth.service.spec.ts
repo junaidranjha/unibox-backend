@@ -1,51 +1,46 @@
-import { ConflictException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import * as argon2 from 'argon2';
-import { Role } from '@prisma/client';
+import { InviteStatus, Prisma, Role } from '@prisma/client';
 import { AuthService } from './auth.service';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { SessionEventsService } from 'src/common/session-events/session-events.service';
 
-const mkPrisma = (): jest.Mocked<Pick<PrismaService,
-  '$transaction' | 'user' | 'organization' | 'membership' | 'invite'>> =>
-  ({
-    $transaction: jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(prismaInner) : Promise.all(cb))),
-    user: {
-      findUnique: jest.fn(),
-      create: jest.fn(),
-      update: jest.fn(),
-      upsert: jest.fn(),
-    },
-    organization: {
-      findUnique: jest.fn(),
-      create: jest.fn(),
-    },
-    membership: {
-      create: jest.fn(),
-      upsert: jest.fn(),
-    },
+const mkPrisma = () => {
+  const models = {
+    user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), upsert: jest.fn() },
+    organization: { findUnique: jest.fn(), create: jest.fn() },
+    membership: { create: jest.fn(), upsert: jest.fn() },
     invite: {
       create: jest.fn(),
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
-  }) as any;
+  };
+  return {
+    ...models,
+    $transaction: jest.fn(async (cb: (tx: typeof models) => Promise<unknown>) => cb(models)),
+  };
+};
 
 let prisma: ReturnType<typeof mkPrisma>;
-let prismaInner: ReturnType<typeof mkPrisma>;
 
 describe('AuthService', () => {
   let service: AuthService;
   let jwt: JwtService;
+  let sessionEvents: { revoke: jest.Mock };
 
   beforeEach(async () => {
     prisma = mkPrisma();
-    prismaInner = prisma;
+    sessionEvents = { revoke: jest.fn() };
     const module = await Test.createTestingModule({
       providers: [
         AuthService,
         { provide: PrismaService, useValue: prisma },
+        { provide: SessionEventsService, useValue: sessionEvents },
         {
           provide: JwtService,
           useValue: { signAsync: jest.fn(async () => 'tok'), verifyAsync: jest.fn() },
@@ -114,6 +109,132 @@ describe('AuthService', () => {
       await expect(service.login({ email: 'a@b.c', password: 'wrong' })).rejects.toBeInstanceOf(
         UnauthorizedException,
       );
+    });
+  });
+
+  describe('logout', () => {
+    it('clears the refresh token and ends all live sessions', async () => {
+      await service.logout('u1');
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'u1' },
+        data: { refreshTokenHash: null },
+      });
+      expect(sessionEvents.revoke).toHaveBeenCalledWith({ userId: 'u1' });
+    });
+  });
+
+  describe('acceptInvite', () => {
+    const dto = { token: 'invite-token', name: 'Typed Name', password: 'typed-password' };
+    const invite = {
+      id: 'i1',
+      organizationId: 'o2',
+      email: 'a@b.c',
+      role: Role.AGENT,
+      status: InviteStatus.PENDING as InviteStatus,
+      expiresAt: new Date(Date.now() + 60_000),
+      organization: { name: 'Second Org' },
+    };
+    const existingUser = async (password: string) => ({
+      id: 'u1',
+      email: 'a@b.c',
+      name: 'Original Name',
+      passwordHash: await argon2.hash(password),
+    });
+
+    beforeEach(() => {
+      prisma.invite.findUnique.mockResolvedValue(invite);
+      prisma.invite.updateMany.mockResolvedValue({ count: 1 });
+      prisma.membership.upsert.mockImplementation(async ({ create }) => ({ id: 'm2', ...create }));
+    });
+
+    it('refuses an existing user with the wrong password and changes nothing', async () => {
+      prisma.user.findUnique.mockResolvedValue(await existingUser('real-password'));
+
+      const attempt = service.acceptInvite(dto);
+      await expect(attempt).rejects.toBeInstanceOf(UnauthorizedException);
+      await expect(attempt).rejects.toThrow(
+        /^This email already has a Unibox account\. Enter its existing password to join\.$/,
+      );
+
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+      expect(prisma.user.create).not.toHaveBeenCalled();
+      expect(prisma.membership.create).not.toHaveBeenCalled();
+      expect(prisma.membership.upsert).not.toHaveBeenCalled();
+      expect(prisma.invite.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('adds a membership for an existing user with the right password, keeping hash and name', async () => {
+      prisma.user.findUnique.mockResolvedValue(await existingUser(dto.password));
+
+      const result = await service.acceptInvite(dto);
+
+      expect(result.user).toMatchObject({
+        id: 'u1',
+        name: 'Original Name',
+        organizationId: 'o2',
+        role: Role.AGENT,
+      });
+      expect(prisma.user.create).not.toHaveBeenCalled();
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+      // The only user write is the new session's refresh token.
+      expect(prisma.user.update.mock.calls).toEqual([
+        [{ where: { id: 'u1' }, data: { refreshTokenHash: expect.any(String) } }],
+      ]);
+    });
+
+    it('does not change the role of someone who is already a member', async () => {
+      prisma.user.findUnique.mockResolvedValue(await existingUser(dto.password));
+      prisma.membership.upsert.mockImplementation(async ({ update }) => ({
+        id: 'm2',
+        organizationId: 'o2',
+        userId: 'u1',
+        role: Role.OWNER,
+        ...update,
+      }));
+
+      const result = await service.acceptInvite(dto);
+      expect(result.user.role).toBe(Role.OWNER);
+    });
+
+    it('creates an account for a new email', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.user.create.mockImplementation(async ({ data }) => ({ id: 'u-new', ...data }));
+
+      const result = await service.acceptInvite(dto);
+
+      const { data } = prisma.user.create.mock.calls[0][0];
+      expect(data).toMatchObject({ email: 'a@b.c', name: 'Typed Name' });
+      expect(await argon2.verify(data.passwordHash, dto.password)).toBe(true);
+      expect(result.user).toMatchObject({ id: 'u-new', organizationId: 'o2', role: Role.AGENT });
+      expect(prisma.invite.updateMany).toHaveBeenCalledWith({
+        where: { id: 'i1', status: InviteStatus.PENDING },
+        data: { status: InviteStatus.ACCEPTED, acceptedAt: expect.any(Date) },
+      });
+    });
+
+    it('refuses an invite that was already used', async () => {
+      prisma.invite.findUnique.mockResolvedValue({ ...invite, status: InviteStatus.ACCEPTED });
+      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('refuses the loser when two requests accept the same invite at once', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.invite.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.user.create).not.toHaveBeenCalled();
+      expect(prisma.membership.upsert).not.toHaveBeenCalled();
+    });
+
+    it('reports a conflict if the email is registered while accepting', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.user.create.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('duplicate', { code: 'P2002', clientVersion: 'x' }),
+      );
+      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.membership.upsert).not.toHaveBeenCalled();
     });
   });
 });

@@ -27,8 +27,10 @@ export class TemplateUnsupportedError extends Error {
  * (one key for both send routing and inbound webhook lookup) — and the per-session API key travels
  * in `X-API-Key` (carried in req.accessToken, as the D360-API-KEY is for 360dialog).
  *
- * Stub mode: when UNOFFICIAL_GATEWAY_URL is unset the provider returns a fake id so local dev works
- * offline, mirroring MetaCloudProvider's stub.
+ * Every send fails while UNOFFICIAL_ENABLED is false (the default).
+ *
+ * Stub mode: outside production, when UNOFFICIAL_GATEWAY_URL is unset the provider returns a fake id
+ * so local dev works offline. In production the same send fails, so the message is marked FAILED.
  *
  * See docs/providers/unofficial-wa-provider.spec.md, Chapter 1.
  */
@@ -36,19 +38,30 @@ export class TemplateUnsupportedError extends Error {
 export class UnofficialProvider implements IWhatsAppProvider {
   readonly name = 'UNOFFICIAL' as const;
   private readonly logger = new Logger(UnofficialProvider.name);
+  private readonly enabled: boolean;
   private readonly gatewayUrl: string;
   private readonly stubMode: boolean;
   private static readonly SEND_TIMEOUT_MS = 15_000;
 
   constructor(config: ConfigService<Env, true>) {
     this.gatewayUrl = config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }).replace(/\/+$/, '');
-    this.stubMode = !this.gatewayUrl;
+    this.enabled = config.get('UNOFFICIAL_ENABLED', { infer: true });
+    this.stubMode =
+      !this.gatewayUrl && config.get('NODE_ENV', { infer: true }) !== 'production';
   }
 
   async sendText(req: SendTextRequest): Promise<SendTextResponse> {
+    if (!this.enabled) {
+      throw new Error('Unofficial send failed: QR-linked numbers are turned off on this server');
+    }
+
     if (this.stubMode) {
       this.logger.debug(`[STUB] send text to ${req.to} via session ${req.phoneNumberId}`);
       return { waMessageId: `wamid.unofficial.stub.${randomUUID()}` };
+    }
+
+    if (!this.gatewayUrl) {
+      throw new Error('Unofficial send failed: UNOFFICIAL_GATEWAY_URL is not configured');
     }
 
     if (!req.phoneNumberId) {

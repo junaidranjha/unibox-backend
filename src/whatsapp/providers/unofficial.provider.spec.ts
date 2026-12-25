@@ -4,7 +4,8 @@ import { TemplateUnsupportedError, UnofficialProvider } from './unofficial.provi
 import type { SendTextRequest } from '../whatsapp.types';
 
 function configWith(values: Partial<Env>): ConfigService<Env, true> {
-  return { get: (key: keyof Env) => values[key] ?? '' } as unknown as ConfigService<Env, true>;
+  const all: Partial<Env> = { UNOFFICIAL_ENABLED: true, ...values };
+  return { get: (key: keyof Env) => all[key] ?? '' } as unknown as ConfigService<Env, true>;
 }
 
 const baseReq: SendTextRequest = {
@@ -28,6 +29,22 @@ describe('UnofficialProvider', () => {
       expect(res.waMessageId).toMatch(/^wamid\.unofficial\.stub\./);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+  });
+
+  it('fails instead of faking the send in production when no gateway is configured', async () => {
+    const provider = new UnofficialProvider(configWith({ NODE_ENV: 'production' }));
+    await expect(provider.sendText(baseReq)).rejects.toThrow(/UNOFFICIAL_GATEWAY_URL is not configured/);
+  });
+
+  it('refuses every send while QR numbers are off, with or without a gateway', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    for (const UNOFFICIAL_GATEWAY_URL of ['', 'http://gw.internal:3000']) {
+      const provider = new UnofficialProvider(
+        configWith({ UNOFFICIAL_ENABLED: false, UNOFFICIAL_GATEWAY_URL }),
+      );
+      await expect(provider.sendText(baseReq)).rejects.toThrow(/turned off/);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   describe('live mode', () => {

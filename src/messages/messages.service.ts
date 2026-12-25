@@ -27,6 +27,11 @@ export class MessagesService {
     const number = await this.prisma.whatsAppNumber.findUniqueOrThrow({
       where: { id: conv.whatsappNumberId },
     });
+    if (!number.isActive) {
+      throw new BadRequestException(
+        'This WhatsApp number is disabled or disconnected. Reconnect it before sending messages.',
+      );
+    }
 
     const placeholder = await this.conversations.recordOutboundPlaceholder({
       conversationId,

@@ -17,6 +17,6 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
     UnofficialHistorySyncService,
   ],
   controllers: [WhatsAppNumbersController],
-  exports: [WhatsAppNumbersService],
+  exports: [WhatsAppNumbersService, UnofficialOnboardingService],
 })
 export class WhatsAppNumbersModule {}
