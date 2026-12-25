@@ -13,7 +13,7 @@ WhatsApp Business inbox.
 | Realtime    | Socket.IO (`@nestjs/websockets`)                     |
 | Auth        | JWT access + refresh (`@nestjs/jwt`, Passport)       |
 | Validation  | `class-validator` + `class-transformer` + Zod (env)  |
-| Docs        | Swagger at `/api/docs`                               |
+| Docs        | Swagger at `/api/docs`, not in production            |
 | Logs        | `nestjs-pino`                                        |
 | Tests       | Jest                                                 |
 

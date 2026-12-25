@@ -24,6 +24,7 @@ import { LabelsModule } from './labels/labels.module';
 import { SavedRepliesModule } from './saved-replies/saved-replies.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { QueuesModule } from './queues/queues.module';
+import { HealthModule } from './health/health.module';
 import { WebhooksModule } from './webhooks/webhooks.module';
 import type { Env } from './config/env.schema';
 
@@ -39,7 +40,8 @@ import type { Env } from './config/env.schema';
             config.get('NODE_ENV', { infer: true }) === 'development'
               ? { target: 'pino-pretty', options: { singleLine: true } }
               : undefined,
-          redact: ['req.headers.authorization'],
+          redact: ['req.headers.authorization', 'req.headers["x-unibox-webhook-secret"]'],
+          autoLogging: { ignore: (req) => req.url === '/health' }, // asked every few seconds
           serializers: { req: redactMediaUrl },
         },
       }),
@@ -62,6 +64,7 @@ import type { Env } from './config/env.schema';
     SavedRepliesModule,
     RealtimeModule,
     WebhooksModule,
+    HealthModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: JwtAuthGuard },

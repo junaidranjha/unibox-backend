@@ -34,18 +34,25 @@ async function bootstrap(): Promise<void> {
     }),
   );
 
-  const swagger = new DocumentBuilder()
-    .setTitle('Unibox API')
-    .setDescription('Multi-tenant WhatsApp Business inbox')
-    .setVersion('1.0')
-    .addBearerAuth()
-    .build();
-  SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
+  // On SIGTERM, finish running jobs and requests before stopping.
+  app.enableShutdownHooks();
+
+  // The API description is for development; production does not publish it.
+  const docs = config.get('NODE_ENV', { infer: true }) !== 'production';
+  if (docs) {
+    const swagger = new DocumentBuilder()
+      .setTitle('Unibox API')
+      .setDescription('Multi-tenant WhatsApp Business inbox')
+      .setVersion('1.0')
+      .addBearerAuth()
+      .build();
+    SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swagger));
+  }
 
   const port = config.get('PORT', { infer: true });
   await app.listen(port);
   // eslint-disable-next-line no-console
-  console.log(`Unibox API listening on :${port} (docs: /api/docs)`);
+  console.log(`Unibox API listening on :${port}${docs ? ' (docs: /api/docs)' : ''}`);
 }
 
 void bootstrap();

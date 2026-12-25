@@ -24,6 +24,6 @@ export function setUpHttp(app: NestExpressApplication): void {
   );
   app.useBodyParser('json', { reviver: withoutNul });
 
-  app.setGlobalPrefix('api', { exclude: ['webhooks/whatsapp', 'webhooks/unofficial'] });
+  app.setGlobalPrefix('api', { exclude: ['health', 'webhooks/whatsapp', 'webhooks/unofficial'] });
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
 }
