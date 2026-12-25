@@ -157,7 +157,7 @@ model WhatsAppNumber {
   wabaId         String? // WhatsApp Business Account ID (Meta/360dialog); NULL for UNOFFICIAL — no WABA exists
   displayPhone   String // e.g. +14155551234
   displayName    String
-  accessToken    String // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key; TODO encrypt at rest
+  accessToken    String // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key. Encrypted: see CredentialsService
   externalId     String? // provider-specific id (e.g. 360dialog channel id, or OpenWA gateway session id)
   // UNOFFICIAL only: which gateway engine this number runs on. BAILEYS | WWEBJS (reserved, not used
   // day one). NULL = provider default (resolved by the gateway's env default, Baileys day one).

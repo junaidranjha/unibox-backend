@@ -124,13 +124,19 @@ export class UsersService {
     if (membership.role === Role.OWNER) throw new ForbiddenException('Cannot change the OWNER role');
     if (dto.role === Role.OWNER) throw new ForbiddenException('Only one OWNER allowed');
 
-    const updated = await this.prisma.membership.update({
-      where: { id: membershipId },
-      // Someone who becomes an agent again starts without extra permissions.
-      data: { role: dto.role, canHandOver: false },
-      include: { user: true },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.membership.update({
+        where: { id: membershipId },
+        // Someone who becomes an agent again starts without extra permissions.
+        data: { role: dto.role, canHandOver: false },
+        include: { user: true },
+      });
+      // Agents may not invite, so what they sent as an admin must not let anyone in either.
+      if (dto.role === Role.AGENT) {
+        await cancelInvites(tx, actor.organizationId, { invitedById: membership.userId });
+      }
+      return toMember(updated);
     });
-    return toMember(updated);
   }
 
   /** What an agent may do beyond the usual. Owners and admins need no permissions. */
@@ -171,7 +177,8 @@ export class UsersService {
       await tx.membership.delete({ where: { id: membershipId } });
       await tx.numberAssignment.deleteMany({ where: scope });
       await tx.conversationAssignment.deleteMany({ where: scope });
-      await cancelInvites(tx, actor.organizationId, membership.user.email);
+      await cancelInvites(tx, actor.organizationId, { email: membership.user.email });
+      await cancelInvites(tx, actor.organizationId, { invitedById: membership.userId });
     });
     this.sessionEvents.revoke(scope);
   }

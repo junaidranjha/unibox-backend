@@ -22,6 +22,7 @@ async function bootstrap(): Promise<void> {
   app.enableCors({ origin: corsOrigins, credentials: true });
   app.useWebSocketAdapter(new CorsIoAdapter(app, corsOrigins));
 
+  app.set('trust proxy', config.get('TRUST_PROXY', { infer: true }) ?? 0);
   setUpHttp(app);
 
   app.useGlobalPipes(

@@ -9,8 +9,16 @@ import {
 import * as argon2 from 'argon2';
 
 const prisma = new PrismaClient();
+/** `postgres` is the database's name inside Docker Compose. */
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]', 'postgres'];
 
 async function main(): Promise<void> {
+  // These logins and their password are public.
+  if (process.env.NODE_ENV === 'production') throw new Error('Demo data is not for production');
+  const { hostname } = new URL(process.env.DATABASE_URL ?? '');
+  if (!LOCAL_HOSTS.includes(hostname) && process.env.SEED_REMOTE_DATABASE !== 'true') {
+    throw new Error(`${hostname} is not a local database. Set SEED_REMOTE_DATABASE=true if you are sure`);
+  }
   const passwordHash = await argon2.hash('password123');
 
   const org = await prisma.organization.upsert({

@@ -47,6 +47,9 @@ they return a fake `wamid.stub.*` id and nothing reaches WhatsApp.
 With `NODE_ENV=production` nothing is ever stubbed. Meta sends use the number's own access token, and
 a send that cannot be made is stored as `FAILED`. The app still boots with only some providers set up.
 
+Production does not start without `TOKEN_ENCRYPTION_KEY` (encrypts saved WhatsApp tokens),
+`TRUST_PROXY` (how many proxies are in front, for the sign-in limits) and two different, real JWT secrets.
+
 ## Scripts
 
 | Command                | What it does                               |

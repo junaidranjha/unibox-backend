@@ -13,8 +13,10 @@ import * as argon2 from 'argon2';
 import { randomBytes, createHash } from 'node:crypto';
 import { InviteStatus, Prisma, Role, type Membership, type User } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { RateLimitService } from 'src/common/rate-limit/rate-limit.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
+import { KNOWN_PLACE_MS, passwordLimits, placeOf, signupLimits } from './auth-limits';
 import type { JwtAccessPayload } from './strategies/jwt.strategy';
 import type {
   AcceptInviteDto,
@@ -27,15 +29,18 @@ import type {
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private unusableHash?: Promise<string>;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService<Env, true>,
     private readonly sessionEvents: SessionEventsService,
+    private readonly limits: RateLimitService,
   ) {}
 
-  async signup(dto: SignupDto): Promise<AuthResponseDto> {
+  async signup(dto: SignupDto, ip: string): Promise<AuthResponseDto> {
+    await this.limits.hit(signupLimits(ip));
     const existing = await this.prisma.user.findUnique({
       where: { email: dto.email.toLowerCase() },
       include: { memberships: { select: { id: true }, take: 1 } },
@@ -43,7 +48,7 @@ export class AuthService {
     // Someone removed from their last workspace may start their own, with their own password.
     const mayStartOver =
       existing?.memberships.length === 0 &&
-      (await argon2.verify(existing.passwordHash, dto.password));
+      (await this.passwordMatches(existing.email, existing.passwordHash, dto.password, ip));
     if (existing && !mayStartOver) throw new ConflictException('Email already registered');
 
     const passwordHash = existing?.passwordHash ?? (await argon2.hash(dto.password));
@@ -67,17 +72,18 @@ export class AuthService {
       return { user, membership, organization };
     });
 
+    await this.limits.remember(placeOf(user.email, ip), KNOWN_PLACE_MS);
     return this.buildAuthResponse(user, membership, organization.name);
   }
 
-  async login(dto: LoginDto): Promise<AuthResponseDto> {
+  async login(dto: LoginDto, ip: string): Promise<AuthResponseDto> {
+    const email = dto.email.toLowerCase();
     const user = await this.prisma.user.findUnique({
-      where: { email: dto.email.toLowerCase() },
+      where: { email },
       include: { memberships: { include: { organization: true }, orderBy: { createdAt: 'asc' } } },
     });
-    if (!user) throw new UnauthorizedException('Invalid credentials');
-    const ok = await argon2.verify(user.passwordHash, dto.password);
-    if (!ok) throw new UnauthorizedException('Invalid credentials');
+    const ok = await this.passwordMatches(email, user?.passwordHash, dto.password, ip);
+    if (!user || !ok) throw new UnauthorizedException('Invalid credentials');
 
     const membership = user.memberships[0];
     if (!membership) {
@@ -86,6 +92,27 @@ export class AuthService {
       );
     }
     return this.buildAuthResponse(user, membership, membership.organization.name);
+  }
+
+  /**
+   * The only place that checks a password, so every way to guess one counts towards the same limits.
+   * Without an account it takes just as long, so the answer time does not show which emails exist.
+   */
+  private async passwordMatches(
+    email: string,
+    passwordHash: string | undefined,
+    password: string,
+    ip: string,
+  ): Promise<boolean> {
+    const place = placeOf(email, ip);
+    const limits = passwordLimits(email, ip, await this.limits.isRemembered(place));
+    await this.limits.hit(limits);
+    this.unusableHash ??= argon2.hash(randomBytes(32));
+    const matches = await argon2.verify(passwordHash ?? (await this.unusableHash), password);
+    if (!passwordHash || !matches) return false;
+    await this.limits.refund(limits);
+    await this.limits.remember(place, KNOWN_PLACE_MS);
+    return true;
   }
 
   async refresh(refreshToken: string): Promise<AuthResponseDto> {
@@ -133,7 +160,7 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
     await this.prisma.$transaction([
-      cancelInvites(this.prisma, params.organizationId, email), // the new link replaces older ones
+      cancelInvites(this.prisma, params.organizationId, { email }), // the new link replaces older ones
       this.prisma.invite.create({
         data: {
           organizationId: params.organizationId,
@@ -173,7 +200,16 @@ export class AuthService {
     if (invite.status === InviteStatus.ACCEPTED) {
       throw new BadRequestException('This invite was already used. Sign in instead.');
     }
-    if (invite.status === InviteStatus.REVOKED) {
+    // The inviter may have lost the right to invite since. Such an invite counts as cancelled.
+    const inviterMayInvite = await this.prisma.membership.findFirst({
+      where: {
+        organizationId: invite.organizationId,
+        userId: invite.invitedById,
+        role: { in: [Role.OWNER, Role.ADMIN] },
+      },
+      select: { id: true },
+    });
+    if (invite.status === InviteStatus.REVOKED || !inviterMayInvite) {
       throw new BadRequestException('This invite was cancelled or replaced. Ask for a new link.');
     }
     if (invite.expiresAt < new Date()) {
@@ -186,13 +222,16 @@ export class AuthService {
     return invite;
   }
 
-  async acceptInvite(dto: AcceptInviteDto): Promise<AuthResponseDto> {
+  async acceptInvite(dto: AcceptInviteDto, ip: string): Promise<AuthResponseDto> {
     const invite = await this.findOpenInvite(dto.token);
 
     // The inviter also holds the token, so it does not prove who is accepting. An existing
     // account must prove itself with its own password and is never modified here.
     const existing = await this.prisma.user.findUnique({ where: { email: invite.email } });
-    if (existing && !(await argon2.verify(existing.passwordHash, dto.password))) {
+    if (
+      existing &&
+      !(await this.passwordMatches(existing.email, existing.passwordHash, dto.password, ip))
+    ) {
       throw new UnauthorizedException(
         'This email already has a Unibox account. Enter its existing password to join.',
       );
@@ -209,7 +248,7 @@ export class AuthService {
         throw new BadRequestException('This invite was already used. Sign in instead.');
       }
       // Another open link for the same person could let them back in after being removed.
-      await cancelInvites(tx, invite.organizationId, invite.email);
+      await cancelInvites(tx, invite.organizationId, { email: invite.email });
 
       const user =
         existing ??
@@ -227,6 +266,7 @@ export class AuthService {
       return { user, membership };
     });
 
+    await this.limits.remember(placeOf(user.email, ip), KNOWN_PLACE_MS);
     return this.buildAuthResponse(user, membership, invite.organization.name);
   }
 
@@ -302,14 +342,14 @@ export class AuthService {
   }
 }
 
-/** Cancel every open invite of this person to this workspace. */
+/** Cancel the open invites to this workspace that were sent to this email, or by this person. */
 export function cancelInvites(
   db: Prisma.TransactionClient,
   organizationId: string,
-  email: string,
+  which: { email: string } | { invitedById: string },
 ): Prisma.PrismaPromise<Prisma.BatchPayload> {
   return db.invite.updateMany({
-    where: { organizationId, email, status: InviteStatus.PENDING },
+    where: { organizationId, ...which, status: InviteStatus.PENDING },
     data: { status: InviteStatus.REVOKED },
   });
 }

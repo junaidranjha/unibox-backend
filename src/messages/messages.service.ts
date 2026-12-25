@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import type { Message, WhatsAppNumber } from '@prisma/client';
 import { MessageType } from '@prisma/client';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
@@ -35,6 +36,7 @@ export class MessagesService {
     private readonly whatsapp: WhatsAppService,
     private readonly realtime: RealtimeGateway,
     private readonly storage: MediaStorageService,
+    private readonly credentials: CredentialsService,
   ) {}
 
   async send(
@@ -163,10 +165,20 @@ export class MessagesService {
     to: string,
     message: Message,
   ): Promise<{ waMessageId: string }> {
+    let accessToken: string;
+    try {
+      accessToken = this.credentials.decrypt(number.accessToken);
+    } catch (err) {
+      throw new WhatsAppSendError(
+        `token of number ${number.id} not readable: ${(err as Error).message}`,
+        'Unibox could not use this number. Tell the person who runs your Unibox server.',
+        true,
+      );
+    }
     const route = {
       provider: number.provider,
       phoneNumberId: number.phoneNumberId,
-      accessToken: number.accessToken,
+      accessToken,
       to,
     };
     if (message.type === MessageType.TEXT) {

@@ -8,6 +8,7 @@ import {
 } from '@prisma/client';
 import { AssignmentsService } from 'src/assignments/assignments.service';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import type { ListConversationsQueryDto } from 'src/conversations/dto/conversation.dto';
 import { NotesService } from 'src/conversations/notes.service';
@@ -26,6 +27,7 @@ if (url && !/\/[^/?]*test[^/?]*(\?|$)/.test(url)) {
 }
 const suite = url ? describe : describe.skip;
 
+const noKey = new CredentialsService({ get: () => '' } as never);
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const ago = (ms: number): Date => new Date(Date.now() - ms);
@@ -123,7 +125,7 @@ suite('chat rules on a real database', () => {
     notes = new NotesService(db as never, chats, live as never);
     labels = new LabelsService(db as never, chats);
     assignments = new AssignmentsService(db as never, chats, live as never);
-    numbers = new WhatsAppNumbersService(db as never, live as never);
+    numbers = new WhatsAppNumbersService(db as never, live as never, noKey);
 
     const org = (name: string) =>
       db.organization.create({ data: { name, slug: `${name}-${Date.now()}-${Math.random()}` } });

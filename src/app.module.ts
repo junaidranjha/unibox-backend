@@ -6,6 +6,8 @@ import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ConfigModule } from './config/config.module';
+import { CredentialsModule } from './common/credentials/credentials.module';
+import { RateLimitModule } from './common/rate-limit/rate-limit.module';
 import { SessionEventsModule } from './common/session-events/session-events.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
@@ -44,6 +46,8 @@ import type { Env } from './config/env.schema';
     }),
     PrismaModule,
     SessionEventsModule,
+    CredentialsModule,
+    RateLimitModule,
     WhatsAppModule,
     QueuesModule,
     AuthModule,

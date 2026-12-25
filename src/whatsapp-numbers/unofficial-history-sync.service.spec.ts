@@ -8,6 +8,7 @@ it('refuses history sync while QR numbers are off', async () => {
     numbers as never,
     {} as never,
     {} as never,
+    {} as never,
   );
   await expect(svc.syncInBackground('org1', 'n1')).rejects.toThrow(ServiceUnavailableException);
   expect(numbers.getEntity).not.toHaveBeenCalled();
@@ -21,6 +22,7 @@ it('refuses to import from a number that is not connected, whose phone may be th
   const svc = new UnofficialHistorySyncService(
     { get: () => true } as never,
     numbers as never,
+    {} as never,
     {} as never,
     {} as never,
   );

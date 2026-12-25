@@ -36,19 +36,22 @@ function setup(provider: WhatsAppProvider, isActive = true) {
   };
   const storage = { save: jest.fn().mockResolvedValue('media/c1/file') };
   const mediaQueue = { add: jest.fn() };
+  const config = { get: jest.fn().mockReturnValue('') };
+  const credentials = { decrypt: jest.fn((token: string) => token) };
   const processor = new WebhookProcessor(
     prisma as never,
     conversations as never,
     assignments as never,
     realtime as never,
-    { get: () => '' } as never,
+    config as never,
     unofficial as never,
     storage as never,
+    credentials as never,
     mediaQueue as never,
   );
   const run = (data: Partial<WebhookJobData>, attemptsMade = 0) =>
     processor.process({ data, attemptsMade } as Job<WebhookJobData>);
-  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, run };
+  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, run };
 }
 
 const cloudJob = (source?: WebhookSource, value: object = {}) =>
@@ -85,6 +88,17 @@ const gatewayJob = (event: string, data: object) =>
 const inbound = { id: 'x1', from: '1415@c.us', direction: 'incoming', type: 'text', body: 'hi' };
 
 describe('WebhookProcessor', () => {
+  it('keeps a message from a hidden contact when the saved token cannot be read', async () => {
+    const { conversations, config, credentials, run } = setup('UNOFFICIAL');
+    config.get.mockReturnValue('http://gateway/api');
+    credentials.decrypt.mockImplementation(() => {
+      throw new Error('wrong key');
+    });
+    await run(gatewayJob('message.received', { ...inbound, from: '555@lid' }));
+    expect(credentials.decrypt).toHaveBeenCalled();
+    expect(conversations.upsertFromInbound).toHaveBeenCalledWith(expect.objectContaining({ waId: '555' }));
+  });
+
   describe('provider scoping', () => {
     it.each([
       ['META', 'META', true],

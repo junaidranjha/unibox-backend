@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MessageDirection, MessageType, Prisma, WhatsAppProvider } from '@prisma/client';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
@@ -62,6 +63,7 @@ export class UnofficialHistorySyncService {
     private readonly numbers: WhatsAppNumbersService,
     private readonly conversations: ConversationsService,
     private readonly storage: MediaStorageService,
+    private readonly credentials: CredentialsService,
   ) {}
 
   /** Import in the background. Throws when it cannot start; later errors are only logged. */
@@ -108,7 +110,7 @@ export class UnofficialHistorySyncService {
       throw new Error('Number is not a connected unofficial session');
     }
     const sessionId = number.externalId;
-    const apiKey = number.accessToken;
+    const apiKey = this.credentials.decrypt(number.accessToken);
     const lidCache = new Map<string, string | undefined>();
 
     let imported = 0;

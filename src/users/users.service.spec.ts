@@ -98,6 +98,10 @@ describe('UsersService.removeMember', () => {
       where: { organizationId: 'org1', email: 'agent@x', status: 'PENDING' },
       data: { status: 'REVOKED' },
     });
+    expect(prisma.tx.invite.updateMany).toHaveBeenCalledWith({
+      where: { organizationId: 'org1', invitedById: 'u-agent', status: 'PENDING' },
+      data: { status: 'REVOKED' },
+    });
   });
 
   it('ends live sessions in this organization only after the removal commits', async () => {
@@ -145,8 +149,10 @@ describe('UsersService permissions', () => {
       findUnique: jest.fn().mockResolvedValue(found),
       update: jest.fn(({ data }) => Promise.resolve({ ...found, ...data, user })),
     };
-    const service = new UsersService({ membership } as never, {} as never, {} as never, {} as never);
-    return { service, membership };
+    const invite = { updateMany: jest.fn() };
+    const prisma = { membership, $transaction: (run: (tx: object) => unknown) => run({ membership, invite }) };
+    const service = new UsersService(prisma as never, {} as never, {} as never, {} as never);
+    return { service, membership, invite };
   };
 
   it('lets a manager allow an agent to hand over chats', async () => {
@@ -163,6 +169,18 @@ describe('UsersService permissions', () => {
       await expect(service.updatePermissions(admin, 'm1', { canHandOver: true })).rejects.toThrow();
       expect(membership.update).not.toHaveBeenCalled();
     }
+  });
+
+  it('cancels the open invites of an admin who becomes an agent, but not the other way round', async () => {
+    const demoted = setUp({ ...agent, role: Role.ADMIN });
+    await demoted.service.updateRole(admin, 'm1', { role: Role.AGENT });
+    expect(demoted.invite.updateMany).toHaveBeenCalledWith({
+      where: { organizationId: 'org1', invitedById: 'u1', status: 'PENDING' },
+      data: { status: 'REVOKED' },
+    });
+    const promoted = setUp(agent);
+    await promoted.service.updateRole(admin, 'm1', { role: Role.ADMIN });
+    expect(promoted.invite.updateMany).not.toHaveBeenCalled();
   });
 
   it('takes the permission back when the role changes', async () => {

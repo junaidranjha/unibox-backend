@@ -1,8 +1,9 @@
-import { Body, Controller, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, HttpCode, Ip, Post, UseGuards } from '@nestjs/common';
 import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from 'src/common/decorators/public.decorator';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { AuthLimitGuard } from './auth-limit.guard';
 import { AuthService } from './auth.service';
 import {
   AcceptInviteDto,
@@ -16,6 +17,7 @@ import {
 
 @ApiTags('auth')
 @Controller('auth')
+@UseGuards(AuthLimitGuard)
 export class AuthController {
   constructor(private readonly auth: AuthService) {}
 
@@ -24,16 +26,16 @@ export class AuthController {
   @HttpCode(201)
   @ApiOperation({ summary: 'Create account and new organization' })
   @ApiOkResponse({ type: AuthResponseDto })
-  signup(@Body() dto: SignupDto): Promise<AuthResponseDto> {
-    return this.auth.signup(dto);
+  signup(@Body() dto: SignupDto, @Ip() ip: string): Promise<AuthResponseDto> {
+    return this.auth.signup(dto, ip);
   }
 
   @Public()
   @Post('login')
   @HttpCode(200)
   @ApiOkResponse({ type: AuthResponseDto })
-  login(@Body() dto: LoginDto): Promise<AuthResponseDto> {
-    return this.auth.login(dto);
+  login(@Body() dto: LoginDto, @Ip() ip: string): Promise<AuthResponseDto> {
+    return this.auth.login(dto, ip);
   }
 
   @Public()
@@ -63,7 +65,7 @@ export class AuthController {
   @Post('accept-invite')
   @HttpCode(200)
   @ApiOkResponse({ type: AuthResponseDto })
-  acceptInvite(@Body() dto: AcceptInviteDto): Promise<AuthResponseDto> {
-    return this.auth.acceptInvite(dto);
+  acceptInvite(@Body() dto: AcceptInviteDto, @Ip() ip: string): Promise<AuthResponseDto> {
+    return this.auth.acceptInvite(dto, ip);
   }
 }

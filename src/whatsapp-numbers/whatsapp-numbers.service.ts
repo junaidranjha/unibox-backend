@@ -1,5 +1,12 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  type OnApplicationBootstrap,
+} from '@nestjs/common';
 import { NumberColor, WhatsAppProvider, type Role, type WhatsAppNumber } from '@prisma/client';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
@@ -19,11 +26,38 @@ export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId
 }
 
 @Injectable()
-export class WhatsAppNumbersService {
+export class WhatsAppNumbersService implements OnApplicationBootstrap {
+  private readonly logger = new Logger(WhatsAppNumbersService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
+    private readonly credentials: CredentialsService,
   ) {}
+
+  /** Encrypt tokens saved before there was a key, or with an older key. */
+  async onApplicationBootstrap(): Promise<void> {
+    const current = this.credentials.currentPrefix;
+    if (!current) return;
+    const outdated = await this.prisma.whatsAppNumber.findMany({
+      where: { NOT: { accessToken: { startsWith: current } } },
+      select: { id: true, accessToken: true },
+    });
+    let done = 0;
+    for (const { id, accessToken } of outdated) {
+      try {
+        // Only if unchanged, so a token replaced meanwhile is not overwritten with the old one.
+        const { count } = await this.prisma.whatsAppNumber.updateMany({
+          where: { id, accessToken },
+          data: { accessToken: this.credentials.encrypt(this.credentials.decrypt(accessToken)) },
+        });
+        done += count;
+      } catch (err) {
+        this.logger.error(`Token of number ${id} not encrypted: ${(err as Error).message}`);
+      }
+    }
+    if (done) this.logger.log(`Encrypted the saved tokens of ${done} number(s)`);
+  }
 
   /** The numbers this user may see; agents do not get the whole organization's list. */
   async list(viewer: {
@@ -47,12 +81,13 @@ export class WhatsAppNumbersService {
     });
     if (exists) throw new ConflictException('This number is already connected to Unibox');
 
-    const { provider, externalId, ...rest } = dto;
+    const { provider, externalId, accessToken, ...rest } = dto;
     const number = await this.prisma.whatsAppNumber.create({
       data: {
         organizationId,
         provider: provider ?? WhatsAppProvider.META,
         externalId,
+        accessToken: this.credentials.encrypt(accessToken),
         color: await this.leastUsedColor(organizationId),
         ...rest,
       },
@@ -135,7 +170,12 @@ export class WhatsAppNumbersService {
     const number = await this.getOrThrow(organizationId, id);
     const updated = await this.prisma.whatsAppNumber.update({
       where: { id: number.id },
-      data,
+      data: {
+        ...data,
+        ...(data.accessToken !== undefined
+          ? { accessToken: this.credentials.encrypt(data.accessToken) }
+          : {}),
+      },
       include: { assignments: true },
     });
     this.realtime.emitNumberUpdated(organizationId, id);
@@ -195,7 +235,7 @@ export class WhatsAppNumbersService {
     return !!assignment;
   }
 
-  /** Public accessor: fetch an org-owned number or throw. Used by the unofficial onboarding service. */
+  /** An org-owned number, or an error. Its accessToken is encrypted: see CredentialsService. */
   getEntity(organizationId: string, id: string): Promise<WhatsAppNumber> {
     return this.getOrThrow(organizationId, id);
   }

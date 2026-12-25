@@ -11,6 +11,10 @@ export function parseSecretList(value: string): string[] {
     .filter(Boolean);
 }
 
+/** Part of every secret in .env.example, which is public. */
+const EXAMPLE_SECRET = 'change_me';
+const MIN_PRODUCTION_SECRET_LENGTH = 32;
+
 /** Optional comma-separated secrets, so an old and a new one both work during a rotation. */
 const webhookSecretList = z
   .string()
@@ -20,11 +24,19 @@ const webhookSecretList = z
     message: `each comma-separated secret must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters`,
   });
 
-export const envSchema = z.object({
+const envFields = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   APP_URL: z.string().url().default('http://localhost:4000'),
   FRONTEND_URL: z.string().url().default('http://localhost:3000'),
+  // How many proxies (load balancer, nginx) stand in front of this server. Limits on sign-in count per
+  // client address: too low counts everybody as one client, too high lets a client invent its address.
+  // Production must say it, also when it is 0; elsewhere empty means 0.
+  TRUST_PROXY: z
+    .string()
+    .regex(/^\d*$/, 'must be a whole number')
+    .default('')
+    .transform((v) => (v === '' ? null : Number(v))),
 
   DATABASE_URL: z.string().min(1),
 
@@ -36,6 +48,17 @@ export const envSchema = z.object({
   JWT_ACCESS_TTL: z.string().default('15m'),
   JWT_REFRESH_SECRET: z.string().min(16),
   JWT_REFRESH_TTL: z.string().default('7d'),
+
+  // Encrypts the WhatsApp tokens in the database: 64 hex characters (openssl rand -hex 32). Required in
+  // production. Losing it means connecting every number again. Comma-separated to rotate: stop the
+  // backend, start it with "new,old", and drop the old key once the log shows no token that failed.
+  TOKEN_ENCRYPTION_KEY: z
+    .string()
+    .optional()
+    .default('')
+    .refine((v) => parseSecretList(v).every((k) => /^[0-9a-f]{64}$/i.test(k)), {
+      message: 'each comma-separated key must be 64 hex characters (openssl rand -hex 32)',
+    }),
 
   // Default provider for newly connected numbers and the primary "Connect"
   // button in the UI. Each number also stores its own provider, so you can mix
@@ -110,6 +133,29 @@ export const envSchema = z.object({
     .transform((v) => v === 'true'),
 
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
+});
+
+/** Mistakes that only matter where real customers are. */
+export const envSchema = envFields.superRefine((env, ctx) => {
+  if (env.NODE_ENV !== 'production') return;
+  const problem = (key: keyof typeof env, message: string): void =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message });
+
+  for (const key of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'] as const) {
+    if (env[key].includes(EXAMPLE_SECRET)) problem(key, 'is the public example value');
+    else if (env[key].length < MIN_PRODUCTION_SECRET_LENGTH) {
+      problem(key, `must be at least ${MIN_PRODUCTION_SECRET_LENGTH} characters in production`);
+    }
+  }
+  if (env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET) {
+    problem('JWT_REFRESH_SECRET', 'must differ from JWT_ACCESS_SECRET');
+  }
+  if (env.TRUST_PROXY === null) {
+    problem('TRUST_PROXY', 'set the number of proxies in front of the backend, 0 if there is none');
+  }
+  if (!parseSecretList(env.TOKEN_ENCRYPTION_KEY).length) {
+    problem('TOKEN_ENCRYPTION_KEY', 'is required in production (openssl rand -hex 32)');
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

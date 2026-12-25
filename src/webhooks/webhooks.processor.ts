@@ -9,6 +9,7 @@ import {
   WhatsAppProvider,
   type WhatsAppNumber,
 } from '@prisma/client';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { AssignmentsService } from 'src/assignments/assignments.service';
@@ -53,6 +54,7 @@ export class WebhookProcessor extends WorkerHost {
     private readonly config: ConfigService<Env, true>,
     private readonly unofficial: UnofficialOnboardingService,
     private readonly storage: MediaStorageService,
+    private readonly credentials: CredentialsService,
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
   ) {
     super();
@@ -388,14 +390,14 @@ export class WebhookProcessor extends WorkerHost {
   private async resolveLidToPhone(
     sessionId: string,
     lid: string,
-    apiKey: string,
+    storedToken: string,
   ): Promise<string | undefined> {
     const base = this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }).replace(/\/+$/, '');
     if (!base) return undefined;
     const url = `${base}/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(lid)}/phone`;
     try {
       const res = await fetch(url, {
-        headers: { 'X-API-Key': apiKey },
+        headers: { 'X-API-Key': this.credentials.decrypt(storedToken) },
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {

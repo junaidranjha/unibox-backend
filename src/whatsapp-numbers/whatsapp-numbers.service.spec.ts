@@ -7,7 +7,7 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 describe('WhatsAppNumbersService.list', () => {
   const findMany = jest.fn().mockResolvedValue([]);
-  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never);
+  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never, {} as never);
   const whereFor = async (role: Role) => {
     await service.list({ userId: 'u1', role, organizationId: 'org1' });
     return findMany.mock.lastCall[0].where;
@@ -40,9 +40,22 @@ describe('WhatsAppNumbersService changes', () => {
       },
     };
     const realtime = { emitNumberUpdated: jest.fn() };
-    return { prisma, realtime, service: new WhatsAppNumbersService(prisma as never, realtime as never) };
+    const credentials = { encrypt: (token: string) => `sealed(${token})` };
+    const service = new WhatsAppNumbersService(prisma as never, realtime as never, credentials as never);
+    return { prisma, realtime, service };
   };
   const input = { phoneNumberId: 'p', displayPhone: '+1', displayName: 'N', accessToken: 't' };
+
+  it('saves tokens encrypted, and other changes leave the token alone', async () => {
+    const { service, prisma } = setup();
+    await service.create('org1', input);
+    expect(prisma.whatsAppNumber.create.mock.lastCall![0].data.accessToken).toBe('sealed(t)');
+    prisma.whatsAppNumber.findUnique.mockResolvedValue(row);
+    await service.update('org1', 'n1', { accessToken: 'new' });
+    expect(prisma.whatsAppNumber.update.mock.lastCall![0].data).toEqual({ accessToken: 'sealed(new)' });
+    await service.update('org1', 'n1', { displayName: 'N2' });
+    expect(prisma.whatsAppNumber.update.mock.lastCall![0].data).toEqual({ displayName: 'N2' });
+  });
 
   it('gives a new number the colour used least in the organization', async () => {
     const { service, prisma } = setup();

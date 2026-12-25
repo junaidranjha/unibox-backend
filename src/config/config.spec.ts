@@ -31,8 +31,34 @@ describe('environment', () => {
     expect(publicConfig({ UNOFFICIAL_ENABLED: 'true' }).unofficial.enabled).toBe(false);
   });
 
+  it('starts in production only with safe secrets and a stated number of proxies', () => {
+    const key = 'ab'.repeat(32);
+    const problems = (raw: Record<string, string>) => {
+      const env = { ...required, NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: key, TRUST_PROXY: '0', ...raw };
+      const parsed = envSchema.safeParse(env);
+      return parsed.success ? [] : parsed.error.issues.map((i) => i.path[0]);
+    };
+    expect(problems({})).toEqual([]);
+    expect(problems({ TOKEN_ENCRYPTION_KEY: '' })).toEqual(['TOKEN_ENCRYPTION_KEY']);
+    expect(problems({ JWT_ACCESS_SECRET: `dev_access_secret_change_me${'x'.repeat(20)}` })).toEqual(['JWT_ACCESS_SECRET']);
+    expect(problems({ JWT_ACCESS_SECRET: 'x'.repeat(20) })).toEqual(['JWT_ACCESS_SECRET']);
+    expect(problems({ JWT_ACCESS_SECRET: required.JWT_REFRESH_SECRET })).toEqual(['JWT_REFRESH_SECRET']);
+    expect(problems({ TRUST_PROXY: '' })).toEqual(['TRUST_PROXY']);
+    expect(problems({ TRUST_PROXY: 'true' })).toEqual(['TRUST_PROXY']);
+    const relaxed = {
+      TRUST_PROXY: '', NODE_ENV: 'development', TOKEN_ENCRYPTION_KEY: '', JWT_ACCESS_SECRET: 'dev_access_secret_change_me' };
+    expect(problems(relaxed)).toEqual([]);
+  });
+
+  it('accepts one or more encryption keys of the right length', () => {
+    const valid = (v: string) => envSchema.safeParse({ ...required, TOKEN_ENCRYPTION_KEY: v }).success;
+    const key = 'ab'.repeat(32);
+    expect([valid(''), valid(key), valid(`${key}, ${key}`)]).toEqual([true, true, true]);
+    expect([valid('short'), valid(`${key},short`), valid('z'.repeat(64))]).toEqual([false, false, false]);
+  });
+
   it('does not offer the QR stub in production', () => {
-    const env = { NODE_ENV: 'production', UNOFFICIAL_ENABLED: 'true', UNOFFICIAL_GATEWAY_STUB: 'true' };
+    const env = { TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '1', NODE_ENV: 'production', UNOFFICIAL_ENABLED: 'true', UNOFFICIAL_GATEWAY_STUB: 'true' };
     expect(publicConfig(env).unofficial.enabled).toBe(false);
   });
 });

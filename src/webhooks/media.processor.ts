@@ -1,5 +1,6 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import type { Job } from 'bullmq';
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -19,6 +20,7 @@ export class MediaProcessor extends WorkerHost {
     private readonly storage: MediaStorageService,
     private readonly whatsapp: WhatsAppService,
     private readonly realtime: RealtimeGateway,
+    private readonly credentials: CredentialsService,
   ) {
     super();
   }
@@ -40,7 +42,7 @@ export class MediaProcessor extends WorkerHost {
     const file = await this.whatsapp.downloadMedia({
       provider: number.provider,
       phoneNumberId: number.phoneNumberId,
-      accessToken: number.accessToken,
+      accessToken: this.credentials.decrypt(number.accessToken),
       mediaId: data.mediaId,
       chatId: data.chatId,
     });

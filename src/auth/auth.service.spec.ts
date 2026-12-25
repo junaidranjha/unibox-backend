@@ -10,14 +10,20 @@ import { Test } from '@nestjs/testing';
 import * as argon2 from 'argon2';
 import { InviteStatus, Prisma, Role } from '@prisma/client';
 import { AuthService } from './auth.service';
+import { RateLimitService } from 'src/common/rate-limit/rate-limit.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
+
+// Its exports are read-only; a copy can be spied on.
+jest.mock('argon2', () => ({ __esModule: true, ...jest.requireActual('argon2') }));
+
+const IP = '203.0.113.7';
 
 const mkPrisma = () => {
   const models = {
     user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), upsert: jest.fn() },
     organization: { findUnique: jest.fn(), create: jest.fn() },
-    membership: { create: jest.fn(), upsert: jest.fn() },
+    membership: { create: jest.fn(), upsert: jest.fn(), findFirst: jest.fn() },
     invite: {
       create: jest.fn(),
       findUnique: jest.fn(),
@@ -37,15 +43,23 @@ describe('AuthService', () => {
   let service: AuthService;
   let jwt: JwtService;
   let sessionEvents: { revoke: jest.Mock };
+  let limits: { hit: jest.Mock; refund: jest.Mock; remember: jest.Mock; isRemembered: jest.Mock };
 
   beforeEach(async () => {
     prisma = mkPrisma();
     sessionEvents = { revoke: jest.fn() };
+    limits = {
+      hit: jest.fn(),
+      refund: jest.fn(),
+      remember: jest.fn(),
+      isRemembered: jest.fn().mockResolvedValue(false),
+    };
     const module = await Test.createTestingModule({
       providers: [
         AuthService,
         { provide: PrismaService, useValue: prisma },
         { provide: SessionEventsService, useValue: sessionEvents },
+        { provide: RateLimitService, useValue: limits },
         {
           provide: JwtService,
           useValue: { signAsync: jest.fn(async () => 'tok'), verifyAsync: jest.fn() },
@@ -85,7 +99,7 @@ describe('AuthService', () => {
         password: 'password1',
         name: 'A',
         organizationName: 'Acme',
-      });
+      }, IP);
 
       expect(result.user.role).toBe(Role.OWNER);
       expect(result.tokens.accessToken).toBe('tok');
@@ -98,7 +112,7 @@ describe('AuthService', () => {
     it('rejects duplicate email', async () => {
       prisma.user.findUnique.mockResolvedValueOnce({ id: 'u1', memberships: [{ id: 'm1' }] } as any);
       await expect(
-        service.signup({ email: 'a@b.c', password: 'password1', name: 'A' }),
+        service.signup({ email: 'a@b.c', password: 'password1', name: 'A' }, IP),
       ).rejects.toBeInstanceOf(ConflictException);
     });
 
@@ -116,12 +130,12 @@ describe('AuthService', () => {
       prisma.membership.create.mockResolvedValue({ id: 'm9', organizationId: 'o9', role: Role.OWNER } as any);
       const dto = { email: 'a@b.c', name: 'A', organizationName: 'New' };
 
-      await expect(service.signup({ ...dto, password: 'not-theirs' })).rejects.toBeInstanceOf(
+      await expect(service.signup({ ...dto, password: 'not-theirs' }, IP)).rejects.toBeInstanceOf(
         ConflictException,
       );
       expect(prisma.organization.create).not.toHaveBeenCalled();
 
-      const result = await service.signup({ ...dto, password: 'password1' });
+      const result = await service.signup({ ...dto, password: 'password1' }, IP);
       expect(result.user).toMatchObject({ id: 'u1', organizationId: 'o9' });
       expect(prisma.user.create).not.toHaveBeenCalled();
     });
@@ -135,7 +149,7 @@ describe('AuthService', () => {
         passwordHash: await argon2.hash('right'),
         memberships: [{ id: 'm1', organizationId: 'o1', role: Role.OWNER, organization: { name: 'Acme' } }],
       } as any);
-      await expect(service.login({ email: 'a@b.c', password: 'wrong' })).rejects.toBeInstanceOf(
+      await expect(service.login({ email: 'a@b.c', password: 'wrong' }, IP)).rejects.toBeInstanceOf(
         UnauthorizedException,
       );
     });
@@ -147,12 +161,63 @@ describe('AuthService', () => {
       passwordHash: await argon2.hash('right'),
       memberships: [],
     } as any);
-    await expect(service.login({ email: 'a@b.c', password: 'right' })).rejects.toBeInstanceOf(
+    await expect(service.login({ email: 'a@b.c', password: 'right' }, IP)).rejects.toBeInstanceOf(
       ForbiddenException,
     );
-    await expect(service.login({ email: 'a@b.c', password: 'wrong' })).rejects.toBeInstanceOf(
+    await expect(service.login({ email: 'a@b.c', password: 'wrong' }, IP)).rejects.toBeInstanceOf(
       UnauthorizedException,
     );
+  });
+
+  describe('password limits', () => {
+    const account = async () => ({
+      id: 'u1',
+      email: 'a@b.c',
+      name: 'A',
+      passwordHash: await argon2.hash('right-password'),
+      memberships: [{ id: 'm1', organizationId: 'o1', role: Role.AGENT, organization: { name: 'Acme' } }],
+    });
+
+    it('gives the try back only after the right password', async () => {
+      prisma.user.findUnique.mockResolvedValue(await account());
+      await expect(service.login({ email: 'a@b.c', password: 'wrong' }, IP)).rejects.toThrow();
+      expect(limits.refund).not.toHaveBeenCalled();
+      await service.login({ email: 'a@b.c', password: 'right-password' }, IP);
+      expect(limits.refund.mock.calls).toEqual([limits.hit.mock.lastCall]);
+    });
+
+    it('leaves the account-wide limit out only where the person signed in before', async () => {
+      prisma.user.findUnique.mockResolvedValue(await account());
+      const limitsUsed = () => limits.hit.mock.lastCall![0].map((l: { name: string }) => l.name);
+      await expect(service.login({ email: 'a@b.c', password: 'wrong' }, IP)).rejects.toThrow();
+      expect(limitsUsed()).toEqual(['password', 'password-network', 'password-account']);
+      expect(limits.remember).not.toHaveBeenCalled();
+
+      await service.login({ email: 'A@b.c', password: 'right-password' }, IP);
+      const place = limits.remember.mock.lastCall![0];
+      limits.isRemembered.mockImplementation(async (asked: string) => asked === place);
+      await service.login({ email: 'a@b.c', password: 'right-password' }, IP);
+      expect(limitsUsed()).toEqual(['password', 'password-network']);
+      await service.login({ email: 'a@b.c', password: 'right-password' }, '203.0.113.8');
+      expect(limitsUsed()).toContain('password-account');
+    });
+
+    it('refuses even the right password once the limit is reached', async () => {
+      prisma.user.findUnique.mockResolvedValue(await account());
+      limits.hit.mockRejectedValue(new Error('429'));
+      await expect(service.login({ email: 'a@b.c', password: 'right-password' }, IP)).rejects.toThrow('429');
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('treats an unknown email the same way as a wrong password', async () => {
+      const verify = jest.spyOn(argon2, 'verify');
+      prisma.user.findUnique.mockResolvedValue(null);
+      const attempt = service.login({ email: 'nobody@b.c', password: 'x' }, IP);
+      await expect(attempt).rejects.toThrow(new UnauthorizedException('Invalid credentials'));
+      expect(limits.hit).toHaveBeenCalledTimes(1);
+      expect(verify).toHaveBeenCalledTimes(1);
+      verify.mockRestore();
+    });
   });
 
   describe('logout', () => {
@@ -172,6 +237,7 @@ describe('AuthService', () => {
       id: 'i1',
       organizationId: 'o2',
       email: 'a@b.c',
+      invitedById: 'u-olivia',
       role: Role.AGENT,
       status: InviteStatus.PENDING as InviteStatus,
       expiresAt: new Date(Date.now() + 60_000),
@@ -188,13 +254,14 @@ describe('AuthService', () => {
     beforeEach(() => {
       prisma.invite.findUnique.mockResolvedValue(invite);
       prisma.invite.updateMany.mockResolvedValue({ count: 1 });
+      prisma.membership.findFirst.mockResolvedValue({ id: 'm-olivia' });
       prisma.membership.upsert.mockImplementation(async ({ create }) => ({ id: 'm2', ...create }));
     });
 
     it('refuses an existing user with the wrong password and changes nothing', async () => {
       prisma.user.findUnique.mockResolvedValue(await existingUser('real-password'));
 
-      const attempt = service.acceptInvite(dto);
+      const attempt = service.acceptInvite(dto, IP);
       await expect(attempt).rejects.toBeInstanceOf(UnauthorizedException);
       await expect(attempt).rejects.toThrow(
         /^This email already has a Unibox account\. Enter its existing password to join\.$/,
@@ -211,7 +278,7 @@ describe('AuthService', () => {
     it('adds a membership for an existing user with the right password, keeping hash and name', async () => {
       prisma.user.findUnique.mockResolvedValue(await existingUser(dto.password));
 
-      const result = await service.acceptInvite(dto);
+      const result = await service.acceptInvite(dto, IP);
 
       expect(result.user).toMatchObject({
         id: 'u1',
@@ -237,7 +304,7 @@ describe('AuthService', () => {
         ...update,
       }));
 
-      const result = await service.acceptInvite(dto);
+      const result = await service.acceptInvite(dto, IP);
       expect(result.user.role).toBe(Role.OWNER);
     });
 
@@ -245,7 +312,7 @@ describe('AuthService', () => {
       prisma.user.findUnique.mockResolvedValue(null);
       prisma.user.create.mockImplementation(async ({ data }) => ({ id: 'u-new', ...data }));
 
-      const result = await service.acceptInvite(dto);
+      const result = await service.acceptInvite(dto, IP);
 
       const { data } = prisma.user.create.mock.calls[0][0];
       expect(data).toMatchObject({ email: 'a@b.c', name: 'Typed Name' });
@@ -259,7 +326,7 @@ describe('AuthService', () => {
 
     it('cancels other open invites of the same person', async () => {
       prisma.user.findUnique.mockResolvedValue(await existingUser(dto.password));
-      await service.acceptInvite(dto);
+      await service.acceptInvite(dto, IP);
       expect(prisma.invite.updateMany).toHaveBeenLastCalledWith({
         where: { organizationId: 'o2', email: 'a@b.c', status: InviteStatus.PENDING },
         data: { status: InviteStatus.REVOKED },
@@ -276,12 +343,33 @@ describe('AuthService', () => {
       });
       prisma.invite.findUnique.mockResolvedValue({ ...invite, status: InviteStatus.REVOKED });
       await expect(service.previewInvite('invite-token')).rejects.toThrow(/cancelled/);
-      await expect(service.acceptInvite(dto)).rejects.toThrow(/cancelled/);
+      await expect(service.acceptInvite(dto, IP)).rejects.toThrow(/cancelled/);
+    });
+
+    it('refuses an invite whose sender is no longer an owner or admin there', async () => {
+      prisma.membership.findFirst.mockResolvedValue(null);
+      await expect(service.previewInvite('invite-token')).rejects.toThrow(/cancelled/);
+      await expect(service.acceptInvite(dto, IP)).rejects.toThrow(/cancelled/);
+      expect(prisma.membership.findFirst.mock.lastCall[0].where).toEqual({
+        organizationId: 'o2',
+        userId: 'u-olivia',
+        role: { in: [Role.OWNER, Role.ADMIN] },
+      });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('counts a wrong password like one at sign-in', async () => {
+      prisma.user.findUnique.mockResolvedValue(await existingUser('real-password'));
+      await expect(service.acceptInvite(dto, IP)).rejects.toThrow();
+      const atAccept = limits.hit.mock.lastCall;
+      await expect(service.login({ email: 'A@b.c', password: 'x' }, IP)).rejects.toThrow();
+      expect(limits.hit.mock.lastCall).toEqual(atAccept);
+      expect(limits.refund).not.toHaveBeenCalled();
     });
 
     it('refuses an invite that was already used', async () => {
       prisma.invite.findUnique.mockResolvedValue({ ...invite, status: InviteStatus.ACCEPTED });
-      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.acceptInvite(dto, IP)).rejects.toBeInstanceOf(BadRequestException);
       expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
@@ -289,7 +377,7 @@ describe('AuthService', () => {
       prisma.user.findUnique.mockResolvedValue(null);
       prisma.invite.updateMany.mockResolvedValue({ count: 0 });
 
-      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.acceptInvite(dto, IP)).rejects.toBeInstanceOf(BadRequestException);
       expect(prisma.user.create).not.toHaveBeenCalled();
       expect(prisma.membership.upsert).not.toHaveBeenCalled();
     });
@@ -299,7 +387,7 @@ describe('AuthService', () => {
       prisma.user.create.mockRejectedValue(
         new Prisma.PrismaClientKnownRequestError('duplicate', { code: 'P2002', clientVersion: 'x' }),
       );
-      await expect(service.acceptInvite(dto)).rejects.toBeInstanceOf(ConflictException);
+      await expect(service.acceptInvite(dto, IP)).rejects.toBeInstanceOf(ConflictException);
       expect(prisma.membership.upsert).not.toHaveBeenCalled();
     });
   });

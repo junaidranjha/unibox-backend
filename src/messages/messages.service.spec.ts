@@ -1,3 +1,4 @@
+import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
@@ -7,7 +8,15 @@ const user = { userId: 'u1', organizationId: 'org1' } as AuthenticatedUser;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
 function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
-  const number = { id: 'n1', provider: 'META', displayName: 'Shop', isActive: true, isConnected: true, ...state };
+  const number = {
+    id: 'n1',
+    provider: 'META',
+    displayName: 'Shop',
+    accessToken: 'token',
+    isActive: true,
+    isConnected: true,
+    ...state,
+  };
   const stored = { id: 'm1', type: 'TEXT', text: 'hi', mediaUrl: null as string | null, fileName: null };
   const prisma = {
     whatsAppNumber: { findUniqueOrThrow: jest.fn().mockResolvedValue(number) },
@@ -42,6 +51,7 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     whatsapp as never,
     realtime as never,
     storage as never,
+    new CredentialsService({ get: () => '' } as never),
   );
   return { svc, prisma, conversations, whatsapp, realtime, storage };
 }

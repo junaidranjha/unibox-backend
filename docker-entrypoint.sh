@@ -10,7 +10,7 @@ echo "[entrypoint] postgres is up"
 echo "[entrypoint] running prisma migrate deploy..."
 npx prisma migrate deploy
 
-if [ "${RUN_SEED:-true}" = "true" ]; then
+if [ "${RUN_SEED:-false}" = "true" ]; then
   echo "[entrypoint] seeding database..."
   npx ts-node prisma/seed.ts || echo "[entrypoint] seed skipped/failed (continuing)"
 fi
