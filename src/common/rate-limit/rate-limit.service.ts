@@ -10,6 +10,8 @@ export interface Limit {
   key: string;
   max: number;
   windowMs: number;
+  /** What to say when it is used up, if "Too many tries" is not helpful. `wait` is like "5 minutes". */
+  message?: (wait: string) => string;
 }
 
 /** Counts one try. The first one starts the window, so later tries cannot extend it. */
@@ -62,7 +64,7 @@ export class RateLimitService implements OnModuleDestroy {
       }
       if (count > limit.max) {
         if (count === limit.max + 1) this.logger.warn(`Limit "${limit.name}" reached`);
-        throw tooManyTries(msLeft);
+        throw tooManyTries(msLeft, limit.message);
       }
     }
   }
@@ -73,6 +75,15 @@ export class RateLimitService implements OnModuleDestroy {
       await Promise.all(limits.map((limit) => this.redis.eval(REFUND, 1, redisKey(limit))));
     } catch (err) {
       this.logger.error(`Limits not refunded: ${(err as Error).message}`);
+    }
+  }
+
+  /** Start counting from zero again. */
+  async clear(limits: Limit[]): Promise<void> {
+    try {
+      await this.redis.del(...limits.map(redisKey));
+    } catch (err) {
+      this.logger.error(`Limits not cleared: ${(err as Error).message}`);
     }
   }
 
@@ -94,13 +105,16 @@ export class RateLimitService implements OnModuleDestroy {
   }
 }
 
-function tooManyTries(msLeft: number): HttpException {
+function tooManyTries(
+  msLeft: number,
+  message = (wait: string): string => `Too many tries. Wait ${wait}, then try again.`,
+): HttpException {
   const minutes = Math.max(1, Math.ceil(msLeft / 60_000));
   return new HttpException(
     {
       statusCode: HttpStatus.TOO_MANY_REQUESTS,
       error: 'Too Many Requests',
-      message: `Too many tries. Wait ${minutes === 1 ? 'a minute' : `${minutes} minutes`}, then try again.`,
+      message: message(minutes === 1 ? 'a minute' : `${minutes} minutes`),
     },
     HttpStatus.TOO_MANY_REQUESTS,
   );

@@ -7,7 +7,7 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 describe('WhatsAppNumbersService.list', () => {
   const findMany = jest.fn().mockResolvedValue([]);
-  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never, {} as never);
+  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never, {} as never, {} as never);
   const whereFor = async (role: Role) => {
     await service.list({ userId: 'u1', role, organizationId: 'org1' });
     return findMany.mock.lastCall[0].where;
@@ -41,7 +41,7 @@ describe('WhatsAppNumbersService changes', () => {
     };
     const realtime = { emitNumberUpdated: jest.fn() };
     const credentials = { encrypt: (token: string) => `sealed(${token})` };
-    const service = new WhatsAppNumbersService(prisma as never, realtime as never, credentials as never);
+    const service = new WhatsAppNumbersService(prisma as never, realtime as never, credentials as never, {} as never);
     return { prisma, realtime, service };
   };
   const input = { phoneNumberId: 'p', displayPhone: '+1', displayName: 'N', accessToken: 't' };

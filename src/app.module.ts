@@ -9,6 +9,7 @@ import { ConfigModule } from './config/config.module';
 import { CredentialsModule } from './common/credentials/credentials.module';
 import { RateLimitModule } from './common/rate-limit/rate-limit.module';
 import { SessionEventsModule } from './common/session-events/session-events.module';
+import { MailModule } from './mail/mail.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
 import { AuthModule } from './auth/auth.module';
@@ -50,6 +51,7 @@ import type { Env } from './config/env.schema';
     SessionEventsModule,
     CredentialsModule,
     RateLimitModule,
+    MailModule,
     WhatsAppModule,
     QueuesModule,
     AuthModule,

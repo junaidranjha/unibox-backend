@@ -49,7 +49,7 @@ const MEDIA_TYPES = new Set<MessageType>([
 ]);
 
 /**
- * Backfills a connected unofficial number's previous chats into Unibox by actively fetching each
+ * Backfills a connected unofficial number's previous chats into ingeniousTrio by actively fetching each
  * 1:1 chat's history from the gateway (works on the whatsapp-web.js engine). Idempotent: re-running
  * imports only messages not already stored (dedup on message id).
  */

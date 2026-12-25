@@ -15,6 +15,7 @@ import {
   Min,
 } from 'class-validator';
 import { PaginationQueryDto } from 'src/common/dto/pagination.dto';
+import { APP_NAME } from 'src/common/brand';
 
 export class ConversationContactDto {
   @ApiProperty() id!: string;
@@ -135,7 +136,7 @@ export class MessageDto {
   @ApiProperty({ description: 'True when sending again cannot create a duplicate' }) canRetry!: boolean;
   @ApiPropertyOptional() clientId?: string | null;
   @ApiPropertyOptional() sentByUserId?: string | null;
-  @ApiPropertyOptional({ description: 'Null when it was sent outside Unibox, e.g. from the phone' })
+  @ApiPropertyOptional({ description: `Null when it was sent outside ${APP_NAME}, e.g. from the phone` })
   senderName?: string | null;
   @ApiProperty() createdAt!: Date;
 }

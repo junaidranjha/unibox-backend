@@ -608,7 +608,7 @@ export class ConversationsService {
   }
 
   /**
-   * Record a message this number sent outside Unibox, such as from the phone. If it is really one of
+   * Record a message this number sent outside ingeniousTrio, such as from the phone. If it is really one of
    * our own sends coming back, no second message is created; a send whose outcome was unknown is
    * confirmed instead. Returns null when there is nothing new.
    */

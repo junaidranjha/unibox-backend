@@ -1,6 +1,7 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Ip, Param, Patch, Post } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
+import { ConfirmPasswordDto } from 'src/auth/dto/auth.dto';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -31,6 +32,17 @@ export class UsersController {
     @Body() dto: UpdateProfileDto,
   ): Promise<MemberDto> {
     return this.users.updateProfile(user, dto);
+  }
+
+  /** Permanently deletes your own account. A POST, because it needs the password. */
+  @Post('me/delete')
+  @HttpCode(204)
+  async deleteMe(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ConfirmPasswordDto,
+    @Ip() ip: string,
+  ): Promise<void> {
+    await this.users.deleteMe(user, dto.password, ip);
   }
 
   @Get('members')

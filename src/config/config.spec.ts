@@ -8,6 +8,7 @@ const required = {
   JWT_REFRESH_SECRET: 'b'.repeat(48),
   META_WEBHOOK_VERIFY_TOKEN: 'v',
 };
+const FRONTEND_URL = 'https://app.example.com';
 const publicConfig = (raw: Record<string, string>) => {
   const env = envSchema.parse({ ...required, ...raw });
   const config = { get: (key: keyof Env) => env[key] } as unknown as ConfigService<Env, true>;
@@ -34,7 +35,7 @@ describe('environment', () => {
   it('starts in production only with safe secrets and a stated number of proxies', () => {
     const key = 'ab'.repeat(32);
     const problems = (raw: Record<string, string>) => {
-      const env = { ...required, NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: key, TRUST_PROXY: '0', ...raw };
+      const env = { ...required, NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: key, TRUST_PROXY: '0', FRONTEND_URL, ...raw };
       const parsed = envSchema.safeParse(env);
       return parsed.success ? [] : parsed.error.issues.map((i) => i.path[0]);
     };
@@ -45,9 +46,26 @@ describe('environment', () => {
     expect(problems({ JWT_ACCESS_SECRET: required.JWT_REFRESH_SECRET })).toEqual(['JWT_REFRESH_SECRET']);
     expect(problems({ TRUST_PROXY: '' })).toEqual(['TRUST_PROXY']);
     expect(problems({ TRUST_PROXY: 'true' })).toEqual(['TRUST_PROXY']);
+    for (const url of ['', 'http://app.example.com', 'https://localhost:3000', 'https://127.0.0.1']) {
+      expect(problems({ FRONTEND_URL: url })).toEqual(['FRONTEND_URL']);
+    }
     const relaxed = {
+      FRONTEND_URL: 'http://localhost:3000',
       TRUST_PROXY: '', NODE_ENV: 'development', TOKEN_ENCRYPTION_KEY: '', JWT_ACCESS_SECRET: 'dev_access_secret_change_me' };
     expect(problems(relaxed)).toEqual([]);
+  });
+
+  it('offers password reset only where the mail arrives, or in the log during development', () => {
+    const production = { FRONTEND_URL, NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '1' };
+    const mail = { SMTP_HOST: 'smtp.example.com', MAIL_FROM: 'ingeniousTrio <no-reply@example.com>' };
+    expect(publicConfig({}).passwordReset.enabled).toBe(true);
+    expect(publicConfig(production).passwordReset.enabled).toBe(false);
+    expect(publicConfig({ ...production, ...mail }).passwordReset.enabled).toBe(true);
+    expect(() => publicConfig({ ...production, SMTP_HOST: 'smtp.example.com' })).toThrow('MAIL_FROM');
+  });
+
+  it('leaves the slash at the end of the web address out of links', () => {
+    expect(envSchema.parse({ ...required, FRONTEND_URL: `${FRONTEND_URL}/` }).FRONTEND_URL).toBe(FRONTEND_URL);
   });
 
   it('accepts one or more encryption keys of the right length', () => {
@@ -58,7 +76,7 @@ describe('environment', () => {
   });
 
   it('does not offer the QR stub in production', () => {
-    const env = { TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '1', NODE_ENV: 'production', UNOFFICIAL_ENABLED: 'true', UNOFFICIAL_GATEWAY_STUB: 'true' };
+    const env = { FRONTEND_URL, TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '1', NODE_ENV: 'production', UNOFFICIAL_ENABLED: 'true', UNOFFICIAL_GATEWAY_STUB: 'true' };
     expect(publicConfig(env).unofficial.enabled).toBe(false);
   });
 });

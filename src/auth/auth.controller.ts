@@ -5,13 +5,18 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { AuthLimitGuard } from './auth-limit.guard';
 import { AuthService } from './auth.service';
+import { PasswordResetService } from './password-reset.service';
 import {
   AcceptInviteDto,
   AuthResponseDto,
+  ForgotPasswordDto,
   InvitePreviewDto,
   InviteTokenDto,
   LoginDto,
   RefreshDto,
+  ResetPasswordDto,
+  ResetPreviewDto,
+  ResetTokenDto,
   SignupDto,
 } from './dto/auth.dto';
 
@@ -19,7 +24,10 @@ import {
 @Controller('auth')
 @UseGuards(AuthLimitGuard)
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly resets: PasswordResetService,
+  ) {}
 
   @Public()
   @Post('signup')
@@ -67,5 +75,29 @@ export class AuthController {
   @ApiOkResponse({ type: AuthResponseDto })
   acceptInvite(@Body() dto: AcceptInviteDto, @Ip() ip: string): Promise<AuthResponseDto> {
     return this.auth.acceptInvite(dto, ip);
+  }
+
+  /** Same answer whether or not the email has an account. */
+  @Public()
+  @Post('forgot-password')
+  @HttpCode(204)
+  async forgotPassword(@Body() dto: ForgotPasswordDto, @Ip() ip: string): Promise<void> {
+    await this.resets.request(dto.email, ip);
+  }
+
+  /** Whose password a link changes, so a dead link shows before typing a new password. */
+  @Public()
+  @Post('reset-preview')
+  @HttpCode(200)
+  @ApiOkResponse({ type: ResetPreviewDto })
+  previewReset(@Body() dto: ResetTokenDto): Promise<ResetPreviewDto> {
+    return this.resets.preview(dto.token);
+  }
+
+  @Public()
+  @Post('reset-password')
+  @HttpCode(204)
+  async resetPassword(@Body() dto: ResetPasswordDto, @Ip() ip: string): Promise<void> {
+    await this.resets.reset(dto, ip);
   }
 }

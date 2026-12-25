@@ -37,7 +37,7 @@ const seedRows = (): AssignmentRow[] => [
 
 const mkPrisma = () => {
   const tx = {
-    membership: { delete: jest.fn() },
+    membership: { deleteMany: jest.fn() },
     numberAssignment: table(seedRows()),
     conversationAssignment: table(seedRows()),
     invite: { updateMany: jest.fn() },
@@ -86,7 +86,9 @@ describe('UsersService.removeMember', () => {
       { organizationId: 'org1', userId: 'u-other' },
       { organizationId: 'org2', userId: 'u-agent' },
     ];
-    expect(prisma.tx.membership.delete).toHaveBeenCalledWith({ where: { id: 'm1' } });
+    expect(prisma.tx.membership.deleteMany).toHaveBeenCalledWith({
+      where: { organizationId: 'org1', userId: 'u-agent' },
+    });
     expect(prisma.tx.numberAssignment.state.rows).toEqual(remaining);
     expect(prisma.tx.conversationAssignment.state.rows).toEqual(remaining);
   });

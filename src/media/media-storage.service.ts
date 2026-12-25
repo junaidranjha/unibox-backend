@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import type { Env } from 'src/config/env.schema';
 import { STORED_MEDIA_PREFIX } from './media-url.service';
@@ -63,6 +63,19 @@ export class MediaStorageService {
     return { data, mimeType: TYPES[extname(name).slice(1)] ?? 'application/octet-stream' };
   }
 
+  /**
+   * Delete every file of these chats, found by the chat id in its name. That includes files no message
+   * points to. Throws if one could not be deleted.
+   */
+  async removeOfConversations(conversationIds: string[]): Promise<number> {
+    const ids = new Set(conversationIds);
+    const dir = this.config.get('MEDIA_STORAGE_DIR', { infer: true });
+    const names = await readdir(dir).catch(unlessMissing([] as string[]));
+    const mine = names.filter((name) => ids.has(name.slice(0, name.indexOf('_'))));
+    for (const name of mine) await unlink(join(dir, name)).catch(unlessMissing(undefined));
+    return mine.length;
+  }
+
   async remove(mediaUrl: string): Promise<void> {
     const name = storedFilename(mediaUrl);
     if (!name) return;
@@ -71,3 +84,11 @@ export class MediaStorageService {
     );
   }
 }
+
+/** For catch(): a file or folder that is not there counts as deleted. */
+const unlessMissing =
+  <T>(value: T) =>
+  (err: NodeJS.ErrnoException): T => {
+    if (err.code !== 'ENOENT') throw err;
+    return value;
+  };

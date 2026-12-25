@@ -1,4 +1,4 @@
-// Unibox — Prisma schema
+// ingeniousTrio — Prisma schema
 // Multi-tenant: every tenant-scoped table carries organizationId with an index.
 
 generator client {
@@ -93,14 +93,19 @@ model Organization {
 }
 
 model User {
-  id               String   @id @default(cuid())
-  email            String   @unique
-  passwordHash     String
-  name             String
-  avatarUrl        String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-  refreshTokenHash String?
+  id                String    @id @default(cuid())
+  email             String    @unique
+  passwordHash      String
+  name              String
+  avatarUrl         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  refreshTokenHash  String?
+  /// The one open "forgot password" link, if any.
+  resetTokenHash    String?   @unique
+  resetExpiresAt    DateTime?
+  /// Sessions from before this moment are over.
+  passwordChangedAt DateTime?
 
   memberships             Membership[]
   invitesSent             Invite[]                 @relation("InvitesSent")
@@ -352,6 +357,13 @@ model ConversationLabel {
 
   @@id([conversationId, labelId])
   @@index([labelId])
+}
+
+/// Chats that were deleted and whose files must go too. Written together with the delete, so a crash
+/// cannot leave files behind. Rows stay for a day, to catch a file that was still being saved.
+model FileCleanup {
+  conversationId String   @id
+  createdAt      DateTime @default(now())
 }
 
 model SavedReply {

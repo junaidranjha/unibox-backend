@@ -43,6 +43,41 @@ export class LoginDto {
   password!: string;
 }
 
+export class ForgotPasswordDto {
+  @ApiProperty()
+  @Trim()
+  @IsEmail({}, { message: 'Enter a full email address, such as name@example.com' })
+  email!: string;
+}
+
+export class ResetTokenDto {
+  @ApiProperty()
+  @IsString()
+  @MaxLength(200)
+  token!: string;
+}
+
+export class ResetPasswordDto extends ResetTokenDto {
+  @ApiProperty({ minLength: 8 })
+  @IsString()
+  @MinLength(8)
+  @MaxLength(128)
+  password!: string;
+}
+
+export class ResetPreviewDto {
+  @ApiProperty() email!: string;
+}
+
+/** The password again, before something that cannot be undone. */
+export class ConfirmPasswordDto {
+  @ApiProperty()
+  @IsString()
+  @MinLength(1, { message: 'Enter your password' })
+  @MaxLength(128)
+  password!: string;
+}
+
 export class RefreshDto {
   @ApiProperty()
   @IsString()

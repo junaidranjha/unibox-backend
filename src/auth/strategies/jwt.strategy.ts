@@ -11,7 +11,15 @@ export interface JwtAccessPayload {
   email: string;
   org: string;
   mid: string;
+  /** Set by the JWT library, in seconds. */
+  iat?: number;
 }
+
+/** Whether this token is from before the password was last changed, which ended all sessions. */
+export const isFromOldPassword = (
+  { iat }: Pick<JwtAccessPayload, 'iat'>,
+  { passwordChangedAt }: { passwordChangedAt: Date | null },
+): boolean => !!passwordChangedAt && (iat ?? 0) * 1000 < passwordChangedAt.getTime();
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
@@ -32,6 +40,9 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       include: { user: true },
     });
     if (!membership || membership.userId !== payload.sub || membership.organizationId !== payload.org) {
+      throw new UnauthorizedException('Invalid session');
+    }
+    if (isFromOldPassword(payload, membership.user)) {
       throw new UnauthorizedException('Invalid session');
     }
     return {
