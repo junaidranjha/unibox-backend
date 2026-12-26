@@ -30,6 +30,14 @@ import { APP_NAME } from 'src/common/brand';
 /** For long random tokens only, never for passwords. */
 export const hashToken = (token: string): string => createHash('sha256').update(token).digest('hex');
 
+/** The app tells people by the code, because this ends their session. */
+const WORKSPACE_DELETED = {
+  statusCode: 401,
+  error: 'Unauthorized',
+  code: 'WORKSPACE_DELETED',
+  message: 'This workspace was deleted by its owner.',
+};
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -150,6 +158,9 @@ export class AuthService {
       include: { memberships: { where: { id: payload.mid }, include: { organization: true } } },
     });
     const membership = user?.memberships[0];
+    if (!membership && !(await this.prisma.organization.findUnique({ where: { id: payload.org }, select: { id: true } }))) {
+      throw new UnauthorizedException(WORKSPACE_DELETED);
+    }
     if (!user || !membership || !user.refreshTokenHash) throw new UnauthorizedException('Session expired');
 
     const hashed = hashToken(refreshToken);
@@ -173,7 +184,7 @@ export class AuthService {
     const existingMember = await this.prisma.membership.findFirst({
       where: { organizationId: params.organizationId, user: { email } },
     });
-    if (existingMember) throw new ConflictException('User already a member');
+    if (existingMember) throw new ConflictException('This person is already in your team.');
 
     const token = randomBytes(32).toString('base64url');
     const tokenHash = hashToken(token);
@@ -259,7 +270,10 @@ export class AuthService {
     const passwordHash = existing?.passwordHash ?? (await argon2.hash(dto.password));
 
     const { user, membership } = await this.prisma.$transaction(async (tx) => {
-      if (existing) await this.holdAccount(tx, existing);
+      if (existing) {
+        await this.holdAccount(tx, existing);
+        await this.assertNoOtherWorkspace(tx, existing.id, invite.organizationId);
+      }
       // Consume the invite before joining: only one concurrent request can move it out of PENDING.
       const consumed = await tx.invite.updateMany({
         where: { id: invite.id, status: InviteStatus.PENDING },
@@ -289,6 +303,26 @@ export class AuthService {
 
     await this.limits.remember(placeOf(user.email, ip), KNOWN_PLACE_MS);
     return this.buildAuthResponse(user, membership, invite.organization.name);
+  }
+
+  /**
+   * Signing in always opens the oldest workspace, so a second one could not be reached again. Refused
+   * until people can switch. Members of this workspace may still use the link, and the invite stays open.
+   */
+  private async assertNoOtherWorkspace(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    organizationId: string,
+  ): Promise<void> {
+    const memberships = await tx.membership.findMany({
+      where: { userId },
+      select: { organizationId: true, organization: { select: { name: true } } },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (memberships.length === 0 || memberships.some((m) => m.organizationId === organizationId)) return;
+    throw new ConflictException(
+      `You already belong to ${memberships[0].organization.name}. For now, one email works with one workspace. Ask for an invite to another email address.`,
+    );
   }
 
   /**

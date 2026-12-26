@@ -66,8 +66,9 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
       const expired = { where: { expiresAt: { lte: new Date() } } };
       await this.prisma.heldPhoneName.deleteMany(expired);
       await this.prisma.deletedMessageId.deleteMany(expired);
+      await this.prisma.earlyReaction.deleteMany(expired);
     } catch (err) {
-      this.logger.error(`Expired names not deleted: ${(err as Error).message}`);
+      this.logger.error(`Expired names and reactions not deleted: ${(err as Error).message}`);
     }
     try {
       const due = await this.prisma.phoneImport.findMany({

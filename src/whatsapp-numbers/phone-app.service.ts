@@ -16,7 +16,7 @@ import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type { MetaPhone, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 import { PhoneImportService } from './phone-import.service';
-import { WhatsAppNumbersService } from './whatsapp-numbers.service';
+import { isTypedIn, WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 /** Switched on, and with the Meta app it needs. */
 export const coexistenceWorks = (config: ConfigService<Env, true>): boolean =>
@@ -149,7 +149,59 @@ export class PhoneAppService {
     await this.stopEvents(number);
   }
 
-  /** The same for a workspace that is deleted with all its numbers. */
+  /**
+   * After deleting numbers: Meta must stop sending us the messages of accounts added with Meta details.
+   * (Numbers next to the phone app were stopped before.) Only now, because until the rows are gone, two
+   * people who delete the last two numbers of an account would each find the other one still in use.
+   *
+   * The deletion is done, so this never throws. When Meta refuses or does not answer, that is logged and
+   * not tried again, because the access tokens were deleted too. Messages that still come are for a number
+   * nobody has, and are not kept.
+   */
+  async stopAfterDelete(deleted: WhatsAppNumber[]): Promise<void> {
+    const accounts = new Set(deleted.filter(isTypedIn).map((n) => n.wabaId));
+    await Promise.all(
+      [...accounts].map(async (wabaId) => {
+        if (!wabaId) return;
+        try {
+          if (await this.isNeeded(wabaId)) return;
+          const problem = await this.unsubscribe(wabaId, deleted.filter((n) => n.wabaId === wabaId));
+          if (problem) this.logger.warn(`Events of account ${wabaId} not stopped at Meta after deleting it: ${problem}`);
+        } catch (err) {
+          this.logger.error(`Events of account ${wabaId} not stopped at Meta: ${(err as Error).message}`);
+        }
+      }),
+    );
+  }
+
+  /**
+   * End our own app's subscription to an account, and never another app's, which would cut the customer's
+   * other system off. Returns why that did not work. Another token only helps when Meta refuses one, not
+   * when it does not answer.
+   */
+  private async unsubscribe(wabaId: string, numbers: WhatsAppNumber[]): Promise<string | null> {
+    let problem = 'no access token';
+    for (const number of numbers) {
+      try {
+        const token = this.credentials.decrypt(number.accessToken);
+        const isOurs = await this.whatsapp.isSubscribedAtMeta(wabaId, token);
+        if (isOurs === false) return null;
+        if (isOurs && (await this.whatsapp.isOwnMetaToken(token))) {
+          await this.whatsapp.unsubscribeFromMeta(wabaId, token);
+          // Somebody may have added a number of this account while Meta was asked.
+          if (await this.isNeeded(wabaId)) await this.whatsapp.subscribeToMeta(wabaId, token);
+          return null;
+        }
+        problem = isOurs ? "the access token is another app's" : 'META_APP_ID or META_APP_SECRET is not set';
+      } catch (err) {
+        problem = (err as Error).message;
+        if (err instanceof ServiceUnavailableException) break;
+      }
+    }
+    return problem;
+  }
+
+  /** The same as stopBeforeDelete for a workspace that is deleted with all its numbers. */
   async stopAllBeforeDelete(organizationId: string): Promise<void> {
     const numbers = await this.prisma.whatsAppNumber.findMany({ where: { organizationId, onPhoneApp: true } });
     for (const number of numbers) if (number.isConnected) await this.markDisconnected(number);
@@ -251,19 +303,28 @@ export class PhoneAppService {
     }
   }
 
-  /** Unless another connected number needs the events: Meta sends them per account, not per number. */
+  /** Meta sends events per account, not per number. Numbers of all workspaces count. */
+  private async isNeeded(wabaId: string, leaving: string[] = []): Promise<boolean> {
+    const others = await this.prisma.whatsAppNumber.count({
+      where: {
+        wabaId,
+        provider: WhatsAppProvider.META,
+        id: { notIn: leaving },
+        OR: [
+          { isConnected: true },
+          { onPhoneApp: true, unlinkReason: null }, // connecting now
+          { onPhoneApp: false }, // its messages count, also while it is not connected
+        ],
+      },
+    });
+    return others > 0;
+  }
+
+  /** Unless another number needs the events. */
   private async stopEvents(number: WhatsAppNumber, leaving = [number.id]): Promise<void> {
     if (!number.wabaId) return;
     try {
-      const others = await this.prisma.whatsAppNumber.count({
-        where: {
-          wabaId: number.wabaId,
-          provider: WhatsAppProvider.META,
-          id: { notIn: leaving },
-          OR: [{ isConnected: true }, { onPhoneApp: true, unlinkReason: null }], // the second is connecting now
-        },
-      });
-      if (others > 0) return;
+      if (await this.isNeeded(number.wabaId, leaving)) return;
       await this.whatsapp.unsubscribeFromMeta(number.wabaId, this.credentials.decrypt(number.accessToken));
     } catch (err) {
       this.logger.warn(`Events of number ${number.id} not stopped at Meta: ${(err as Error).message}`);

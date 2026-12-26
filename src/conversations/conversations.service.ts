@@ -13,6 +13,7 @@ import {
   type Contact,
   type Conversation,
   type Message,
+  type WhatsAppNumber,
 } from '@prisma/client';
 import { MediaUrlService } from 'src/media/media-url.service';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -22,6 +23,7 @@ import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { copyHeldNames } from './held-names';
 import type { HistoricalMessage } from './imported-chats.service';
+import { contactsOf, locationOf, tappedText } from './message-content';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
 import {
   DELETED_MESSAGE,
@@ -66,10 +68,19 @@ const ECHO_WINDOW_MS = 10 * 60_000;
 
 /** How long WhatsApp allows replies after a customer wrote. */
 const REPLY_WINDOW_MS = 24 * 60 * 60_000;
-/** Longer than an import takes, and than providers keep sending an event again. */
-const KEEP_DELETED_IDS_MS = 7 * 24 * 60 * 60_000;
+/**
+ * How long to remember a deletion or reaction that came before its message. Longer than an import takes,
+ * and than providers keep sending an event again.
+ */
+const KEEP_EARLY_MS = 7 * 24 * 60 * 60_000;
 
 const SENDER = { sentBy: { select: { name: true } } } satisfies Prisma.MessageInclude;
+/** `emoji` is null when it was taken back. */
+interface Reaction {
+  from: 'customer' | 'own';
+  emoji: string | null;
+  at: Date;
+}
 type MessageRow = Message & { sentBy?: { name: string } | null };
 
 const CONVERSATION_INCLUDE = {
@@ -686,7 +697,7 @@ export class ConversationsService {
   /** Remember that a message we do not have was deleted, so that it does not show up later. */
   async rememberDeleted(whatsappNumberId: string, waMessageId: string): Promise<void> {
     await this.prisma.deletedMessageId.createMany({
-      data: [{ whatsappNumberId, waMessageId, expiresAt: new Date(Date.now() + KEEP_DELETED_IDS_MS) }],
+      data: [{ whatsappNumberId, waMessageId, expiresAt: new Date(Date.now() + KEEP_EARLY_MS) }],
       skipDuplicates: true,
     });
   }
@@ -719,9 +730,95 @@ export class ConversationsService {
       mediaUrl: null,
       fileName: null,
       metadata: DELETED_MESSAGE,
+      customerReaction: null,
+      ownReaction: null,
     });
     await this.refreshWaiting(stored.conversationId);
     return { message, mediaUrl: stored.mediaUrl };
+  }
+
+  /**
+   * Put a reaction under the message it is about, change it, or take it back (`emoji` null). Only that:
+   * a reaction is not a message, so the chat stays as it is, also its unread count, its waiting time and
+   * the 24 hours for a reply (Meta names only messages and calls there). Null when nothing changed: the
+   * message was deleted, a newer reaction is stored, or we do not have the message. Then the reaction is
+   * kept for a while, because events can come in any order.
+   */
+  async setReaction(
+    number: Pick<WhatsAppNumber, 'id' | 'organizationId'>,
+    waMessageId: string,
+    reaction: Reaction,
+  ): Promise<MessageRow | null> {
+    const { from, emoji } = reaction;
+    // WhatsApp gives whole seconds. A finer time of ours would make a real change in that second look older.
+    const at = new Date(Math.floor(reaction.at.getTime() / 1000) * 1000);
+    const message = await this.putReaction(number.id, waMessageId, { from, emoji, at });
+    if (message !== 'unknown') return message;
+    const expiresAt = new Date(Date.now() + KEEP_EARLY_MS);
+    // One row for each side, with the newest. The same rule as in putReaction.
+    await this.prisma.$executeRaw`
+      INSERT INTO "EarlyReaction" AS e ("whatsappNumberId", "waMessageId", "isOwn", "organizationId", "emoji", "at", "expiresAt")
+      VALUES (${number.id}, ${waMessageId}, ${from === 'own'}, ${number.organizationId}, ${emoji}, ${at}::timestamp, ${expiresAt}::timestamp)
+      ON CONFLICT ("whatsappNumberId", "waMessageId", "isOwn")
+      DO UPDATE SET "emoji" = EXCLUDED."emoji", "at" = EXCLUDED."at", "expiresAt" = EXCLUDED."expiresAt"
+      WHERE e."at" < EXCLUDED."at" OR (e."at" = EXCLUDED."at" AND (EXCLUDED."emoji" IS NULL OR e."emoji" IS NOT NULL))`;
+    // The message may have been stored meanwhile, by somebody who did not see this row yet.
+    return (await this.applyEarlyReactions({ whatsappNumberId: number.id, waMessageId })).at(-1) ?? null;
+  }
+
+  /** Call after storing messages: shows the reactions that came before them. */
+  async applyEarlyReactions(where: Prisma.EarlyReactionWhereInput): Promise<MessageRow[]> {
+    const early = await this.prisma.earlyReaction.findMany({ where: { ...where, expiresAt: { gt: new Date() } } });
+    const changed: MessageRow[] = [];
+    for (const { whatsappNumberId, waMessageId, isOwn, emoji, at } of early) {
+      const message = await this.putReaction(whatsappNumberId, waMessageId, { from: isOwn ? 'own' : 'customer', emoji, at });
+      if (message === 'unknown') continue;
+      // Only what was shown: another one of the same second may have replaced it in the meantime.
+      await this.prisma.earlyReaction.deleteMany({ where: { whatsappNumberId, waMessageId, isOwn, at, emoji } });
+      if (message) changed.push(message);
+    }
+    return changed;
+  }
+
+  private async putReaction(
+    whatsappNumberId: string,
+    waMessageId: string,
+    { from, emoji, at }: Reaction,
+  ): Promise<MessageRow | 'unknown' | null> {
+    const stored = await this.prisma.message.findFirst({
+      where: { waMessageId, conversation: { whatsappNumberId } },
+      select: { id: true, type: true, metadata: true },
+    });
+    if (!stored) return 'unknown';
+    if (isDeleted(stored.type, stored.metadata)) return null;
+    // The time is compared in the write itself, because two events can be handled at once. Times are whole
+    // seconds. In the same second, taking back wins: an event that comes again must not undo it.
+    const { count } =
+      from === 'customer'
+        ? await this.prisma.message.updateMany({
+            where: {
+              id: stored.id,
+              OR: [
+                { customerReactionAt: null },
+                { customerReactionAt: { lt: at } },
+                { customerReactionAt: at, ...(emoji ? { customerReaction: { not: null } } : {}) },
+              ],
+            },
+            data: { customerReaction: emoji, customerReactionAt: at },
+          })
+        : await this.prisma.message.updateMany({
+            where: {
+              id: stored.id,
+              OR: [
+                { ownReactionAt: null },
+                { ownReactionAt: { lt: at } },
+                { ownReactionAt: at, ...(emoji ? { ownReaction: { not: null } } : {}) },
+              ],
+            },
+            data: { ownReaction: emoji, ownReactionAt: at },
+          });
+    if (count === 0) return null;
+    return this.prisma.message.findUnique({ where: { id: stored.id }, include: SENDER });
   }
 
   private async rewrite(id: string, data: Prisma.MessageUncheckedUpdateInput): Promise<MessageRow> {
@@ -925,7 +1022,13 @@ export class ConversationsService {
     });
     if (count > 0) message = { ...message, status: MessageStatus.SENT };
     await this.refreshWaiting(message.conversationId);
-    return message;
+    // A customer can be faster with a reaction than the provider with its answer.
+    const { conversationId } = message;
+    const reacted = await this.applyEarlyReactions({
+      waMessageId,
+      whatsappNumber: { conversations: { some: { id: conversationId } } },
+    });
+    return reacted.at(-1) ?? message;
   }
 
   /**
@@ -1118,13 +1221,21 @@ export class ConversationsService {
 
   messageToDto(m: MessageRow): MessageDto {
     const interrupted = isInterrupted(m);
+    const deleted = isDeleted(m.type, m.metadata);
+    // Before buttons were read, a tap was stored without its text.
+    const tapped = m.type === MessageType.SYSTEM ? tappedText(m.metadata) : null;
     return {
       id: m.id,
       conversationId: m.conversationId,
       direction: m.direction,
       type: m.type,
-      text: readableText(m.type, m.text),
-      label: messageLabel(m.type, m.metadata),
+      text: tapped ?? readableText(m.type, m.text),
+      label: tapped ? null : messageLabel(m.type, m.metadata),
+      deleted,
+      location: m.type === MessageType.LOCATION ? locationOf(m.metadata) : null,
+      contacts: m.type === MessageType.SYSTEM ? contactsOf(m.metadata, m.text) : [],
+      customerReaction: deleted ? null : m.customerReaction,
+      ownReaction: deleted ? null : m.ownReaction,
       mediaUrl: this.mediaUrls.toClientUrl(m.id, m.mediaUrl),
       fileName: m.fileName,
       status: interrupted ? MessageStatus.FAILED : m.status,

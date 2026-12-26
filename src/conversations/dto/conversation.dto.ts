@@ -129,6 +129,24 @@ export class ListConversationsQueryDto extends PaginationQueryDto {
   q?: string;
 }
 
+export class SharedLocationDto {
+  @ApiProperty() latitude!: number;
+  @ApiProperty() longitude!: number;
+  @ApiProperty({ nullable: true, type: String }) name!: string | null;
+  @ApiProperty({ nullable: true, type: String }) address!: string | null;
+}
+
+export class SharedContactDto {
+  @ApiProperty({ nullable: true, type: String }) name!: string | null;
+  @ApiProperty({ type: [String] }) phones!: string[];
+  @ApiProperty({
+    description: 'contact_request: a customer shared their own number after a button asked for it. other: shared in the chat.',
+    enum: ['contact_request', 'other'],
+    nullable: true,
+  })
+  origin!: 'contact_request' | 'other' | null;
+}
+
 export class MessageDto {
   @ApiProperty() id!: string;
   @ApiProperty() conversationId!: string;
@@ -137,6 +155,11 @@ export class MessageDto {
   @ApiPropertyOptional() text?: string | null;
   @ApiPropertyOptional({ description: 'What to show when there is no text, e.g. "Missed voice call"' })
   label?: string | null;
+  @ApiProperty({ description: 'Its writer deleted it in WhatsApp' }) deleted!: boolean;
+  @ApiPropertyOptional({ type: SharedLocationDto }) location?: SharedLocationDto | null;
+  @ApiProperty({ type: [SharedContactDto], description: 'Contact cards' }) contacts!: SharedContactDto[];
+  @ApiPropertyOptional({ description: 'Emoji the customer gave this message' }) customerReaction?: string | null;
+  @ApiPropertyOptional({ description: 'Emoji this number gave it, on the phone' }) ownReaction?: string | null;
   @ApiPropertyOptional() mediaUrl?: string | null;
   @ApiPropertyOptional() fileName?: string | null;
   @ApiProperty() status!: string;

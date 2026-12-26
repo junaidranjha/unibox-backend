@@ -1,5 +1,5 @@
 import { MessageType } from '@prisma/client';
-import { messageLabel, previewOf, readableText } from './message-label';
+import { expectsReply, messageLabel, previewOf, readableText } from './message-label';
 
 const { SYSTEM, TEXT, IMAGE, AUDIO } = MessageType;
 
@@ -13,6 +13,10 @@ describe('message labels', () => {
     [{ type: 'contact' }, 'Contact card'],
     [{ type: 'revoked' }, 'This message was deleted'],
     [{ type: 'masked' }, 'Open WhatsApp on your phone to see this message'],
+    [{ type: 'button', button: { text: 'Yes please', payload: 'YES' } }, 'Yes please'],
+    [{ type: 'interactive', interactive: { type: 'nfm_reply' } }, 'Answered a form'],
+    [{ type: 'reaction', reaction: { message_id: 'x', emoji: '👍' } }, 'Reacted 👍'],
+    [{ type: 'reaction', reaction: { message_id: 'x' } }, 'Took back a reaction'],
     [{ type: 'something-new' }, 'Unsupported message'],
     [null, 'Unsupported message'],
   ])('labels %j', (metadata, label) => {
@@ -38,5 +42,10 @@ describe('message labels', () => {
     const long = 'This is a long readable notice without any punctuation '.repeat(4);
     expect(readableText(SYSTEM, long)).toBe(long);
     expect(readableText(TEXT, 'A'.repeat(300))).toBe('A'.repeat(300));
+  });
+
+  it('knows that a tapped button waits for an answer and an old reaction does not', () => {
+    expect(expectsReply(SYSTEM, { type: 'button', button: { text: 'Yes' } })).toBe(true);
+    expect(expectsReply(SYSTEM, { type: 'reaction', reaction: { emoji: '👍' } })).toBe(false);
   });
 });

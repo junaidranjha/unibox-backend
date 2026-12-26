@@ -21,11 +21,11 @@ export class EmbeddedSignupService {
 
   /**
    * Full Embedded Signup exchange: short-lived auth code → business access
-   * token → check that the token gives access to this phone number → subscribe
-   * the app to the WABA → persist a WhatsAppNumber row ready for use.
+   * token → check that the token gives access to this phone number → persist a
+   * WhatsAppNumber row → subscribe the app to the WABA.
    *
    * The IDs come from the browser, so nothing may depend on them before the check. Subscribing comes
-   * after the conflict check: from then on the customer's messages reach us.
+   * last: from then on the customer's messages reach us, and `create` may still refuse the number.
    */
   async connect(params: {
     organizationId: string;
@@ -40,16 +40,20 @@ export class EmbeddedSignupService {
     // Only without META_APP_SECRET, and assertEnabled refuses that.
     if (!phone) throw new InternalServerErrorException('The phone number was not checked with Meta');
     await this.assertNotOnPhoneApp(phone.id, accessToken);
-    await this.numbers.assertNotConnected(phone.id);
-    await this.subscribeWaba(params.wabaId, accessToken);
-
-    return this.numbers.create(params.organizationId, {
+    const number = await this.numbers.create(params.organizationId, {
       phoneNumberId: phone.id,
       wabaId: params.wabaId,
       displayPhone: phone.displayPhone,
       displayName: phone.verifiedName || phone.displayPhone,
       accessToken,
     });
+    try {
+      await this.subscribeWaba(params.wabaId, accessToken);
+    } catch (err) {
+      await this.numbers.remove(params.organizationId, number.id);
+      throw err;
+    }
+    return number;
   }
 
   private assertEnabled(): void {

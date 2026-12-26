@@ -1,15 +1,28 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Query,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
-import { Role } from '@prisma/client';
+import { Role, WhatsAppProvider } from '@prisma/client';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import type { Env } from 'src/config/env.schema';
 import { EmbeddedSignupService } from './embedded-signup.service';
 import { PhoneAppService } from './phone-app.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
-import { WhatsAppNumbersService } from './whatsapp-numbers.service';
+import { NumberDeletedError, WhatsAppNumbersService } from './whatsapp-numbers.service';
 import {
   AssignUsersDto,
   ConnectionStatusDto,
@@ -35,6 +48,7 @@ export class WhatsAppNumbersController {
     private readonly unofficial: UnofficialOnboardingService,
     private readonly historySync: UnofficialHistorySyncService,
     private readonly phoneApp: PhoneAppService,
+    private readonly config: ConfigService<Env, true>,
   ) {}
 
   @Get()
@@ -48,7 +62,20 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateWhatsAppNumberDto,
   ): Promise<WhatsAppNumberDto> {
-    return this.numbers.connectMeta(user.organizationId, dto);
+    if (!this.config.get('META_DETAILS_ENABLED', { infer: true })) {
+      throw new ServiceUnavailableException('Adding a number with Meta details is not available');
+    }
+    return this.stopIfDeleted(this.numbers.connectMeta(user.organizationId, dto));
+  }
+
+  /** Its messages must not keep coming when somebody deleted the number while Meta was asked for them. */
+  private async stopIfDeleted<T>(asking: Promise<T>): Promise<T> {
+    try {
+      return await asking;
+    } catch (err) {
+      if (err instanceof NumberDeletedError) await this.phoneApp.stopAfterDelete([err.number]);
+      throw err;
+    }
   }
 
   @Patch(':id')
@@ -68,9 +95,11 @@ export class WhatsAppNumbersController {
     @Param('id') id: string,
   ): Promise<void> {
     // Unlink at the provider first; once the row is gone we no longer have its session or token.
+    const number = await this.numbers.getEntity(user.organizationId, id);
     await this.unofficial.logoutBeforeDelete(user.organizationId, id);
     await this.phoneApp.stopBeforeDelete(user.organizationId, id);
     await this.numbers.remove(user.organizationId, id);
+    await this.phoneApp.stopAfterDelete([number]);
   }
 
   @Post('embedded-signup')
@@ -148,7 +177,8 @@ export class WhatsAppNumbersController {
   /**
    * Link a dropped or unfinished number again and keep its chats. Poll `GET :id/connection` after
    * this for the QR code; it may also reconnect without one. For a number used next to the phone app,
-   * `signup_required` means that the customer has to go through Meta's signup again.
+   * `signup_required` means that the customer has to go through Meta's signup again. For one with typed-in
+   * Meta details this asks Meta once more for its messages, and `problem` says what is in the way.
    */
   @Post(':id/reconnect')
   @Roles(Role.OWNER, Role.ADMIN)
@@ -156,9 +186,14 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<ConnectionStatusDto> {
-    if ((await this.numbers.getEntity(user.organizationId, id)).onPhoneApp) {
+    const { onPhoneApp, provider } = await this.numbers.getEntity(user.organizationId, id);
+    if (onPhoneApp) {
       const connected = await this.phoneApp.reconnect(user.organizationId, id);
       return { status: connected ? 'ready' : 'signup_required', connected };
+    }
+    if (provider === WhatsAppProvider.META) {
+      const problem = await this.stopIfDeleted(this.numbers.receiveFromMeta(user.organizationId, id));
+      return problem ? { status: 'not_receiving', connected: false, problem } : { status: 'ready', connected: true };
     }
     return this.unofficial.reconnect(user.organizationId, id);
   }

@@ -1,6 +1,6 @@
 import { applyDecorators } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ImportState, NumberColor, UnlinkReason, WhatsAppProvider } from '@prisma/client';
+import { ImportState, MetaLink, NumberColor, UnlinkReason, WhatsAppProvider } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -41,6 +41,13 @@ export class WhatsAppNumberDto {
   @ApiProperty({ description: 'Switched on by an admin' }) isActive!: boolean;
   @ApiProperty({ description: 'Linked to WhatsApp. Sending needs isActive and isConnected' })
   isConnected!: boolean;
+  @ApiProperty({
+    enum: MetaLink,
+    nullable: true,
+    description:
+      'How Meta sends us the messages of a number added with Meta details. isConnected is true only for RECEIVING, and for null while it was not checked yet. Null for all other numbers.',
+  })
+  metaLink!: MetaLink | null;
   @ApiProperty({ type: PhoneAppDto, nullable: true }) phoneApp!: PhoneAppDto | null;
   @ApiProperty() createdAt!: Date;
   @ApiProperty({ type: [String] }) assignedUserIds!: string[];
@@ -120,6 +127,10 @@ export class UnofficialConnectDto {
   engine?: 'BAILEYS' | 'WWEBJS';
 }
 
+/** What can be in the way when a number with typed-in Meta details is connected. A part of MetaLink. */
+export const META_PROBLEMS = ['TOKEN_REFUSED', 'META_REFUSED', 'OTHER_APP', 'UNCONFIRMED'] as const;
+export type MetaProblem = (typeof META_PROBLEMS)[number];
+
 /** Current link state of an UNOFFICIAL number, polled by the connect UI. */
 export class ConnectionStatusDto {
   @ApiProperty({ description: 'Gateway session status', example: 'qr_ready' })
@@ -129,10 +140,11 @@ export class ConnectionStatusDto {
   connected!: boolean;
 
   @ApiPropertyOptional({
-    description: 'WRONG_PHONE: a phone other than this number was linked, so it was not accepted.',
-    enum: ['WRONG_PHONE'],
+    description:
+      'WRONG_PHONE: a phone other than this number was linked, so it was not accepted. The others are for a number with typed-in Meta details. TOKEN_REFUSED: Meta does not accept the access token. META_REFUSED: Meta did not let us receive its messages. OTHER_APP: the token was made for another Meta app, which gets them instead. UNCONFIRMED: only a first message can show that it works.',
+    enum: ['WRONG_PHONE', ...META_PROBLEMS],
   })
-  problem?: 'WRONG_PHONE';
+  problem?: 'WRONG_PHONE' | MetaProblem;
 
   @ApiPropertyOptional({
     description: 'QR payload to render (present while status is qr_ready). Render as a QR image on the client.',

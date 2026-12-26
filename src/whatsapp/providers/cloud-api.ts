@@ -5,7 +5,14 @@ import type {
   SendTextRequest,
   SendTextResponse,
 } from '../whatsapp.types';
-import { describeRefusal, failedRequest, refusedSend, WhatsAppSendError } from '../send-error';
+import {
+  describeRefusal,
+  explainCloudError,
+  failedRequest,
+  refusedSend,
+  TOKEN_REFUSED,
+  WhatsAppSendError,
+} from '../send-error';
 
 /** Calls that Meta and 360dialog share: 360dialog passes Meta's own Cloud API through. */
 
@@ -48,11 +55,12 @@ const takesCaption = (kind: MediaKind): boolean => kind !== 'audio';
 
 /** Nothing reaches the customer at this step, so any failure here is safe to try again. */
 async function upload(endpoint: CloudEndpoint, req: SendMediaRequest): Promise<string> {
-  const failed = (detail: string): WhatsAppSendError =>
+  const failed = (detail: string, code?: number): WhatsAppSendError =>
     new WhatsAppSendError(
       `${endpoint.name} media upload failed: ${detail}`,
-      'The file could not be uploaded to WhatsApp.',
+      code === TOKEN_REFUSED ? explainCloudError(code).reason : 'The file could not be uploaded to WhatsApp.',
       true,
+      code,
     );
   const form = new FormData();
   form.append('messaging_product', 'whatsapp');
@@ -70,7 +78,10 @@ async function upload(endpoint: CloudEndpoint, req: SendMediaRequest): Promise<s
     throw failed((err as Error).message);
   }
   const body = await res.text();
-  if (!res.ok) throw failed(describeRefusal(res.status, body).log);
+  if (!res.ok) {
+    const { log, code } = describeRefusal(res.status, body);
+    throw failed(log, code);
+  }
   try {
     const { id } = JSON.parse(body) as { id?: string };
     if (id) return id;

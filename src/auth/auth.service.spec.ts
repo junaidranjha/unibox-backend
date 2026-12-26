@@ -29,7 +29,7 @@ const mkPrisma = () => {
       upsert: jest.fn(),
     },
     organization: { findUnique: jest.fn(), create: jest.fn() },
-    membership: { create: jest.fn(), upsert: jest.fn(), findFirst: jest.fn() },
+    membership: { create: jest.fn(), upsert: jest.fn(), findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     invite: {
       create: jest.fn(),
       findUnique: jest.fn(),
@@ -239,6 +239,17 @@ describe('AuthService', () => {
         data: { refreshTokenHash: null },
       });
       expect(sessionEvents.revoke).toHaveBeenCalledWith({ userId: 'u1' });
+    });
+  });
+
+  describe('refresh', () => {
+    it('says that the workspace was deleted, and only then', async () => {
+      (jwt.verifyAsync as jest.Mock).mockResolvedValue({ sub: 'u1', mid: 'm1', org: 'o1' });
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.organization.findUnique.mockResolvedValue(null);
+      await expect(service.refresh('r')).rejects.toThrow('This workspace was deleted by its owner.');
+      prisma.organization.findUnique.mockResolvedValue({ id: 'o1' });
+      await expect(service.refresh('r')).rejects.toThrow('Session expired');
     });
   });
 

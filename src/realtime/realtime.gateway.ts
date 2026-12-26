@@ -38,6 +38,7 @@ export const SOCKET_EVENTS = {
   CONVERSATION_TYPING: 'conversation.typing',
   NOTE_CREATED: 'note.created',
   NUMBER_UPDATED: 'number.updated',
+  WORKSPACE_DELETED: 'workspace.deleted',
 } as const;
 
 interface MessagePayload {
@@ -305,9 +306,11 @@ export class RealtimeGateway
     this.expiryTimers.set(client.id, timer);
   }
 
-  private disconnectRevoked({ userId, organizationId }: SessionRevocation): void {
+  private disconnectRevoked({ userId, organizationId, workspaceDeleted }: SessionRevocation): void {
     try {
       const room = organizationId ? memberRoom(organizationId, userId) : userRoom(userId);
+      // Sent before the connection closes, so it still arrives.
+      if (workspaceDeleted) this.server.to(room).emit(SOCKET_EVENTS.WORKSPACE_DELETED, {});
       this.server.in(room).disconnectSockets(true);
     } catch (err) {
       // An error thrown in an rxjs subscriber would crash the process.

@@ -11,7 +11,15 @@ import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
-import { ANSWER_ON_PHONE, isTooLate, OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
+import {
+  ANSWER_ON_PHONE,
+  isTooLate,
+  NEEDS_NEW_TOKEN,
+  OUTCOME_UNKNOWN,
+  TOKEN_REFUSED,
+  WhatsAppSendError,
+} from 'src/whatsapp/send-error';
+import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { ConversationsService, type ConversationRow } from 'src/conversations/conversations.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -38,6 +46,7 @@ export class MessagesService {
     private readonly realtime: RealtimeGateway,
     private readonly storage: MediaStorageService,
     private readonly credentials: CredentialsService,
+    private readonly numbers: WhatsAppNumbersService,
   ) {}
 
   async send(
@@ -149,16 +158,15 @@ export class MessagesService {
       result = await this.conversations.markMessageSent(message.id, waMessageId);
     } catch (err) {
       this.logger.warn(`Message ${message.id} not sent: ${(err as Error).message}`);
-      const tooLate = err instanceof WhatsAppSendError && isTooLate(err.code, number.onPhoneApp);
-      if (tooLate) await this.conversations.closeReplyWindow(message);
-      result = await this.conversations.markMessageFailed(
-        message.id,
-        tooLate
-          ? { reason: ANSWER_ON_PHONE, canRetry: false }
-          : err instanceof WhatsAppSendError
-            ? err
-            : { reason: OUTCOME_UNKNOWN, canRetry: false },
-      );
+      let failure = err instanceof WhatsAppSendError ? err : { reason: OUTCOME_UNKNOWN, canRetry: false };
+      const code = err instanceof WhatsAppSendError ? err.code : undefined;
+      if (isTooLate(code, number.onPhoneApp)) {
+        await this.conversations.closeReplyWindow(message);
+        failure = { reason: ANSWER_ON_PHONE, canRetry: false };
+      } else if (code === TOKEN_REFUSED && (await this.numbers.tokenRefused(number))) {
+        failure = { reason: NEEDS_NEW_TOKEN, canRetry: true };
+      }
+      result = await this.conversations.markMessageFailed(message.id, failure);
     }
     const dto = this.dto(result);
     this.realtime.emitMessageUpdated(organizationId, number.id, { conversationId, message: dto });

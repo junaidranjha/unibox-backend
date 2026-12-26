@@ -1,7 +1,8 @@
 import { MessageType, PhoneAppEventKind, WhatsAppProvider } from '@prisma/client';
+import { locationOf, reactionEmoji, tappedText } from 'src/conversations/message-content';
 import { cleanFileName } from 'src/media/stored-filename';
 import type { WebhookEventData, WebhookSource } from 'src/queues/queue.constants';
-import type { MetaMessageContent, MetaWebhookPayload, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
+import type { MetaMessage, MetaMessageContent, MetaWebhookPayload, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
 
 /** How we read events in Meta's format, which 360dialog shares. */
 
@@ -110,8 +111,32 @@ export function extractContent(msg: MetaMessageContent & { type: string }): {
         ...from(msg.document),
       };
     case 'location':
-      return { type: MessageType.LOCATION, text: msg.location?.name ?? msg.location?.address };
+      return { type: MessageType.LOCATION, text: placeName(msg) };
+    case 'button':
+    case 'interactive': {
+      // The customer tapped it instead of typing the words, so it is a text like any other.
+      const text = tappedText(msg);
+      return text ? { type: MessageType.TEXT, text } : { type: MessageType.SYSTEM };
+    }
     default:
       return { type: MessageType.SYSTEM };
   }
+}
+
+/** So that places can be found by searching. */
+function placeName(msg: MetaMessageContent): string | undefined {
+  const place = locationOf(msg);
+  return place?.name ?? place?.address ?? undefined;
+}
+
+/**
+ * Null when it is malformed: no message, no time, or something else than an emoji. A time after the event
+ * came here is wrong, and would block every later reaction to that message, so it counts as that moment.
+ */
+export function reactionOf(msg: MetaMessage, receivedAt: Date): { messageId: string; emoji: string | null; at: Date } | null {
+  const messageId = msg.reaction?.message_id;
+  const emoji = reactionEmoji(msg.reaction?.emoji);
+  const at = new Date(Math.min(Number(msg.timestamp), Math.floor(receivedAt.getTime() / 1000)) * 1000);
+  if (!messageId || typeof messageId !== 'string' || emoji === undefined || !(at.getTime() > 0)) return null;
+  return { messageId, emoji, at };
 }

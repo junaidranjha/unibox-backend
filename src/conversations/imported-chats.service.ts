@@ -84,6 +84,7 @@ export class ImportedChatsService {
     for (let i = 0; i < rows.length; i += MESSAGES_AT_ONCE) {
       const some = rows.slice(i, i + MESSAGES_AT_ONCE).map((r) => r.waMessageId);
       await this.conversations.applyDeletions(whatsappNumberId, some);
+      await this.conversations.applyEarlyReactions({ whatsappNumberId, waMessageId: { in: some } });
     }
     await this.showNewest(ids);
     // Again: the older messages can show that somebody answered a waiting customer on the phone.

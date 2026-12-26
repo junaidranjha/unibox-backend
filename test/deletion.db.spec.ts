@@ -73,7 +73,7 @@ databaseSuite('deleting data on a real database', () => {
     } as never);
     files = new FileCleanupService(db as never, storage, queue as never);
     numbers = new WhatsAppNumbersService(db as never, live as never, {} as never, files, {} as never);
-    orgs = new OrganizationsService(db as never, auth as never, phones as never, files, sessions as never, { stopAllBeforeDelete: jest.fn() } as never);
+    orgs = new OrganizationsService(db as never, auth as never, phones as never, files, sessions as never, { stopAllBeforeDelete: jest.fn(), stopAfterDelete: jest.fn() } as never);
     users = new UsersService(db as never, auth as never, {} as never, sessions as never);
   });
   beforeEach(() => jest.clearAllMocks());
@@ -175,7 +175,29 @@ databaseSuite('deleting data on a real database', () => {
     const message = await db.message.findFirstOrThrow({ where: { conversationId: otherChat }, include: { sentBy: true } });
     expect(message.sentBy).toMatchObject({ name: 'former', avatarUrl: null, email: `deleted-${former.userId}@deleted.invalid` });
     expect([await filesOf(chat), await filesOf(otherChat)]).toEqual([0, 1]);
-    expect(sessions.revoke).toHaveBeenCalledWith({ userId: agent.userId, organizationId: org });
+    expect(sessions.revoke).toHaveBeenCalledWith({ userId: agent.userId, organizationId: org, workspaceDeleted: true });
+    // Nobody needs that name any more once the other workspace is gone too.
+    await orgs.delete({ ...both, organizationId: otherOrg }, 'pw', IP);
+    expect(await db.user.count({ where: { id: { in: [former.userId, both.userId] } } })).toBe(0);
+  });
+
+  it("forgets a deleted person's name with the last chat they wrote in, and never someone who was only removed", async () => {
+    const [org, otherOrg] = [await newOrg(), await newOrg()];
+    const [gone, busy, removed] = [await person(org, 'gone'), await person(org, 'busy'), await person(org, 'removed')];
+    const [number, second] = [await newNumber(org), await newNumber(org)];
+    await newChat(org, number, '1', gone.userId);
+    await newChat(org, number, '2', busy.userId);
+    await newChat(org, second, '3', busy.userId);
+    await newChat(otherOrg, await newNumber(otherOrg), '1');
+    for (const me of [gone, busy]) await users.deleteMe(me, 'pw', IP);
+    await db.membership.delete({ where: { id: removed.membershipId } });
+    const left = async () =>
+      (await db.user.findMany({ where: { id: { in: [gone.userId, busy.userId, removed.userId] } }, orderBy: { name: 'asc' } })).map((u) => u.name);
+    expect(await left()).toEqual(['busy', 'gone', 'removed']);
+    await numbers.remove(org, number);
+    expect(await left()).toEqual(['busy', 'removed']);
+    await numbers.remove(org, second);
+    expect(await left()).toEqual(['removed']); // may still start a workspace of their own
   });
 
   it('deletes your own account but leaves what you wrote to the team', async () => {
@@ -239,6 +261,40 @@ databaseSuite('deleting data on a real database', () => {
       expect(await db.membership.count({ where: { userId: me.userId } })).toBe(0);
       expect(await db.user.count({ where: { email: me.email } })).toBe(0);
     }
+  });
+
+  it('takes a second workspace only for people who already have one there', async () => {
+    const limits = { hit: jest.fn(), refund: jest.fn(), remember: jest.fn(), isRemembered: jest.fn() };
+    const real = new AuthService(
+      db as never, { signAsync: async () => 'token' } as never, { get: () => 'x' } as never, sessions as never, limits as never,
+    );
+    const [org, otherOrg] = [await newOrg(), await newOrg()];
+    await db.organization.update({ where: { id: org }, data: { name: 'Rival Ltd' } });
+    const host = await person(otherOrg, 'host', Role.OWNER);
+    const me = await person(org, 'me');
+    await db.user.update({ where: { id: me.userId }, data: { passwordHash: await argon2.hash('pw') } });
+    const invite = async () => {
+      const token = unique('t');
+      await db.invite.create({
+        data: { organizationId: otherOrg, email: me.email, invitedById: host.userId, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 60_000) },
+      });
+      return { token, name: 'Me', password: 'pw' };
+    };
+    const accept = await invite();
+    // Whoever only has the link does not learn where this person works.
+    await expect(real.acceptInvite({ ...accept, password: 'no' }, IP)).rejects.toThrow('already has an');
+    await expect(real.acceptInvite(accept, IP)).rejects.toThrow('You already belong to Rival Ltd. For now, one email works with one workspace.');
+    expect(await db.membership.count({ where: { userId: me.userId } })).toBe(1);
+
+    // Not used up: it works after leaving the first workspace.
+    await db.membership.delete({ where: { id: me.membershipId } });
+    expect((await real.acceptInvite(accept, IP)).user.organizationId).toBe(otherOrg);
+
+    // Somebody who got into two before this rule keeps both.
+    await join_(me.userId, me.email, org, Role.AGENT);
+    expect((await real.acceptInvite(await invite(), IP)).user.organizationId).toBe(otherOrg);
+    expect((await real.login({ email: me.email, password: 'pw' }, IP)).user.organizationId).toBe(otherOrg);
+    expect(await db.membership.count({ where: { userId: me.userId } })).toBe(2);
   });
 
   it('survives messages that arrive while the workspace is being deleted', async () => {

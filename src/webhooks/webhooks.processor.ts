@@ -25,11 +25,12 @@ import {
   type WebhookJobData,
 } from 'src/queues/queue.constants';
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
+import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
 import { isDeleted } from 'src/conversations/message-label';
 import { explainCloudError, isTooLate } from 'src/whatsapp/send-error';
 import type { MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
-import { cloudChanges, digitsOf, extractContent, listOf } from './cloud-events';
+import { cloudChanges, digitsOf, extractContent, listOf, reactionOf } from './cloud-events';
 import { forgetSetAside, setAside } from './messages-without-number';
 import { SavedEventWorker, type Attempt, type Rest } from './saved-event.worker';
 import { WebhookInboxService } from './webhook-inbox.service';
@@ -64,6 +65,7 @@ export class WebhookProcessor extends SavedEventWorker {
     private readonly credentials: CredentialsService,
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
     private readonly phoneApp: PhoneAppService,
+    private readonly numbers: WhatsAppNumbersService,
     protected readonly inbox: WebhookInboxService,
   ) {
     super();
@@ -81,6 +83,7 @@ export class WebhookProcessor extends SavedEventWorker {
       return;
     }
     const { numbers, unknown } = await this.numbersOf(changes, event.source);
+    for (const number of numbers.values()) await this.numbers.confirmReceiving(number);
     const receivedAt = new Date(Date.parse(event.receivedAt) || Date.now());
     for (const { value } of changes) {
       const number = numbers.get(value.metadata?.phone_number_id ?? '');
@@ -106,6 +109,10 @@ export class WebhookProcessor extends SavedEventWorker {
       // A notice, not a message. Chats are found by phone number, so there is nothing to change here.
       if (msg.type === 'system' && msg.system?.type === 'user_changed_user_id') continue;
       if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
+      if (msg.type === 'reaction') {
+        await this.react(number, msg, 'customer', receivedAt);
+        continue;
+      }
       const change = await this.changeEarlier(number, msg, isRetry, false);
       if (change === 'done') continue;
       if (change === 'no number' || !msg.from) {
@@ -118,6 +125,10 @@ export class WebhookProcessor extends SavedEventWorker {
     // Only for numbers that people also use in the WhatsApp Business app on their phone.
     for (const msg of number.onPhoneApp ? withId(value.message_echoes) : []) {
       if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
+      if (msg.type === 'reaction') {
+        await this.react(number, msg, 'own', receivedAt);
+        continue;
+      }
       const change = await this.changeEarlier(number, msg, isRetry, true);
       if (change === 'done') continue;
       const waId = digitsOf(msg.to);
@@ -199,6 +210,20 @@ export class WebhookProcessor extends SavedEventWorker {
     return 'done';
   }
 
+  /** Found by the id of the message it is about. When that did not come yet, there is nothing to show yet. */
+  private async react(
+    number: WhatsAppNumber,
+    msg: MetaMessage,
+    from: 'customer' | 'own',
+    receivedAt: Date,
+  ): Promise<void> {
+    const reaction = reactionOf(msg, receivedAt);
+    if (!reaction) return;
+    const { messageId, ...change } = reaction;
+    const updated = await this.conversations.setReaction(number, messageId, { from, ...change });
+    if (updated) this.announceChange(number, updated);
+  }
+
   private announceChange(number: WhatsAppNumber, message: Message): void {
     this.realtime.emitMessageUpdated(number.organizationId, number.id, {
       conversationId: message.conversationId,
@@ -230,7 +255,7 @@ export class WebhookProcessor extends SavedEventWorker {
       mediaUrl: await this.saveFile(conversation.id, content.waMessageId, file),
       ...content,
     });
-    const message = await this.withoutDeleted(number, stored);
+    const message = await this.withEarlyChanges(number, stored);
     if (remoteFile && !message.mediaUrl && !wasDeleted(message)) await this.fetchLater(message.id, remoteFile);
     if (!messageCreated && !isRetry) return; // the provider sent the event twice
 
@@ -290,7 +315,7 @@ export class WebhookProcessor extends SavedEventWorker {
       if (stored && !stored.sentByUserId) result = { message: stored, created: true };
     }
     if (!result) return;
-    result.message = await this.withoutDeleted(number, result.message);
+    result.message = await this.withEarlyChanges(number, result.message);
     if (result.created) {
       const mediaUrl = await this.saveFile(conversation.id, content.waMessageId, file);
       if (mediaUrl) await this.conversations.attachMedia(result.message.id, mediaUrl);
@@ -306,10 +331,12 @@ export class WebhookProcessor extends SavedEventWorker {
     else this.realtime.emitMessageUpdated(organizationId, whatsappNumberId, payload);
   }
 
-  /** The message as it is now, if its writer deleted it before it came. Only Meta reports deletions. */
-  private async withoutDeleted(number: WhatsAppNumber, message: Message): Promise<Message> {
+  /** The message with what came before it: a deletion or reactions. Only Meta reports those. */
+  private async withEarlyChanges(number: WhatsAppNumber, message: Message): Promise<Message> {
     if (number.provider === WhatsAppProvider.UNOFFICIAL || !message.waMessageId) return message;
-    await this.conversations.applyDeletions(number.id, [message.waMessageId]);
+    const { waMessageId } = message;
+    await this.conversations.applyDeletions(number.id, [waMessageId]);
+    await this.conversations.applyEarlyReactions({ whatsappNumberId: number.id, waMessageId });
     return this.prisma.message.findUniqueOrThrow({ where: { id: message.id } });
   }
 
@@ -389,6 +416,7 @@ export class WebhookProcessor extends SavedEventWorker {
       return;
     }
     if (data.isGroup === true) return;
+    if (data.type === 'reaction') return; // not a message; the gateway does not say which one it is about
 
     if (event === 'message.ack') {
       const mapped = ackStatusMap[data.status ?? ''];

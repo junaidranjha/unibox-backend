@@ -20,14 +20,20 @@ export class FakeMeta {
   calls: string[] = [];
   /** What was asked for with smb_app_data. */
   syncs: string[] = [];
-  readonly accounts = new Map<string, { phones: FakePhone[]; subscribed: boolean }>();
+  readonly accounts = new Map<string, { phones: FakePhone[]; subscribed: boolean; otherApps?: string[] }>();
   /** The account each code or token belongs to. A code works once. */
   readonly codes = new Map<string, string>();
   readonly tokens = new Map<string, string>();
+  /** Our own Meta app. */
+  readonly ownAppId = '1';
+  /** The Meta app the tokens were made for. It is the one that `subscribed` is about. */
+  appId = '1';
   /** Requests whose path contains this get this status instead. */
   broken: { path: string; status: number; code?: number } | null = null;
   /** Answers to requests whose path contains this break off halfway, after status 200. */
   cutOff: string | null = null;
+  /** Called before a request is answered, such as "POST /77/subscribed_apps". */
+  onRequest: ((call: string) => Promise<unknown> | void) | null = null;
   /** Called after a message is accepted. */
   onSend?: (phoneNumberId: string, message: Record<string, unknown>, id: string) => void;
   private server?: Server;
@@ -70,6 +76,7 @@ export class FakeMeta {
     const url = new URL(req.url ?? '/', 'http://meta.test');
     const path = url.pathname.replace(/^\/v[\d.]+/, '');
     this.calls.push(`${req.method} ${path}`);
+    await this.onRequest?.(`${req.method} ${path}`);
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const send = (status: number, body: object): void => {
@@ -97,6 +104,14 @@ export class FakeMeta {
       return send(200, { access_token: token, token_type: 'bearer' });
     }
 
+    if (path === '/debug_token') {
+      const token = url.searchParams.get('input_token') ?? '';
+      const [viewer] = (url.searchParams.get('access_token') ?? '').split('|');
+      if (viewer !== this.ownAppId) return refuse(400, 190);
+      if (this.appId !== this.ownAppId) return refuse(400, 100); // Meta only describes an app's own tokens
+      return send(200, { data: { app_id: this.appId, is_valid: this.tokens.has(token) } });
+    }
+
     const wabaId = this.tokens.get((req.headers.authorization ?? '').replace('Bearer ', ''));
     if (!wabaId) return refuse(401, 190);
     const account = this.accounts.get(wabaId)!;
@@ -104,6 +119,11 @@ export class FakeMeta {
     if (what === 'phone_numbers' || what === 'subscribed_apps') {
       if (id !== wabaId) return refuse(400, 100, 33);
       if (what === 'phone_numbers') return send(200, { data: account.phones, paging: { cursors: {} } });
+      if (req.method === 'GET') {
+        const apps = [...(account.subscribed ? [this.appId] : []), ...(account.otherApps ?? [])];
+        const about = (id: string) => ({ whatsapp_business_api_data: { id, name: 'Example', link: 'https://example.test' } });
+        return send(200, { data: apps.map(about) });
+      }
       account.subscribed = req.method === 'POST';
       return send(200, { success: true });
     }

@@ -160,7 +160,7 @@ export class UnofficialHistorySyncService {
       for (const msg of history) {
         scanned++;
         const waMessageId = msg.id;
-        if (!waMessageId) continue;
+        if (!waMessageId || msg.type === 'reaction') continue;
         const type = mapType(msg.type ?? 'text');
         let mediaUrl: string | undefined;
         if (MEDIA_TYPES.has(type)) {

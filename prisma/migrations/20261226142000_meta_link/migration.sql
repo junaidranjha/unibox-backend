@@ -1,0 +1,5 @@
+-- CreateEnum
+CREATE TYPE "MetaLink" AS ENUM ('RECEIVING', 'NOT_SUBSCRIBED', 'TOKEN_REFUSED', 'META_REFUSED', 'OTHER_APP', 'UNCONFIRMED');
+
+-- AlterTable
+ALTER TABLE "WhatsAppNumber" ADD COLUMN     "metaLink" "MetaLink";

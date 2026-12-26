@@ -97,6 +97,7 @@ export class ThreeSixtyDialogOnboardingService {
       throw new BadRequestException('360dialog did not say which phone number this is. Contact support.');
     }
     await this.numbers.assertNotConnected(phoneNumberId);
+    await this.numbers.assertPhoneIsNew(params.organizationId, displayPhone);
 
     const { api_key } = await this.generateChannelApiKey(params.channelId, partnerToken);
     await this.setChannelWebhook(api_key);

@@ -29,6 +29,7 @@ function setup(values: Partial<Env> = { THREESIXTY_WEBHOOK_SECRET: 'current,prev
     );
   const numbers = {
     assertNotConnected: jest.fn().mockResolvedValue(undefined),
+    assertPhoneIsNew: jest.fn().mockResolvedValue(undefined),
     create: jest.fn().mockResolvedValue({ id: 'n1' }),
   };
   const config = { get: (key: keyof Env) => ({ ...base, ...values })[key] ?? '' };

@@ -42,7 +42,7 @@ export async function closeAccount(tx: Prisma.TransactionClient, userId: string)
   await tx.user.update({
     where: { id: userId },
     data: {
-      email: `deleted-${userId}@deleted.invalid`,
+      email: `deleted-${userId}@deleted.invalid`, // forgetClosedAccounts looks for this
       passwordHash: await argon2.hash(randomBytes(32)),
       avatarUrl: null,
       refreshTokenHash: null,
@@ -50,4 +50,17 @@ export async function closeAccount(tx: Prisma.TransactionClient, userId: string)
       resetExpiresAt: null,
     },
   });
+}
+
+/**
+ * Names of deleted people stay only for the team that still has their messages or notes. Call after
+ * deleting chats: whoever wrote nothing else that is left goes completely.
+ */
+export async function forgetClosedAccounts(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`
+    DELETE FROM "User" u
+    WHERE u."email" = 'deleted-' || u."id" || '@deleted.invalid'
+      AND NOT EXISTS (SELECT 1 FROM "Membership" m WHERE m."userId" = u."id")
+      AND NOT EXISTS (SELECT 1 FROM "Message" s WHERE s."sentByUserId" = u."id")
+      AND NOT EXISTS (SELECT 1 FROM "ConversationNote" n WHERE n."authorId" = u."id")`;
 }

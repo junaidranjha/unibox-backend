@@ -41,6 +41,7 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     sendMedia: jest.fn().mockResolvedValue({ waMessageId: 'wa1' }),
   };
   const realtime = { emitMessageCreated: jest.fn(), emitMessageUpdated: jest.fn() };
+  const numbers = { tokenRefused: jest.fn().mockResolvedValue(true) };
   const storage = {
     save: jest.fn().mockResolvedValue('media/c1/a.png'),
     read: jest.fn().mockResolvedValue({ data: PNG, mimeType: 'image/png' }),
@@ -53,8 +54,9 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     realtime as never,
     storage as never,
     new CredentialsService({ get: () => '' } as never),
+    numbers as never,
   );
-  return { svc, prisma, conversations, whatsapp, realtime, storage };
+  return { svc, prisma, conversations, whatsapp, realtime, storage, numbers };
 }
 
 describe('MessagesService', () => {
@@ -97,6 +99,25 @@ describe('MessagesService', () => {
     await svc.send(user, 'c1', { text: 'hi' });
     expect(warn.mock.calls).toEqual([['Message m1 not sent: Meta send failed: status 400, code 131026/-']]);
     warn.mockRestore();
+  });
+
+  it('marks the number only when Meta itself says that the access token is no longer good', async () => {
+    const { svc, whatsapp, numbers } = setup();
+    const send = async (err: unknown) => {
+      whatsapp.sendText.mockRejectedValue(err);
+      return (await svc.send(user, 'c1', { text: 'hi' })) as unknown as { reason: string; canRetry: boolean };
+    };
+    const refusal = (status: number, code?: number) => refusedSend('Meta', status, JSON.stringify({ error: { code } }));
+    for (const other of [
+      new Error('timeout'), refusal(401), refusal(403), refusal(429, 4), refusal(400, 80007), refusal(500, 190), refusal(403, 10), refusal(400, 131026),
+    ]) {
+      await send(other);
+    }
+    expect(numbers.tokenRefused).not.toHaveBeenCalled();
+    expect(await send(refusal(401, 190))).toMatchObject({ canRetry: true, reason: expect.stringContaining('no longer accepts the access token') });
+    expect(numbers.tokenRefused).toHaveBeenCalledTimes(1);
+    numbers.tokenRefused.mockResolvedValue(false); // connected in another way, so a new token does not help
+    expect((await send(refusal(401, 190))).reason).toContain('has expired');
   });
 
   it('does not offer another try when it is unknown whether the message was sent', async () => {

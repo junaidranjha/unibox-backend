@@ -11,7 +11,7 @@ import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { LAST_SECOND, MAX_PUBLISHED, PhoneImportService } from 'src/whatsapp-numbers/phone-import.service';
 import type { MetaHistoryChunk, MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
-import { cloudChanges, cloudProviders, digitsOf, extractContent, listOf } from './cloud-events';
+import { cloudChanges, cloudProviders, digitsOf, extractContent, listOf, reactionOf } from './cloud-events';
 import { SavedEventWorker, type Rest } from './saved-event.worker';
 import { WebhookInboxService } from './webhook-inbox.service';
 
@@ -47,6 +47,7 @@ export class HistoryProcessor extends SavedEventWorker {
 
   protected async handle(event: WebhookEventData): Promise<Rest | void> {
     if (event.kind === 'unofficial') return;
+    const receivedAt = new Date(Date.parse(event.receivedAt) || Date.now());
     const changes = cloudChanges(event.payload) ?? [];
     const providers = cloudProviders(event.source).filter((p) => p === WhatsAppProvider.META);
     const { numbers, unknown } = await this.numbersOf(changes, event.source, providers);
@@ -56,7 +57,7 @@ export class HistoryProcessor extends SavedEventWorker {
       if (!number?.onPhoneApp || this.phoneApp.isUnwanted(number, Date.now() / 1000)) continue;
 
       if (value.state_sync) await this.imports.applyContacts(number, listOf(value.state_sync));
-      for (const chunk of listOf(value.history)) if (chunk) await this.importChunk(number, value, chunk);
+      for (const chunk of listOf(value.history)) if (chunk) await this.importChunk(number, value, chunk, receivedAt);
       // Photos and files of the last 14 days come separately. Meta's pages disagree on the name.
       for (const msg of [...listOf(value.messages), ...listOf(value.message_echoes)]) {
         await this.importFile(number, value, msg);
@@ -65,7 +66,12 @@ export class HistoryProcessor extends SavedEventWorker {
     return { unknownNumbers: unknown };
   }
 
-  private async importChunk(number: WhatsAppNumber, value: MetaWebhookValue, chunk: MetaHistoryChunk): Promise<void> {
+  private async importChunk(
+    number: WhatsAppNumber,
+    value: MetaWebhookValue,
+    chunk: MetaHistoryChunk,
+    receivedAt: Date,
+  ): Promise<void> {
     if (chunk.errors?.length) {
       const codes = chunk.errors.map((e) => e.code);
       this.logger.warn(`No older chats for number ${number.id}: ${codes.join(', ')}`);
@@ -74,21 +80,34 @@ export class HistoryProcessor extends SavedEventWorker {
     }
     const own = ownPhone(number, value);
     const chats: ImportedChat<OldMessage>[] = [];
+    const reactions: MetaMessage[] = [];
     let skipped = 0;
     for (const thread of listOf(chunk.threads)) {
       const waId = digitsOf(thread?.id) || digitsOf(thread?.context?.wa_id);
       if (waId === own) continue; // notes to ourselves
-      const all = oldestFirst(listOf(thread?.messages));
+      const sent = oldestFirst(listOf(thread?.messages));
+      reactions.push(...sent.filter(isReaction));
+      const all = sent.filter((m) => !isReaction(m));
       const messages = waId ? all.flatMap((m) => toHistorical(m, own) ?? []) : [];
       skipped += all.length - messages.length;
       if (messages.length > 0) chats.push({ waId, messages });
     }
     skipped += await this.store(number, chats);
+    for (const msg of reactions) await this.react(number, msg, own, receivedAt);
     await this.imports.recordHistory(number, {
       key: pieceKey(chunk),
       skipped,
       progress: Number(chunk.metadata?.progress) || 0,
     });
+  }
+
+  /** Not a message of its own. The message it is about can be in a piece that comes later. */
+  private async react(number: WhatsAppNumber, msg: MetaMessage, own: string, receivedAt: Date): Promise<void> {
+    const reaction = reactionOf(msg, receivedAt);
+    if (!reaction) return;
+    const { messageId, ...change } = reaction;
+    const from = digitsOf(msg.from) === own ? 'own' : 'customer';
+    await this.conversations.setReaction(number, messageId, { from, ...change });
   }
 
   /** Returns how many messages could not be stored. */
@@ -111,6 +130,7 @@ export class HistoryProcessor extends SavedEventWorker {
 
   /** Usually fills in a placeholder. If it comes first, the placeholder is skipped as a duplicate. */
   private async importFile(number: WhatsAppNumber, value: MetaWebhookValue, msg: MetaMessage): Promise<void> {
+    if (isReaction(msg)) return;
     const own = ownPhone(number, value);
     const file = toHistorical(msg, own);
     if (!file) return;
@@ -154,6 +174,8 @@ export class HistoryProcessor extends SavedEventWorker {
     );
   }
 }
+
+const isReaction = (m: MetaMessage | null | undefined): boolean => m?.type === 'reaction';
 
 const ownPhone = (number: WhatsAppNumber, value: MetaWebhookValue): string =>
   digitsOf(value.metadata?.display_phone_number) || digitsOf(number.displayPhone);

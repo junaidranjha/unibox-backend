@@ -1,4 +1,4 @@
-import { Logger } from '@nestjs/common';
+import { Logger, NotFoundException } from '@nestjs/common';
 import { ImportState, MessageDirection, PrismaClient, Role, UnlinkReason } from '@prisma/client';
 import { Queue, Worker } from 'bullmq';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -18,8 +18,10 @@ import { HistoryProcessor } from 'src/webhooks/history.processor';
 import { WebhookInboxService } from 'src/webhooks/webhook-inbox.service';
 import { WebhookProcessor } from 'src/webhooks/webhooks.processor';
 import { EmbeddedSignupService } from 'src/whatsapp-numbers/embedded-signup.service';
+import { MetaLinkCheckService } from 'src/whatsapp-numbers/meta-link-check.service';
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { PhoneImportService } from 'src/whatsapp-numbers/phone-import.service';
+import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
 import { WhatsAppNumbersController } from 'src/whatsapp-numbers/whatsapp-numbers.controller';
 import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { MetaCloudProvider } from 'src/whatsapp/providers/meta-cloud.provider';
@@ -90,13 +92,13 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
     phoneApp = new PhoneAppService(config, db as never, numbers, imports, whatsapp, credentials);
     liveWith = (inbox) => new WebhookProcessor(
       db as never, chats, assignments, realtime as never, config, none, storage as never, credentials,
-      mediaQueue as never, phoneApp, inbox,
+      mediaQueue as never, phoneApp, numbers, inbox,
     );
     live = liveWith(none);
     embeddedSignup = new EmbeddedSignupService(config, numbers, whatsapp);
     account = new AccountProcessor(db as never, phoneApp, none);
     history = new HistoryProcessor(db as never, chats, new ImportedChatsService(db as never, chats), realtime as never, imports, phoneApp, mediaQueue as never, none);
-    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, storage as never, credentials);
+    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, storage as never, credentials, numbers);
     orgs = new OrganizationsService(
       db as never, { confirmPassword: jest.fn() } as never, { logoutBeforeDelete: jest.fn() } as never, files as never,
       { revoke: jest.fn() } as never, phoneApp,
@@ -115,6 +117,9 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
     meta.syncs = [];
     meta.broken = null;
     meta.cutOff = null;
+    meta.onRequest = null;
+    meta.appId = '1';
+    env.META_APP_ID = '1';
     await db.organization.deleteMany();
     orgId = await organization();
     owner = await person(orgId, Role.OWNER);
@@ -174,6 +179,21 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       where: { contact: { waId }, whatsappNumberId },
       include: { messages: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }, assignment: true, contact: true },
     });
+  const controller = () => {
+    const none = {} as never;
+    const unofficial = { logoutBeforeDelete: jest.fn() } as never;
+    const settings = { get: () => true } as never;
+    return new WhatsAppNumbersController(numbers, embeddedSignup, none, unofficial, none, phoneApp, settings);
+  };
+  const deleteNumber = (id: string, by = owner) => controller().remove(by, id);
+  /** Do something once, while Meta is being asked this. */
+  const during = (call: string, act: () => Promise<unknown>) => {
+    meta.onRequest = (asked) => {
+      if (asked !== call) return;
+      meta.onRequest = null;
+      return act();
+    };
+  };
   const texts = async (waId: string) => (await chat(waId)).messages.map((m) => m.text);
 
   // ---------- connecting ----------
@@ -884,6 +904,23 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       expect(await db.whatsAppNumber.count()).toBe(0);
     });
 
+    it("Meta's other signup asks for messages only once the number is saved", async () => {
+      env.EMBEDDED_SIGNUP_ENABLED = true;
+      const code = () => onboard({ id: phoneId, display_phone_number: '+1 555-000-1000', is_on_biz_app: false });
+      const signup = () => embeddedSignup.connect({ organizationId: orgId, wabaId: waba, phoneNumberId: phoneId, code: code() });
+      const qr = { organizationId: orgId, provider: 'UNOFFICIAL' as const, displayName: 'Shop phone', displayPhone: '+15550001000', phoneNumberId: `s${++serial}`, accessToken: 't' };
+      const { id } = await db.whatsAppNumber.create({ data: qr });
+      await expect(signup()).rejects.toThrow('already in your numbers');
+      expect(meta.accounts.get(waba)!.subscribed).toBe(false);
+      await db.whatsAppNumber.delete({ where: { id } });
+      meta.broken = { path: 'subscribed_apps', status: 403, code: 200 };
+      await expect(signup()).rejects.toThrow('Could not subscribe');
+      expect(await db.whatsAppNumber.count()).toBe(0);
+      meta.broken = null;
+      expect((await signup()).isConnected).toBe(true);
+      expect(meta.accounts.get(waba)!.subscribed).toBe(true);
+    });
+
     it('a number Meta limits for a moment is not taken for a disconnected one', async () => {
       const { id } = await connect();
       meta.broken = { path: phoneId, status: 400, code: 80007 };
@@ -895,11 +932,6 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
 
   describe('a deletion that fails in the database', () => {
     const subscribed = () => meta.accounts.get(waba)!.subscribed;
-    const deleteNumber = (id: string) => {
-      const none = {} as never;
-      const unofficial = { logoutBeforeDelete: jest.fn() } as never;
-      return new WhatsAppNumbersController(numbers, embeddedSignup, none, unofficial, none, phoneApp).remove(owner, id);
-    };
 
     it.each(['number', 'workspace'])('leaves a %s that says it is not connected, and can be connected or deleted again', async (what) => {
       const { id } = await connect();
@@ -1002,7 +1034,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       expect(await aside()).toEqual([]);
     });
 
-    it('sets aside reactions, edits and messages sent from the phone, in the middle of others', async () => {
+    it('sets aside edits and messages sent from the phone, but not reactions, in the middle of others', async () => {
       await connect();
       const echoOf = (id: string, more: object) => text(id, SHOP, id, 0, more);
       await send(
@@ -1016,7 +1048,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
         message_echoes: [echoOf('e1', { to: customer }), echoOf('h3', { to_user_id: 'US.1' }), echoOf('e2', { to: customer })],
       });
       expect((await chat(customer)).messages.map((m) => m.waMessageId).sort()).toEqual(['e1', 'e2', 'w1', 'w2']);
-      expect(await aside()).toEqual(['h1', 'h2', 'h3']);
+      expect(await aside()).toEqual(['h2', 'h3']);
       const sent = await db.messageWithoutNumber.findFirstOrThrow({ where: { waMessageId: 'h3' } });
       expect(sent.data).toMatchObject({ contacts: [hiddenPerson], message_echoes: [{ id: 'h3', to_user_id: 'US.1' }] });
     });
@@ -1041,6 +1073,662 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       const kept = [hiddenText('h1', 'secret'), hiddenChange('h2', 'edit', 'h1', 'secret too')];
       await send(...(first ? [deletion, ...kept] : [...kept, deletion]));
       expect(await aside()).toEqual([]);
+    });
+  });
+
+  describe('reactions', () => {
+    const customer = '15550002001';
+    const react = (id: string, message_id: string, emoji?: string, ago = 0, more: object = { from: customer }) => ({
+      id, timestamp: seconds(ago), type: 'reaction', reaction: { message_id, ...(emoji ? { emoji } : {}) }, ...more,
+    });
+    const send = (...messages: object[]) => on('messages', { messages });
+    const shown = async (id: string) => {
+      const { customerReaction, ownReaction } = await db.message.findFirstOrThrow({ where: { waMessageId: id } });
+      return [customerReaction, ownReaction];
+    };
+
+    it('appear on their message, change, and go, without touching a chat that was dealt with', async () => {
+      await connect();
+      await inbound('w1', customer, 'Thanks');
+      await db.conversation.updateMany({ data: { customerWroteAt: new Date(Date.now() - 23 * HOUR) } });
+      await echo('e1', customer, 'You are welcome');
+      const { id } = await chat(customer);
+      await chats.updateStatus(owner, id, 'RESOLVED');
+      const before = await db.conversation.findUniqueOrThrow({ where: { id } });
+      jest.clearAllMocks();
+
+      await send(react('r1', 'e1', '👍', 60_000));
+      expect(await shown('e1')).toEqual(['👍', null]);
+      const [, , payload] = realtime.emitMessageUpdated.mock.calls[0];
+      expect(payload.message).toMatchObject({ customerReaction: '👍', text: 'You are welcome' });
+      await send(react('r2', 'e1', '❤️', 30_000));
+      expect(await shown('e1')).toEqual(['❤️', null]);
+      await send(react('r1', 'e1', '👍', 60_000)); // an old event again
+      expect(await shown('e1')).toEqual(['❤️', null]);
+      await send(react('r3', 'e1', undefined, 10_000));
+      expect(await shown('e1')).toEqual([null, null]);
+      await send(react('r2', 'e1', '❤️', 30_000)); // older than taking it back
+      expect(await shown('e1')).toEqual([null, null]);
+
+      expect(await db.conversation.findUniqueOrThrow({ where: { id } })).toEqual(before);
+      expect(await db.message.count({ where: { conversationId: id } })).toBe(2);
+      expect(realtime.emitMessageCreated).not.toHaveBeenCalled();
+      expect(realtime.emitConversationUpdated).not.toHaveBeenCalled();
+    });
+
+    it('come from both sides, also when Meta leaves out the phone number', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      await send(react('r1', 'w1', '😂', 0, { from_user_id: 'US.1' }));
+      await on('smb_message_echoes', { message_echoes: [react('r2', 'w1', '🙏', 0, { from: SHOP, to: customer })] });
+      expect(await shown('w1')).toEqual(['😂', '🙏']);
+      expect(await aside()).toEqual([]);
+    });
+
+    it('are ignored without their message, on another number, or when they are not an emoji', async () => {
+      const mine = await connect();
+      await inbound('w1', customer, 'Hello');
+      const elsewhere = await db.whatsAppNumber.create({
+        data: { organizationId: orgId, displayName: 'N', displayPhone: '+1', phoneNumberId: `x${++serial}`, accessToken: 't' },
+      });
+      expect(await chats.setReaction(elsewhere, 'w1', { from: 'customer', emoji: '👍', at: new Date() })).toBeNull();
+      await send(react('r1', 'unknown', '👍'), react('r2', 'w1', 'Click here'), { ...react('r3', 'w1'), reaction: undefined });
+      expect(await shown('w1')).toEqual([null, null]);
+      expect(await db.message.count({ where: { conversation: { whatsappNumberId: mine.id } } })).toBe(1);
+      expect(await db.conversation.count({ where: { organizationId: orgId } })).toBe(1);
+    });
+
+    const kept = () => db.earlyReaction.count({ where: { organizationId: orgId } });
+
+    it('that come before their message appear with it, the newest of each side', async () => {
+      await connect();
+      await send(react('r2', 'w1', '❤️', 30_000), react('r1', 'w1', '👍', 60_000), react('r3', 'w2', '😂', 20_000));
+      await on('smb_message_echoes', { message_echoes: [react('r4', 'w1', '🙏', 5000, { from: SHOP, to: customer })] });
+      expect(await kept()).toBe(3);
+      expect(realtime.emitMessageUpdated).not.toHaveBeenCalled();
+      await inbound('w1', customer, 'Hello');
+      expect(await shown('w1')).toEqual(['❤️', '🙏']);
+      expect(realtime.emitMessageCreated.mock.calls[0][2].message).toMatchObject({ customerReaction: '❤️', ownReaction: '🙏' });
+      // Taken back again before the second one came. A message that never comes is forgotten.
+      await send(react('r5', 'w2', undefined, 10_000));
+      await inbound('w2', customer, 'Again');
+      expect(await shown('w2')).toEqual([null, null]);
+      expect(await kept()).toBe(0);
+      await send(react('r6', 'never', '👍'));
+      await imports.sweep();
+      expect(await kept()).toBe(1);
+      await db.earlyReaction.updateMany({ data: { expiresAt: new Date() } });
+      await imports.sweep();
+      expect(await kept()).toBe(0);
+    });
+
+    it('that come before their message belong to one number only, and go with it', async () => {
+      const { id } = await connect();
+      await send(react('r1', 'w1', '👍'));
+      const other = await organization();
+      const elsewhere = await db.whatsAppNumber.create({
+        data: { organizationId: other, displayName: 'N', displayPhone: '+1', phoneNumberId: `x${++serial}`, accessToken: 't' },
+      });
+      const contact = await db.contact.create({ data: { organizationId: other, waId: customer } });
+      const theirs = await db.conversation.create({ data: { organizationId: other, whatsappNumberId: elsewhere.id, contactId: contact.id } });
+      const { message } = await chats.recordInboundMessage({
+        conversationId: theirs.id, organizationId: other, waMessageId: 'w1', type: 'TEXT', text: 'Theirs', timestamp: new Date(),
+      });
+      await chats.applyEarlyReactions({ whatsappNumberId: elsewhere.id, waMessageId: 'w1' });
+      expect((await db.message.findUniqueOrThrow({ where: { id: message.id } })).customerReaction).toBeNull();
+      expect(await kept()).toBe(1);
+      await numbers.remove(orgId, id);
+      expect(await kept()).toBe(0);
+    });
+
+    it('that come before the older chats appear when a later piece brings the message', async () => {
+      await connect();
+      await chunk(50, [thread(customer, text('o9', customer, 'Newer', DAY), react('o2', 'o1', '👍', 2 * DAY, { from: SHOP }))]);
+      await chunk(100, [thread(customer, text('o1', customer, 'Old', 3 * DAY))], 2);
+      expect(await shown('o1')).toEqual([null, '👍']);
+      expect(await kept()).toBe(0);
+    });
+
+    it('are not lost when message and reaction are handled at the same moment', async () => {
+      await connect();
+      for (let i = 0; i < 25; i++) {
+        await Promise.all([inbound(`t${i}`, customer, 'x'), send(react(`tr${i}`, `t${i}`, '👍'))]);
+        expect(await shown(`t${i}`)).toEqual(['👍', null]);
+      }
+      expect(await kept()).toBe(0);
+    });
+
+    it('of a customer who is faster than the answer to our own send are shown too', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      const { id: conversationId } = await chat(customer);
+      const { message } = await chats.recordOutboundPlaceholder({ conversationId, organizationId: orgId, sentByUserId: owner.userId, text: 'Hi' });
+      await send(react('r1', 'sent1', '👍'));
+      expect(await chats.markMessageSent(message.id, 'sent1')).toMatchObject({ status: 'SENT', customerReaction: '👍' });
+    });
+
+    it('of the same second: taking back wins, and a change is still a change', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      const timestamp = seconds(5000);
+      const same = (id: string, emoji?: string) => ({ ...react(id, 'w1', emoji), timestamp });
+      await send(same('r1', '👍'), same('r2', '❤️'));
+      expect(await shown('w1')).toEqual(['❤️', null]);
+      await send(same('r3'), same('r1', '👍')); // the first one comes again
+      expect(await shown('w1')).toEqual([null, null]);
+      // The same before the message is there.
+      const early = (id: string, emoji?: string) => ({ ...react(id, 'w2', emoji), timestamp });
+      await send(early('r4'), early('r5', '👍'));
+      await inbound('w2', customer, 'Again');
+      expect(await shown('w2')).toEqual([null, null]);
+    });
+
+    it('taken back in the same second, while the first one is being shown, are taken back', async () => {
+      await connect();
+      const timestamp = seconds(5000);
+      const early = (id: string, emoji?: string) => ({ ...react(id, 'w1', emoji), timestamp });
+      await send(early('r1', '👍'));
+      type Put = { putReaction: (...args: unknown[]) => Promise<unknown> };
+      const putReaction = (chats as unknown as Put).putReaction.bind(chats);
+      const spy = jest.spyOn(chats as unknown as Put, 'putReaction').mockImplementationOnce(async (...args) => {
+        const put = await putReaction(...args);
+        await db.earlyReaction.updateMany({ data: { emoji: null } }); // the other event has only got this far
+        return put;
+      });
+      await inbound('w1', customer, 'Hello');
+      spy.mockRestore();
+      expect(await kept()).toBe(1);
+      await chats.applyEarlyReactions({ waMessageId: 'w1' }); // what the other event does next
+      expect(await shown('w1')).toEqual([null, null]);
+      expect(await kept()).toBe(0);
+    });
+
+    it('are compared in whole seconds, so a finer time of ours does not hide a change from the phone', async () => {
+      const number = await connect();
+      await inbound('w1', customer, 'Hello');
+      const timestamp = seconds(5000);
+      const at = new Date(Number(timestamp) * 1000 + 700);
+      for (const id of ['w1', 'w2']) {
+        await chats.setReaction({ id: number.id, organizationId: orgId }, id, { from: 'own', emoji: '👍', at });
+        const change = { ...react(`p-${id}`, id, '❤️', 0, { from: SHOP, to: customer }), timestamp };
+        await on('smb_message_echoes', { message_echoes: [change] });
+      }
+      await inbound('w2', customer, 'Again'); // its reactions came first
+      expect([await shown('w1'), await shown('w2')]).toEqual([[null, '❤️'], [null, '❤️']]);
+      const { ownReactionAt } = await db.message.findFirstOrThrow({ where: { waMessageId: 'w1' } });
+      expect(ownReactionAt).toEqual(new Date(Number(timestamp) * 1000));
+    });
+
+    it('with a time that is still to come do not block later ones', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      await send(react('r1', 'w1', '👍', -DAY));
+      expect(await shown('w1')).toEqual(['👍', null]);
+      const { customerReactionAt } = await db.message.findFirstOrThrow({ where: { waMessageId: 'w1' } });
+      expect(customerReactionAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      await sleep(1100);
+      await send(react('r2', 'w1', '❤️'));
+      expect(await shown('w1')).toEqual(['❤️', null]);
+    });
+
+    it('go with a deleted message, and do not come back', async () => {
+      await connect();
+      await inbound('w1', customer, 'secret');
+      await send(react('r1', 'w1', '👍', 5000));
+      await send({ from: customer, id: 'c1', timestamp: seconds(), type: 'revoke', revoke: { original_message_id: 'w1' } });
+      await send(react('r2', 'w1', '❤️'));
+      expect(await shown('w1')).toEqual([null, null]);
+    });
+
+    it('in older chats belong to their message too', async () => {
+      await connect();
+      await chunk(100, [thread(customer,
+        text('o1', customer, 'Old', 3 * DAY), react('o2', 'o1', '👍', 2 * DAY, { from: SHOP }), react('o3', 'gone', '👍', 2 * DAY),
+      )]);
+      expect(await shown('o1')).toEqual([null, '👍']);
+      const found = await chat(customer);
+      expect(found.messages.map((m) => m.waMessageId)).toEqual(['o1']);
+      expect((await row(found.whatsappNumberId)).phoneImport).toMatchObject({ skippedMessages: 0 });
+    });
+
+    it('stored before this was built say what they were', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      const { id: conversationId } = await chat(customer);
+      const metadata = react('r1', 'w1', '👍');
+      const old = await db.message.create({ data: { organizationId: orgId, conversationId, direction: 'INBOUND', type: 'SYSTEM', metadata } });
+      expect(chats.messageToDto(old).label).toBe('Reacted 👍');
+    });
+  });
+
+  describe('places, contact cards and buttons', () => {
+    const customer = '15550002001';
+    const send = (id: string, type: string, content: object) =>
+      on('messages', { messages: [{ from: customer, id, timestamp: seconds(), type, [type]: content }] });
+    const dto = async () => chats.messageToDto((await chat(customer)).messages[0]);
+
+    it('show what the customer sent, and a tapped button can be searched and waits for a reply', async () => {
+      await connect();
+      await send('b1', 'interactive', { type: 'button_reply', button_reply: { id: '1', title: 'Book a table' } });
+      expect(await dto()).toMatchObject({ type: 'TEXT', text: 'Book a table', label: null });
+      const found = await chats.list(owner, { page: 1, limit: 10, q: 'a table' } as ListConversationsQueryDto);
+      expect(found.data[0]).toMatchObject({ lastMessagePreview: 'Book a table', waitingSince: expect.any(Date) });
+    });
+
+    it('show a place', async () => {
+      await connect();
+      await send('l1', 'location', { latitude: 51.5, longitude: -0.12, name: 'Cafe', address: '1 High Street' });
+      expect(await dto()).toMatchObject({ location: { latitude: 51.5, longitude: -0.12, name: 'Cafe', address: '1 High Street' } });
+    });
+
+    it('show contact cards', async () => {
+      await connect();
+      await on('messages', {
+        messages: [{ from: customer, id: 'c1', timestamp: seconds(), type: 'contacts', contacts: [{ name: { formatted_name: 'Ann' }, phones: [{ phone: '+1 555 000 2001' }] }] }],
+      });
+      expect(await dto()).toMatchObject({ label: 'Contact card', contacts: [{ name: 'Ann', phones: ['+1 555 000 2001'] }] });
+    });
+
+    it('also show a button that was stored before its text was read', async () => {
+      await connect();
+      await inbound('w1', customer, 'Hello');
+      const { id: conversationId } = await chat(customer);
+      const metadata = { type: 'button', button: { text: 'Yes', payload: 'Y' } };
+      const old = await db.message.create({ data: { organizationId: orgId, conversationId, direction: 'INBOUND', type: 'SYSTEM', metadata } });
+      expect(chats.messageToDto(old)).toMatchObject({ text: 'Yes', label: null });
+    });
+  });
+
+  describe('a number added with typed-in Meta details', () => {
+    const typed = () => ({
+      wabaId: waba, phoneNumberId: phoneId, displayPhone: '+15550001000', displayName: 'Shop', accessToken: `typed-${waba}`,
+    });
+    beforeEach(() => {
+      onboard();
+      meta.tokens.set(`typed-${waba}`, waba);
+    });
+    const stored = () => db.whatsAppNumber.findFirstOrThrow({ where: { organizationId: orgId } });
+
+    it('is saved first, then asks Meta for its messages, and is connected once they come here', async () => {
+      const dto = await numbers.connectMeta(orgId, typed());
+      expect(dto.isConnected).toBe(true);
+      expect((await stored()).isConnected).toBe(true);
+      expect(meta.calls).toEqual([`GET /${waba}/phone_numbers`, `POST /${waba}/subscribed_apps`, `GET /${waba}/subscribed_apps`]);
+    });
+
+    it('does not count as connected when Meta refuses, until it agrees', async () => {
+      meta.broken = { path: 'subscribed_apps', status: 403, code: 200 };
+      const { id, isConnected } = await numbers.connectMeta(orgId, typed());
+      expect([isConnected, (await stored()).isConnected]).toEqual([false, false]);
+      expect(await numbers.receiveFromMeta(orgId, id)).toBe('META_REFUSED');
+      meta.broken = null;
+      expect(await numbers.receiveFromMeta(orgId, id)).toBeNull();
+      expect((await stored()).isConnected).toBe(true);
+    });
+
+    it('stays in the list, not connected, when Meta does not answer', async () => {
+      meta.broken = { path: 'subscribed_apps', status: 500 };
+      const { id } = await numbers.connectMeta(orgId, typed());
+      expect((await stored()).isConnected).toBe(false);
+      await expect(numbers.receiveFromMeta(orgId, id)).rejects.toThrow('Meta did not answer');
+    });
+
+    it("says so when the token belongs to somebody else's Meta app, which gets the messages", async () => {
+      meta.appId = '2';
+      const { id, isConnected } = await numbers.connectMeta(orgId, typed());
+      expect(isConnected).toBe(false);
+      expect(await numbers.receiveFromMeta(orgId, id)).toBe('OTHER_APP');
+    });
+
+    it('is connected by its first event when we cannot know it earlier', async () => {
+      env.META_APP_ID = '';
+      const config = { get: (key: keyof Env) => env[key] ?? '' } as never;
+      const none = {} as never;
+      const unsure = new WhatsAppNumbersService(
+        db as never, realtime as never, new CredentialsService({ get: () => '' } as never), files as never,
+        new WhatsAppService(config, new MetaCloudProvider(config), none, none),
+      );
+      const { id, isConnected } = await unsure.connectMeta(orgId, typed());
+      expect(isConnected).toBe(false);
+      expect(await unsure.receiveFromMeta(orgId, id)).toBe('UNCONFIRMED');
+      await inbound('w1', '15550002001', 'Hello');
+      expect((await stored()).isConnected).toBe(true);
+      expect(await unsure.receiveFromMeta(orgId, id)).toBeNull();
+    });
+
+    it('is refused when the same phone is here with a QR code, before Meta is asked for anything more', async () => {
+      const qr = { organizationId: orgId, provider: 'UNOFFICIAL' as const, displayName: 'Shop phone', displayPhone: '+1 555 000 1000', phoneNumberId: `s${++serial}`, accessToken: 't' };
+      const { id } = await db.whatsAppNumber.create({ data: qr });
+      await expect(numbers.connectMeta(orgId, typed())).rejects.toThrow('This phone is already in your numbers as “Shop phone”. Nothing was added.');
+      await db.whatsAppNumber.update({ where: { id }, data: { isConnected: false } });
+      await expect(numbers.connectMeta(orgId, typed())).rejects.toThrow('Choose Reconnect there to link it again.');
+      expect(meta.calls).toEqual([`GET /${waba}/phone_numbers`, `GET /${waba}/phone_numbers`]);
+      expect(await db.whatsAppNumber.count({ where: { organizationId: orgId } })).toBe(1);
+      // Another workspace only typed that phone in, which proves nothing.
+      expect((await numbers.connectMeta(await organization(), typed())).isConnected).toBe(true);
+    });
+
+    describe('whose number is deleted', () => {
+      const subscribed = () => meta.accounts.get(waba)!.subscribed;
+      const log = () => warn.mock.calls.map((c) => String(c[0]));
+      let warn: jest.SpyInstance;
+      beforeEach(() => (warn = jest.spyOn(Logger.prototype, 'warn')));
+      afterEach(() => warn.mockRestore());
+      const second = async (organizationId = orgId) => {
+        const other = { id: `9${++serial}`, display_phone_number: '+1 555-000-3000' };
+        onboard(other);
+        return numbers.connectMeta(organizationId, { ...typed(), phoneNumberId: other.id, displayPhone: other.display_phone_number });
+      };
+
+      it('no longer gets messages from Meta', async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        expect(subscribed()).toBe(true);
+        await deleteNumber(id);
+        expect(subscribed()).toBe(false);
+        expect(await db.whatsAppNumber.count({ where: { id } })).toBe(0);
+      });
+
+      it.each(['this', 'another'])('stays subscribed while a number of %s workspace is in the same account', async (whose) => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        const [organizationId, by] = whose === 'this' ? [orgId, owner] : await (async () => {
+          const other = await organization();
+          return [other, await person(other, Role.OWNER)] as const;
+        })();
+        const left = await second(organizationId);
+        // Also while the other one is not connected right now.
+        await db.whatsAppNumber.update({ where: { id: left.id }, data: { isConnected: false, metaLink: 'UNCONFIRMED' } });
+        await deleteNumber(id);
+        expect(subscribed()).toBe(true);
+        expect(meta.calls).not.toContain(`DELETE /${waba}/subscribed_apps`);
+        await deleteNumber(left.id, by);
+        expect(subscribed()).toBe(false);
+      });
+
+      it('and the last other one at the same moment, still ends it', async () => {
+        const [first, other] = [await numbers.connectMeta(orgId, typed()), await second()];
+        await Promise.all([deleteNumber(first.id), deleteNumber(other.id)]);
+        expect(subscribed()).toBe(false);
+      });
+
+      it.each(['GET /debug_token', 'DELETE'])('while another one is added (at %s), keeps the messages of that one', async (call) => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        let added: Promise<{ id: string; isConnected: boolean }> | undefined;
+        during(call === 'DELETE' ? `DELETE /${waba}/subscribed_apps` : call, () => (added = second()));
+        await deleteNumber(id);
+        expect(meta.calls).toContain(`DELETE /${waba}/subscribed_apps`);
+        const { isConnected, metaLink } = await row((await added!).id);
+        expect([isConnected, metaLink, subscribed()]).toEqual([true, 'RECEIVING', true]);
+      });
+
+      it.each(['POST', 'GET'])('while Meta is asked again for its messages (%s), ends them all the same', async (method) => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        during(`${method} /${waba}/subscribed_apps`, () => deleteNumber(id));
+        await expect(controller().reconnect(owner, id)).rejects.toThrow(NotFoundException);
+        expect(subscribed()).toBe(false);
+      });
+
+      it('while Meta is asked again and then stops answering, ends them all the same', async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        during(`GET /${waba}/subscribed_apps`, async () => {
+          await deleteNumber(id);
+          meta.accounts.get(waba)!.subscribed = true; // the request before this one came later
+          meta.cutOff = 'subscribed_apps';
+          setTimeout(() => (meta.cutOff = null), 0);
+        });
+        await expect(controller().reconnect(owner, id)).rejects.toThrow(NotFoundException);
+        expect(subscribed()).toBe(false);
+      });
+
+      it('while it is being added, ends them all the same', async () => {
+        during(`POST /${waba}/subscribed_apps`, async () => deleteNumber((await stored()).id));
+        await expect(controller().create(owner, typed())).rejects.toThrow(NotFoundException);
+        expect(subscribed()).toBe(false);
+      });
+
+      it('and its token was replaced while Meta was asked, says nothing about a deletion', async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        meta.tokens.set(`newer-${waba}`, waba);
+        during(`GET /${waba}/subscribed_apps`, () => numbers.update(orgId, id, { accessToken: `newer-${waba}` }));
+        await expect(controller().reconnect(owner, id)).resolves.toMatchObject({ connected: true });
+        expect(subscribed()).toBe(true);
+      });
+
+      it('with all others of the account asks Meta only once when it does not answer', async () => {
+        await numbers.connectMeta(orgId, typed());
+        await second();
+        const third = { id: `9${++serial}`, display_phone_number: '+1 555-000-5000' };
+        onboard(third);
+        await numbers.connectMeta(orgId, { ...typed(), phoneNumberId: third.id, displayPhone: third.display_phone_number });
+        meta.calls = [];
+        meta.broken = { path: 'subscribed_apps', status: 503 };
+        await orgs.delete(owner, 'password', '127.0.0.1');
+        expect(meta.calls).toEqual([`GET /${waba}/subscribed_apps`]);
+        expect(log().join('\n')).toContain(`Events of account ${waba} not stopped`);
+      });
+
+      it("never ends the subscription of another Meta app, also when ours is there too", async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        meta.appId = '2'; // the saved token was made for somebody else's app
+        await deleteNumber(id);
+        expect(subscribed()).toBe(true);
+
+        phoneId = `9${++serial}`;
+        onboard({ id: phoneId, display_phone_number: '+1 555-000-1000' });
+        meta.accounts.get(waba)!.otherApps = ['1'];
+        const again = await numbers.connectMeta(orgId, typed());
+        await deleteNumber(again.id);
+        expect(subscribed()).toBe(true);
+        expect(meta.calls).not.toContain(`DELETE /${waba}/subscribed_apps`);
+        expect(log().join()).toContain('debug_token refused');
+      });
+
+      it.each([[403, 200], [500, 1], [401, 190]])('is deleted all the same when Meta answers %d', async (status, code) => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        meta.broken = { path: 'subscribed_apps', status, code };
+        await deleteNumber(id);
+        expect(await db.whatsAppNumber.count({ where: { id } })).toBe(0);
+        expect(log().join('\n')).toMatch(new RegExp(`Events of account ${waba} not stopped`));
+        expect(log().join('\n')).not.toContain(typed().accessToken);
+      });
+
+      it('with the whole workspace ends it for every account, and only there', async () => {
+        await numbers.connectMeta(orgId, typed());
+        await second();
+        const mine = waba;
+        waba = `7${++serial}`;
+        phoneId = `9${++serial}`;
+        onboard({ id: phoneId, display_phone_number: '+1 555-000-4000' });
+        meta.tokens.set(`typed-${waba}`, waba);
+        await numbers.connectMeta(await organization(), { ...typed(), accessToken: `typed-${waba}` });
+        await orgs.delete(owner, 'password', '127.0.0.1');
+        expect(meta.accounts.get(mine)!.subscribed).toBe(false);
+        expect(subscribed()).toBe(true);
+        expect(await db.whatsAppNumber.count({ where: { organizationId: orgId } })).toBe(0);
+        expect(meta.calls.filter((c) => c === `DELETE /${mine}/subscribed_apps`)).toHaveLength(1);
+      });
+
+      it('with a workspace that also has a number next to the phone app in that account', async () => {
+        await connect();
+        await second();
+        meta.tokens.delete(typed().accessToken); // the access of the other number still works
+        await orgs.delete(owner, 'password', '127.0.0.1');
+        expect(subscribed()).toBe(false);
+      });
+
+      it('and Meta does not answer, does not keep the whole workspace', async () => {
+        await numbers.connectMeta(orgId, typed());
+        meta.broken = { path: 'subscribed_apps', status: 503 };
+        await orgs.delete(owner, 'password', '127.0.0.1');
+        expect(await db.organization.count({ where: { id: orgId } })).toBe(0);
+        expect(log().join('\n')).not.toContain(typed().accessToken);
+      });
+    });
+
+    describe('whose access token runs out', () => {
+      const customer = '15550002001';
+      const send = async () => messages.send(owner, (await chat(customer)).id, { text: 'Hi' });
+      const link = async () => {
+        const { isConnected, metaLink } = await stored();
+        return [isConnected, metaLink];
+      };
+
+      it('is not connected until there is a new one, and keeps its chats', async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        await inbound('w1', customer, 'Hello');
+        meta.broken = { path: '/messages', status: 401, code: 190 };
+        expect(await send()).toMatchObject({ status: 'FAILED', canRetry: true, errorMessage: expect.stringContaining('no longer accepts the access token') });
+        expect(await link()).toEqual([false, 'TOKEN_REFUSED']);
+        expect(realtime.emitNumberUpdated).toHaveBeenCalledWith(orgId, id);
+        // Customers still get through. That says nothing about the token.
+        await inbound('w2', customer, 'Anybody?');
+        expect(await link()).toEqual([false, 'TOKEN_REFUSED']);
+        await expect(send()).rejects.toThrow('is not connected');
+
+        meta.broken = { path: 'subscribed_apps', status: 401, code: 190 };
+        expect(await numbers.receiveFromMeta(orgId, id)).toBe('TOKEN_REFUSED');
+        meta.broken = null;
+        meta.tokens.set('fresh', waba);
+        await numbers.update(orgId, id, { accessToken: 'fresh' });
+        expect(await numbers.receiveFromMeta(orgId, id)).toBeNull();
+        expect(await link()).toEqual([true, 'RECEIVING']);
+        expect(await send()).toMatchObject({ status: 'SENT' });
+        expect((await texts(customer)).slice(0, 3)).toEqual(['Hello', 'Hi', 'Anybody?']);
+      });
+
+      it.each([[429, 4], [400, 80007], [500, 190], [403, 10], [400, 100], [400, 131047]])(
+        'stays connected after any other answer (%d, code %d)', async (status, code) => {
+          await numbers.connectMeta(orgId, typed());
+          await inbound('w1', customer, 'Hello');
+          meta.broken = { path: '/messages', status, code };
+          expect(await send()).toMatchObject({ status: 'FAILED' });
+          expect(await link()).toEqual([true, 'RECEIVING']);
+        });
+
+      it('is not judged by a late answer about the old token', async () => {
+        const { id } = await numbers.connectMeta(orgId, typed());
+        const before = await stored();
+        meta.tokens.set('fresh', waba);
+        await numbers.update(orgId, id, { accessToken: 'fresh' });
+        await numbers.receiveFromMeta(orgId, id);
+        await numbers.tokenRefused(before);
+        expect(await link()).toEqual([true, 'RECEIVING']);
+      });
+
+      it('is left alone when it is connected in another way', async () => {
+        const { id } = await connect();
+        expect(await numbers.tokenRefused(await row(id))).toBe(false);
+        expect(await row(id)).toMatchObject({ isConnected: true, metaLink: null });
+      });
+    });
+
+    describe('before we kept whether its messages come here', () => {
+      const old = async (subscribed: boolean) => {
+        meta.accounts.get(waba)!.subscribed = subscribed;
+        const { id } = await db.whatsAppNumber.create({ data: { ...typed(), organizationId: orgId } });
+        return id;
+      };
+      const check = () => new MetaLinkCheckService(db as never, numbers).run(0);
+      const state = async (id: string) => {
+        const { isConnected, metaLink } = await row(id);
+        return [isConnected, metaLink];
+      };
+
+      it('is looked at once, and says so when nothing comes', async () => {
+        const id = await old(false);
+        expect(await check()).toBe(true);
+        expect(await state(id)).toEqual([false, 'NOT_SUBSCRIBED']);
+        expect(meta.calls).toEqual([`GET /${waba}/subscribed_apps`]); // only looks
+        await check();
+        expect(meta.calls).toHaveLength(1);
+        expect(await numbers.receiveFromMeta(orgId, id)).toBeNull(); // Reconnect
+        expect(await state(id)).toEqual([true, 'RECEIVING']);
+      });
+
+      it('stays connected when its messages come, or when nobody can say', async () => {
+        const id = await old(true);
+        meta.broken = { path: 'subscribed_apps', status: 403, code: 10 };
+        expect(await check()).toBe(true);
+        expect(await state(id)).toEqual([true, null]);
+        meta.broken = null;
+        await Promise.all([check(), check()]); // two servers
+        expect(await state(id)).toEqual([true, 'RECEIVING']);
+      });
+
+      it('waits for another time as soon as Meta limits us', async () => {
+        const id = await old(false);
+        await db.whatsAppNumber.create({ data: { ...typed(), phoneNumberId: `9${++serial}`, organizationId: orgId } });
+        meta.broken = { path: 'subscribed_apps', status: 400, code: 80007 };
+        expect(await check()).toBe(false);
+        expect(meta.calls).toHaveLength(1);
+        expect(await state(id)).toEqual([true, null]);
+        meta.broken = { path: 'subscribed_apps', status: 401, code: 190 };
+        expect(await check()).toBe(true);
+        expect(await state(id)).toEqual([false, 'TOKEN_REFUSED']);
+      });
+
+      it('does not wait for an account that never answers, and looks at that one again later', async () => {
+        const id = await old(false);
+        const failing = waba;
+        waba = `7${++serial}`;
+        phoneId = `9${++serial}`;
+        onboard();
+        meta.tokens.set(`typed-${waba}`, waba);
+        const next = await old(false);
+        meta.broken = { path: `${failing}/subscribed_apps`, status: 500 };
+        expect(await check()).toBe(false);
+        expect([await state(id), await state(next)]).toEqual([[true, null], [false, 'NOT_SUBSCRIBED']]);
+        meta.broken = null;
+        meta.calls = [];
+        expect(await check()).toBe(true);
+        expect(meta.calls).toEqual([`GET /${failing}/subscribed_apps`]);
+        expect(await state(id)).toEqual([false, 'NOT_SUBSCRIBED']);
+      });
+
+      it('needs no question to Meta once a message came', async () => {
+        const id = await old(true);
+        await inbound('w1', '15550002001', 'Hello');
+        expect(await state(id)).toEqual([true, 'RECEIVING']);
+        await check();
+        expect(meta.calls).toEqual([]);
+      });
+
+      it('leaves the other kinds of numbers alone', async () => {
+        await connect();
+        meta.calls = [];
+        await check();
+        expect(meta.calls).toEqual([]);
+      });
+    });
+
+    it('gets in only once when somebody adds the same phone with a QR code at the same moment', async () => {
+      const gone: string[] = [];
+      const gateway = jest.spyOn(UnofficialOnboardingService.prototype as never, 'logoutSession' as never)
+        .mockImplementation((async (id: string) => void gone.push(id)) as never);
+      const session = jest.spyOn(UnofficialOnboardingService.prototype as never, 'createSession' as never)
+        .mockImplementation((async () => `s${++serial}`) as never);
+      const config = { get: (key: string) => (key === 'UNOFFICIAL_ENABLED' ? true : 'x') } as never;
+      const qr = new UnofficialOnboardingService(config, numbers, {} as never);
+      for (let i = 0; i < 15; i++) {
+        await db.whatsAppNumber.deleteMany();
+        gone.length = 0;
+        const results = await Promise.allSettled([
+          numbers.connectMeta(orgId, typed()),
+          qr.connect({ organizationId: orgId, displayName: 'Phone', displayPhone: '+15550001000' }),
+        ]);
+        expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+        const [added] = await db.whatsAppNumber.findMany();
+        expect(await db.whatsAppNumber.count()).toBe(1);
+        if (added.provider === 'UNOFFICIAL') expect(gone).toEqual([]);
+      }
+      gateway.mockRestore();
+      session.mockRestore();
+    });
+
+    it("cannot be asked for by another workspace, or for a number that is connected in another way", async () => {
+      const { id } = await numbers.connectMeta(orgId, typed());
+      await expect(numbers.receiveFromMeta(await organization(), id)).rejects.toThrow('not found');
+      await db.whatsAppNumber.update({ where: { id }, data: { onPhoneApp: true } });
+      await expect(numbers.receiveFromMeta(orgId, id)).rejects.toThrow('another way');
     });
   });
 
@@ -1086,7 +1774,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       env.COEXISTENCE_ENABLED = false;
       await withQueue(async (inbox) => {
         const add = (phoneNumberId: string) =>
-          numbers.create(orgId, { phoneNumberId, wabaId: waba, displayPhone: `+${phoneNumberId}`, displayName: 'N', accessToken: 't' });
+          numbers.create(orgId, { phoneNumberId, wabaId: waba, displayPhone: `+1555${++serial}`, displayName: 'N', accessToken: 't' });
         await add('known');
         const change = (phone_number_id: string, id: string, body: string) => ({
           field: 'messages', value: { metadata: { phone_number_id }, messages: [text(id, customer, body)] },

@@ -27,7 +27,9 @@ describe('refusedSend', () => {
   });
 
   it('still takes a 401 without a code as an expired connection', () => {
-    expect(refusedSend('Meta', 401, 'bad token')).toMatchObject({ code: 190 });
+    // Not Meta's own answer, so it gets the sentence but not the code.
+    const unclear = refusedSend('Meta', 401, 'bad token');
+    expect([unclear.reason, unclear.code]).toEqual([expect.stringContaining('expired'), undefined]);
   });
 
   it('describes other refused requests in the same way', () => {

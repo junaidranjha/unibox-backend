@@ -88,6 +88,14 @@ export class WhatsAppService {
     return this.meta.subscribe(wabaId, accessToken);
   }
 
+  isSubscribedAtMeta(wabaId: string, accessToken: string): Promise<boolean | null> {
+    return this.meta.isSubscribed(wabaId, accessToken);
+  }
+
+  isOwnMetaToken(accessToken: string): Promise<boolean> {
+    return this.meta.isOwnToken(accessToken);
+  }
+
   unsubscribeFromMeta(wabaId: string, accessToken: string): Promise<void> {
     return this.meta.unsubscribe(wabaId, accessToken);
   }

@@ -60,6 +60,9 @@ export class MetaRefusedError extends Error {
   }
 }
 
+/** Meta wants fewer requests for a while, so asking about other numbers does not help either. */
+export class MetaLimitedError extends ServiceUnavailableException {}
+
 @Injectable()
 export class MetaCloudProvider implements IWhatsAppProvider {
   readonly name = 'META' as const;
@@ -155,6 +158,31 @@ export class MetaCloudProvider implements IWhatsAppProvider {
     await this.graph('POST', `${wabaId}/subscribed_apps`, { accessToken });
   }
 
+  /**
+   * Whether our own Meta app gets this account's events. A token subscribes the app it was made for, which
+   * can be another one, and then nothing ever arrives here. Null when we cannot know: without our own app's
+   * id, or in stub mode.
+   */
+  async isSubscribed(wabaId: string, accessToken: string): Promise<boolean | null> {
+    if (this.stubMode || !this.appId) return null;
+    const { data } = await this.graph<{ data?: Array<{ whatsapp_business_api_data?: { id?: string } }> }>(
+      'GET', `${wabaId}/subscribed_apps`, { accessToken },
+    );
+    if (!Array.isArray(data)) throw new ServiceUnavailableException(NO_ANSWER);
+    return data.some((app) => String(app?.whatsapp_business_api_data?.id) === this.appId);
+  }
+
+  /**
+   * Whether a token was made for our own Meta app. Only then may we unsubscribe with it: otherwise the
+   * customer's other system would stop getting its messages. Meta refuses to describe tokens of other apps.
+   * https://developers.facebook.com/docs/graph-api/reference/debug_token
+   */
+  async isOwnToken(accessToken: string): Promise<boolean> {
+    const query = { input_token: accessToken, access_token: `${this.appId}|${this.appSecret}` };
+    const { data } = await this.graph<{ data?: { app_id?: string | number } }>('GET', 'debug_token', { query });
+    return !!this.appId && String(data?.app_id) === this.appId;
+  }
+
   /** Meta stops sending us events of this account at once. Its numbers keep working on the phone. */
   async unsubscribe(wabaId: string, accessToken: string): Promise<void> {
     await this.graph('DELETE', `${wabaId}/subscribed_apps`, { accessToken });
@@ -217,8 +245,8 @@ export class MetaCloudProvider implements IWhatsAppProvider {
     const refused = new MetaRefusedError(what, res.status, answer?.error);
     const { code } = refused;
     this.logger.warn(res.ok ? `${what} got only part of an answer` : refused.message);
-    const isBusy = res.status === 429 || res.status >= 500 || (code !== undefined && RATE_LIMITS.has(code));
-    if (res.ok || isBusy) throw new ServiceUnavailableException(NO_ANSWER);
+    if (res.status === 429 || (code !== undefined && RATE_LIMITS.has(code))) throw new MetaLimitedError(NO_ANSWER);
+    if (res.ok || res.status >= 500) throw new ServiceUnavailableException(NO_ANSWER);
     throw refused;
   }
 

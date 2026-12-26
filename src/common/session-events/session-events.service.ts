@@ -5,6 +5,8 @@ export interface SessionRevocation {
   userId: string;
   /** When set, only sessions in this organization end. When absent, all of the user's sessions end. */
   organizationId?: string;
+  /** The organization itself is gone, which its members should hear before their session ends. */
+  workspaceDeleted?: boolean;
 }
 
 /**

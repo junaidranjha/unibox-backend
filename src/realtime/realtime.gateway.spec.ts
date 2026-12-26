@@ -252,6 +252,15 @@ describe('RealtimeGateway', () => {
       sessionEvents.revoke({ userId: 'staff', organizationId: 'org1' });
       sessionEvents.revoke({ userId: 'staff' });
       expect(disconnected).toEqual(['member:org1:staff', 'user:staff']);
+      expect(sent).toEqual([]);
+    });
+
+    it('says why, before the connection closes, when the workspace was deleted', () => {
+      let sentBefore = -1;
+      disconnected.push = () => (sentBefore = sent.length);
+      sessionEvents.revoke({ userId: 'staff', organizationId: 'org1', workspaceDeleted: true });
+      expect(sent).toEqual([{ rooms: 'member:org1:staff', event: 'workspace.deleted', payload: {} }]);
+      expect(sentBefore).toBe(1);
     });
   });
 });

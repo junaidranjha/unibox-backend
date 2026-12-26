@@ -32,13 +32,18 @@ describe('WhatsAppNumbersService changes', () => {
   const row = { id: 'n1', organizationId: 'org1', assignments: [{ userId: 'u1' }] };
   const setup = () => {
     const prisma = {
+      $queryRaw: jest.fn(),
+      $transaction: jest.fn(),
       whatsAppNumber: {
         findUnique: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
         groupBy: jest.fn().mockResolvedValue([]),
         create: jest.fn(({ data }) => Promise.resolve({ ...row, ...data })),
         update: jest.fn(({ data }) => Promise.resolve({ ...row, ...data })),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
     };
+    prisma.$transaction.mockImplementation((run: (tx: unknown) => unknown) => run(prisma));
     const realtime = { emitNumberUpdated: jest.fn() };
     const credentials = { encrypt: (token: string) => `sealed(${token})` };
     const whatsapp = { findMetaPhone: jest.fn() };
@@ -71,8 +76,12 @@ describe('WhatsAppNumbersService changes', () => {
   });
 
   it('keeps the phone number Meta reports, not the one typed in', async () => {
-    const { service, whatsapp } = setup();
+    const { service, prisma, whatsapp } = setup();
     whatsapp.findMetaPhone.mockResolvedValue({ id: 'p', displayPhone: '+44 20 7946 0000' });
+    prisma.whatsAppNumber.create.mockImplementation(({ data }) => {
+      prisma.whatsAppNumber.findUnique.mockResolvedValue({ ...row, ...data });
+      return Promise.resolve({ ...row, ...data });
+    });
     expect((await service.connectMeta('org1', typed)).displayPhone).toBe('+44 20 7946 0000');
   });
 

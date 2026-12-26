@@ -18,7 +18,9 @@ export class RolesGuard implements CanActivate {
     const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
     if (!req.user) throw new ForbiddenException('Not authenticated');
     if (!required.includes(req.user.role)) {
-      throw new ForbiddenException(`Role ${req.user.role} not permitted`);
+      throw new ForbiddenException(
+        required.includes(Role.ADMIN) ? 'Only owners and admins can do this.' : 'Only the owner can do this.',
+      );
     }
     return true;
   }

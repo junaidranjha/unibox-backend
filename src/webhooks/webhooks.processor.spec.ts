@@ -55,6 +55,7 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     credentials as never,
     mediaQueue as never,
     phoneApp as never,
+    { confirmReceiving: jest.fn() } as never,
     inbox as never,
   );
   const run = (data: object, attemptsMade = 0) =>
@@ -364,6 +365,12 @@ describe('WebhookProcessor', () => {
       prisma.message.findFirst.mockResolvedValue({ id: 'm2', sentByUserId: null });
       await run(gatewayJob('message.sent', { ...sent, type: 'image', media: { data: 'YQ==' } }), 1);
       expect(conversations.attachMedia).toHaveBeenCalledWith('m2', 'media/c1/file');
+    });
+
+    it('leave out reactions, which are not messages', async () => {
+      const { run, conversations } = setup('UNOFFICIAL');
+      await run(gatewayJob('message.received', { ...inbound, type: 'reaction', body: '👍' }));
+      expect(conversations.recordInboundMessage).not.toHaveBeenCalled();
     });
 
     it('are ignored in groups', async () => {

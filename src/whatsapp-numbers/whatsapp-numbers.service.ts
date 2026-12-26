@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   Logger,
@@ -7,6 +8,7 @@ import {
 } from '@nestjs/common';
 import {
   ImportState,
+  MetaLink,
   NumberColor,
   Prisma,
   WhatsAppProvider,
@@ -21,10 +23,14 @@ import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
+import { forgetClosedAccounts } from 'src/users/close-account';
+import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
+import { TOKEN_REFUSED } from 'src/whatsapp/send-error';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type {
   AssignUsersDto,
   CreateWhatsAppNumberDto,
+  MetaProblem,
   UpdateWhatsAppNumberDto,
   WhatsAppNumberDto,
 } from './dto/whatsapp-number.dto';
@@ -38,6 +44,7 @@ export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId
   isConnected?: boolean; // UNOFFICIAL numbers are not connected until the session reaches ready
   /** Used next to the WhatsApp Business app. */
   onPhoneApp?: boolean;
+  metaLink?: MetaLink;
 }
 
 const NUMBER_INCLUDE = {
@@ -119,11 +126,121 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
 
   /**
    * Connect a Meta number from details an admin typed in. IDs are not secret, so Meta must first
-   * confirm that the token may use the number.
+   * confirm that the token may use the number. It is saved before Meta may send its messages, so that none
+   * comes for a number we do not know, and counts as connected only once we know that they arrive here.
+   * Throws NumberDeletedError as receiveFromMeta does.
    */
   async connectMeta(organizationId: string, dto: CreateWhatsAppNumberDto): Promise<WhatsAppNumberDto> {
     const phone = await this.whatsapp.findMetaPhone(dto.wabaId, dto.phoneNumberId, dto.accessToken);
-    return this.create(organizationId, { ...dto, displayPhone: phone?.displayPhone ?? dto.displayPhone });
+    const displayPhone = phone?.displayPhone ?? dto.displayPhone;
+    await this.assertPhoneIsNew(organizationId, displayPhone);
+    if (!phone) return this.create(organizationId, { ...dto, displayPhone }); // nothing is real in stub mode
+    const link = { isConnected: false, metaLink: MetaLink.NOT_SUBSCRIBED };
+    const number = await this.create(organizationId, { ...dto, displayPhone, ...link });
+    try {
+      const problem = await this.receiveFromMeta(organizationId, number.id);
+      return { ...number, isConnected: !problem, metaLink: problem ?? MetaLink.RECEIVING };
+    } catch (err) {
+      if (err instanceof NotFoundException) throw err;
+      // Saved, and shown as not connected, so people can try this step again.
+      this.logger.warn(`Meta did not say whether number ${number.id} gets messages: ${(err as Error).message}`);
+      return number;
+    }
+  }
+
+  /**
+   * Ask Meta to send us the messages of a number that was added with typed-in details. Returns what is in
+   * the way, or null when they arrive. Throws when Meta does not answer, and NumberDeletedError when the
+   * number was deleted in the meantime. Safe to repeat.
+   */
+  async receiveFromMeta(organizationId: string, id: string): Promise<MetaProblem | null> {
+    const number = await this.getOrThrow(organizationId, id);
+    if (!isTypedIn(number) || !number.wabaId) {
+      throw new BadRequestException('This number is connected in another way');
+    }
+    const token = this.credentials.decrypt(number.accessToken);
+    let link: MetaLink;
+    try {
+      await this.whatsapp.subscribeToMeta(number.wabaId, token);
+      const isOurs = await this.whatsapp.isSubscribedAtMeta(number.wabaId, token);
+      if (isOurs === null) {
+        // A message may have proved it already, also just now.
+        const { isConnected } = await this.getOrThrow(organizationId, id);
+        link = isConnected ? MetaLink.RECEIVING : MetaLink.UNCONFIRMED;
+      } else link = isOurs ? MetaLink.RECEIVING : MetaLink.OTHER_APP;
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) {
+        await this.assertNotDeleted(number);
+        throw err;
+      }
+      link = err.code === TOKEN_REFUSED ? MetaLink.TOKEN_REFUSED : MetaLink.META_REFUSED;
+    }
+    if (!(await this.setMetaLink(number, link))) await this.assertNotDeleted(number);
+    return link === MetaLink.RECEIVING ? null : (link as MetaProblem);
+  }
+
+  private async assertNotDeleted(number: WhatsAppNumber): Promise<void> {
+    if ((await this.prisma.whatsAppNumber.count({ where: { id: number.id } })) === 0) throw new NumberDeletedError(number);
+  }
+
+  /**
+   * An event from Meta, signed for our app, proves that messages of this number arrive here. It says
+   * nothing about the access token: they also arrive when that no longer works.
+   */
+  async confirmReceiving(number: WhatsAppNumber): Promise<void> {
+    if (!isTypedIn(number)) return;
+    if (number.metaLink === MetaLink.RECEIVING || number.metaLink === MetaLink.TOKEN_REFUSED) return;
+    await this.setMetaLink(number, MetaLink.RECEIVING, { metaLink: number.metaLink });
+  }
+
+  /**
+   * Meta answered a request for this number with TOKEN_REFUSED. A new token helps for numbers added with
+   * Meta details, so those now offer "Reconnect". Returns whether this is such a number.
+   */
+  async tokenRefused(number: WhatsAppNumber): Promise<boolean> {
+    if (!isTypedIn(number)) return false;
+    if (await this.setMetaLink(number, MetaLink.TOKEN_REFUSED)) {
+      this.logger.warn(`Meta no longer accepts the access token of number ${number.id}`);
+    }
+    return true;
+  }
+
+  /**
+   * For a number from before we kept its MetaLink: look whether Meta sends us its messages, and change
+   * nothing there. Throws when Meta does not answer.
+   */
+  async checkMetaLink(number: WhatsAppNumber): Promise<void> {
+    if (!isTypedIn(number) || !number.wabaId) return;
+    let link: MetaLink;
+    try {
+      const isOurs = await this.whatsapp.isSubscribedAtMeta(number.wabaId, this.credentials.decrypt(number.accessToken));
+      if (isOurs === null) return;
+      link = isOurs ? MetaLink.RECEIVING : MetaLink.NOT_SUBSCRIBED;
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) throw err;
+      // Any other refusal does not say that something is wrong with the number, and people may be using it.
+      if (err.code !== TOKEN_REFUSED) return;
+      link = MetaLink.TOKEN_REFUSED;
+    }
+    await this.setMetaLink(number, link, { metaLink: null });
+  }
+
+  /**
+   * The only place that changes a MetaLink. `number` is as it was when Meta was asked: a token that was
+   * replaced since then is not judged by an answer about the old one.
+   */
+  private async setMetaLink(
+    { id, organizationId, accessToken }: WhatsAppNumber,
+    metaLink: MetaLink,
+    only: Pick<Prisma.WhatsAppNumberWhereInput, 'metaLink'> = {},
+  ): Promise<boolean> {
+    const isConnected = metaLink === MetaLink.RECEIVING;
+    const { count } = await this.prisma.whatsAppNumber.updateMany({
+      where: { id, organizationId, accessToken, ...only },
+      data: { metaLink, isConnected },
+    });
+    if (count > 0) this.realtime.emitNumberUpdated(organizationId, id);
+    return count > 0;
   }
 
   async assertNotConnected(phoneNumberId: string): Promise<void> {
@@ -131,22 +248,31 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     if (exists) throw alreadyConnected();
   }
 
-  /** Saves a number. The caller must first prove that this workspace may use it. */
+  /**
+   * Saves a number. The caller must first prove that this workspace may use it. A workspace adds its
+   * numbers one after another, so that one phone cannot get in twice, for example with a QR code and with
+   * Meta details at the same moment.
+   */
   async create(organizationId: string, dto: CreateNumberInput): Promise<WhatsAppNumberDto> {
     await this.assertNotConnected(dto.phoneNumberId);
 
     const { provider, externalId, accessToken, ...rest } = dto;
-    const number = await this.prisma.whatsAppNumber
-      .create({
-        data: {
-          organizationId,
-          provider: provider ?? WhatsAppProvider.META,
-          externalId,
-          accessToken: this.credentials.encrypt(accessToken),
-          color: await this.leastUsedColor(organizationId),
-          ...rest,
-        },
-        include: NUMBER_INCLUDE,
+    const number = await this.prisma
+      .$transaction(async (tx) => {
+        // Not a full lock: new chats and messages of the workspace need not wait.
+        await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${organizationId} FOR NO KEY UPDATE`;
+        await this.assertPhoneIsNew(organizationId, dto.displayPhone, tx);
+        return tx.whatsAppNumber.create({
+          data: {
+            organizationId,
+            provider: provider ?? WhatsAppProvider.META,
+            externalId,
+            accessToken: this.credentials.encrypt(accessToken),
+            color: await this.leastUsedColor(organizationId, tx),
+            ...rest,
+          },
+          include: NUMBER_INCLUDE,
+        });
       })
       .catch((err: unknown) => {
         // Two people connected it at the same moment.
@@ -217,22 +343,28 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   }
 
   /** One phone twice would split its chats over two numbers. */
-  async assertPhoneIsNew(organizationId: string, displayPhone: string): Promise<void> {
+  async assertPhoneIsNew(
+    organizationId: string,
+    displayPhone: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<void> {
     const digits = displayPhone.replace(/\D/g, '');
-    const numbers = await this.prisma.whatsAppNumber.findMany({
+    const numbers = await db.whatsAppNumber.findMany({
       where: { organizationId },
-      select: { displayName: true, displayPhone: true },
+      select: { displayName: true, displayPhone: true, provider: true, isConnected: true },
     });
     const same = numbers.find((n) => n.displayPhone.replace(/\D/g, '') === digits);
     if (same) {
+      const canReconnect = same.provider === WhatsAppProvider.UNOFFICIAL && !same.isConnected;
       throw new ConflictException(
-        `This phone is already in your numbers as "${same.displayName}". Use Reconnect there.`,
+        `This phone is already in your numbers as “${same.displayName}”. ` +
+          (canReconnect ? 'Choose Reconnect there to link it again.' : 'Nothing was added.'),
       );
     }
   }
 
-  private async leastUsedColor(organizationId: string): Promise<NumberColor> {
-    const used = await this.prisma.whatsAppNumber.groupBy({
+  private async leastUsedColor(organizationId: string, db: Prisma.TransactionClient): Promise<NumberColor> {
+    const used = await db.whatsAppNumber.groupBy({
       by: ['color'],
       where: { organizationId },
       _count: { _all: true },
@@ -312,6 +444,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
         await this.files.markChats(tx, Prisma.sql`"whatsappNumberId" = ${id}`);
         await tx.whatsAppNumber.delete({ where: { id, organizationId } });
         await deleteContactsWithoutChats(tx, organizationId);
+        await forgetClosedAccounts(tx);
       }, DELETE_TX),
     );
     await this.files.start();
@@ -388,6 +521,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       color: n.color,
       isActive: n.isActive,
       isConnected: n.isConnected,
+      metaLink: n.metaLink,
       phoneApp: n.onPhoneApp
         ? {
             unlinkReason: n.unlinkReason,
@@ -405,6 +539,20 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     };
   }
 }
+
+/**
+ * The number was deleted while Meta was asked for its messages, so Meta may send them from now on. Whoever
+ * asked has to end that with PhoneAppService.stopAfterDelete.
+ */
+export class NumberDeletedError extends NotFoundException {
+  constructor(readonly number: WhatsAppNumber) {
+    super('WhatsApp number not found');
+  }
+}
+
+/** Added with IDs and a token from Meta. Those from Meta's own signup window look the same to us. */
+export const isTypedIn = (n: Pick<WhatsAppNumber, 'provider' | 'onPhoneApp'>): boolean =>
+  n.provider === WhatsAppProvider.META && !n.onPhoneApp;
 
 const alreadyConnected = (): ConflictException =>
   new ConflictException(`This number is already connected to ${APP_NAME}`);

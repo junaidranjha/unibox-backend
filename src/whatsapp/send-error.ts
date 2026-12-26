@@ -23,6 +23,10 @@ const UNREACHABLE = 'WhatsApp could not be reached.';
 
 /** The Cloud API's code for a customer who has not written in the last 24 hours. */
 const REPLY_WINDOW_CLOSED = 131047;
+/** Meta's code for an access token that is wrong, has run out or was withdrawn. */
+export const TOKEN_REFUSED = 190;
+/** For numbers added with Meta details, where a new token helps. The frontend adds who can reconnect it. */
+export const NEEDS_NEW_TOKEN = 'Meta no longer accepts the access token of this number.';
 /** For numbers next to the WhatsApp Business app. The frontend puts "Not sent." before it. */
 export const ANSWER_ON_PHONE =
   'WhatsApp lets you reply here only within 24 hours after the customer writes to this connected number. Answer on the phone that uses this number.';
@@ -48,7 +52,7 @@ const CLOUD_REASONS: Record<number, { reason: string; canRetry: boolean }> = {
   },
   131031: { reason: 'WhatsApp has locked this business account.', canRetry: true },
   368: { reason: 'WhatsApp has temporarily restricted this number.', canRetry: true },
-  190: { reason: 'The connection to this number has expired. An admin needs to renew it.', canRetry: true },
+  [TOKEN_REFUSED]: { reason: 'The connection to this number has expired. An admin needs to renew it.', canRetry: true },
 };
 /** Meta sends some of these with status 400. */
 export const RATE_LIMITS = new Set([4, 80007, 130429, 131048, 131056]);
@@ -100,9 +104,10 @@ export function refusedSend(provider: string, status: number, body: string): Wha
   const log = `${provider} send failed: ${refusal.log}`;
   if (status >= 500 || status === 408) return new WhatsAppSendError(log, OUTCOME_UNKNOWN, false);
   if (status === 429) return new WhatsAppSendError(log, TOO_FAST, true);
-  const code = refusal.code ?? (status === 401 || status === 403 ? 190 : undefined);
-  const { reason, canRetry } = explainCloudError(code);
-  return new WhatsAppSendError(log, reason, canRetry, code);
+  // Without a code it is most likely the token too. That is enough for a sentence, but not to act on.
+  const likely = refusal.code ?? (status === 401 || status === 403 ? TOKEN_REFUSED : undefined);
+  const { reason, canRetry } = explainCloudError(likely);
+  return new WhatsAppSendError(log, reason, canRetry, refusal.code);
 }
 
 /** Errors that happen before a request leaves this machine, so nothing was sent. */

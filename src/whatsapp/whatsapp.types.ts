@@ -48,6 +48,8 @@ export interface MetaMessage extends MetaMessageContent {
   errors?: Array<{ code: number }>;
   /** A notice about the customer: `user_changed_number` or `user_changed_user_id`. */
   system?: { type?: string };
+  /** Without an emoji the reaction was taken back. */
+  reaction?: { message_id?: string; emoji?: string };
   revoke?: { original_message_id?: string };
   edit?: { original_message_id?: string; message?: MetaMessageContent & { type: string } };
   /** Imported messages only. Meta's pages disagree on upper or lower case. */
@@ -77,6 +79,16 @@ export interface MetaMessageContent {
   audio?: { id: string; mime_type: string; voice?: boolean };
   document?: { id: string; mime_type: string; filename?: string; caption?: string };
   location?: { latitude: number; longitude: number; name?: string; address?: string };
+  /** Without a name when somebody shares their own number. */
+  contacts?: Array<{
+    name?: { formatted_name?: string };
+    phones?: Array<{ phone?: string; wa_id?: string }>;
+    vcard?: string;
+    origin?: string;
+  }>;
+  /** Buttons of a template. */
+  button?: { text?: string; payload?: string };
+  interactive?: { type?: string; button_reply?: { title?: string }; list_reply?: { title?: string; description?: string } };
 }
 
 export interface MetaMessageStatus {

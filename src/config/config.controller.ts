@@ -13,6 +13,10 @@ export interface PublicConfigDto {
     metaAppId: string;
     graphApiVersion: string;
   };
+  /** Adding a number with IDs and a token from Meta. */
+  metaDetails: {
+    enabled: boolean;
+  };
   /** Numbers that stay in the WhatsApp Business app on the phone. */
   coexistence: {
     enabled: boolean;
@@ -45,6 +49,7 @@ export class ConfigController {
         metaAppId: this.config.get('META_APP_ID', { infer: true }),
         graphApiVersion: version,
       },
+      metaDetails: { enabled: this.config.get('META_DETAILS_ENABLED', { infer: true }) },
       coexistence: { enabled: coexistenceWorks(this.config) },
       threeSixtyDialog: {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),

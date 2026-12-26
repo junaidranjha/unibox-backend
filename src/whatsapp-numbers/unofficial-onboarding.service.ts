@@ -132,17 +132,23 @@ export class UnofficialOnboardingService {
     const sessionId = await this.createSession();
 
     // phoneNumberId == gateway session id: one key for send routing and inbound webhook lookup.
-    return this.numbers.create(params.organizationId, {
-      provider: WhatsAppProvider.UNOFFICIAL,
-      externalId: sessionId,
-      phoneNumberId: sessionId,
-      wabaId: null,
-      displayPhone: params.displayPhone,
-      displayName: params.displayName,
-      accessToken: this.stubMode ? 'stub' : apiKey,
-      engine: params.engine ?? null,
-      isConnected: false,
-    });
+    try {
+      return await this.numbers.create(params.organizationId, {
+        provider: WhatsAppProvider.UNOFFICIAL,
+        externalId: sessionId,
+        phoneNumberId: sessionId,
+        wabaId: null,
+        displayPhone: params.displayPhone,
+        displayName: params.displayName,
+        accessToken: this.stubMode ? 'stub' : apiKey,
+        engine: params.engine ?? null,
+        isConnected: false,
+      });
+    } catch (err) {
+      // For example, somebody added the same phone at this moment. Nobody would use the session.
+      if (!this.stubMode) await this.logoutSession(sessionId);
+      throw err;
+    }
   }
 
   /** Create and start a gateway session, and tell the gateway where to send its events. */

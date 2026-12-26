@@ -50,6 +50,7 @@ describe('ConversationsService', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       deletedMessageId: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyReaction: { findMany: jest.fn().mockResolvedValue([]) },
       noteMention: { updateMany: jest.fn() },
       numberAssignment: { findFirst: jest.fn().mockResolvedValue(null) },
     };

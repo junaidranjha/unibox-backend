@@ -81,6 +81,14 @@ const envFields = z.object({
   META_APP_SECRET: z.string().optional().default(''),
   META_WEBHOOK_VERIFY_TOKEN: z.string().min(1),
 
+  // Whether numbers can be added with IDs and a token from Meta. That only works for businesses that Meta
+  // gave access to our app. Numbers added this way keep working when it is switched off, and can still be
+  // connected again.
+  META_DETAILS_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('true')
+    .transform((v) => v === 'true'),
+
   // Embedded Signup is Meta's OAuth-style flow for connecting a customer's
   // WhatsApp Business number without manual token handling. Requires App
   // Review approval before it can be enabled.

@@ -84,6 +84,16 @@ enum UnlinkReason {
   META // removed by Meta, or no reason given
 }
 
+/// How Meta sends us the messages of a number added with Meta details (see WhatsAppNumbersService.receiveFromMeta).
+enum MetaLink {
+  RECEIVING // they arrive here
+  NOT_SUBSCRIBED // not asked for yet, or Meta stopped
+  TOKEN_REFUSED // Meta no longer accepts the access token
+  META_REFUSED // Meta does not allow it with this access token
+  OTHER_APP // the token was made for another Meta app, which gets them
+  UNCONFIRMED // asked for, but only a first message can show that it works
+}
+
 /// One thing we ask Meta to copy from the phone: the saved names, or the older chats.
 enum ImportState {
   WAITING // not asked yet
@@ -123,6 +133,7 @@ model Organization {
   phoneImports            PhoneImport[]
   heldPhoneNames          HeldPhoneName[]
   messagesWithoutNumber   MessageWithoutNumber[]
+  earlyReactions          EarlyReaction[]
 }
 
 model User {
@@ -208,19 +219,23 @@ model WhatsAppNumber {
   // META only: also used in the WhatsApp Business app on a phone (Meta calls this Coexistence). Such a
   // number must never be registered or deregistered through the API, because that would break the app.
   onPhoneApp     Boolean          @default(false)
+  // META without onPhoneApp only. Always written together with isConnected, which is true for RECEIVING.
+  // Null: added before this was kept, and not checked yet.
+  metaLink       MetaLink?
   // onPhoneApp only: when the link last changed. Events from before it are out of date.
   linkChangedAt  DateTime?
   unlinkReason   UnlinkReason?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
-  organization  Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  assignments   NumberAssignment[]
-  conversations Conversation[]
-  phoneImport   PhoneImport?
-  heldNames     HeldPhoneName[]
-  deletedIds    DeletedMessageId[]
-  withoutNumber MessageWithoutNumber[]
+  organization   Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  assignments    NumberAssignment[]
+  conversations  Conversation[]
+  phoneImport    PhoneImport?
+  heldNames      HeldPhoneName[]
+  deletedIds     DeletedMessageId[]
+  earlyReactions EarlyReaction[]
+  withoutNumber  MessageWithoutNumber[]
 
   @@index([organizationId])
   @@index([wabaId])
@@ -281,6 +296,25 @@ model DeletedMessageId {
   whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
 
   @@id([whatsappNumberId, waMessageId])
+  @@index([expiresAt])
+}
+
+/// A reaction that came before the message it is about. Put under the message when that is stored, and
+/// deleted then, or after `expiresAt`. The newest one from each side.
+model EarlyReaction {
+  whatsappNumberId String
+  waMessageId      String // the message it is about
+  isOwn            Boolean // given on the phone of this number, not by the customer
+  organizationId   String
+  emoji            String? // null: taken back
+  at               DateTime
+  expiresAt        DateTime
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([whatsappNumberId, waMessageId, isOwn])
+  @@index([organizationId])
   @@index([expiresAt])
 }
 
@@ -381,26 +415,32 @@ model ConversationAssignment {
 }
 
 model Message {
-  id             String           @id @default(cuid())
-  organizationId String
-  conversationId String
-  direction      MessageDirection
-  type           MessageType      @default(TEXT)
-  text           String?
-  mediaUrl       String?
-  fileName       String? // original name of a document
-  waMessageId    String? // provider id; unique only within a conversation, never across tenants
-  status         MessageStatus    @default(PENDING)
-  errorMessage   String? // shown to people, so plain words
+  id                 String           @id @default(cuid())
+  organizationId     String
+  conversationId     String
+  direction          MessageDirection
+  type               MessageType      @default(TEXT)
+  text               String?
+  mediaUrl           String?
+  fileName           String? // original name of a document
+  waMessageId        String? // provider id; unique only within a conversation, never across tenants
+  status             MessageStatus    @default(PENDING)
+  errorMessage       String? // shown to people, so plain words
   // Only true when the provider certainly refused the message, so sending again cannot duplicate it.
-  canRetry       Boolean          @default(false)
-  clientId       String? // chosen by the sender's app, so a repeated request cannot send twice
-  sentByUserId   String? // null for inbound
-  metadata       Json?
-  editedAt       DateTime? // when its writer last changed the text in WhatsApp
-  importedAt     DateTime? // when it was copied from the phone; null once its live event was handled
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
+  canRetry           Boolean          @default(false)
+  clientId           String? // chosen by the sender's app, so a repeated request cannot send twice
+  sentByUserId       String? // null for inbound
+  metadata           Json?
+  editedAt           DateTime? // when its writer last changed the text in WhatsApp
+  importedAt         DateTime? // when it was copied from the phone; null once its live event was handled
+  // Emoji under this message. One from the customer, and one this number gave it on the phone. The time says
+  // when it last changed, also when it was taken back, so that an older event cannot undo a newer one.
+  customerReaction   String?
+  customerReactionAt DateTime?
+  ownReaction        String?
+  ownReactionAt      DateTime?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
 
   organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation  Conversation   @relation("ConversationMessages", fields: [conversationId], references: [id], onDelete: Cascade)

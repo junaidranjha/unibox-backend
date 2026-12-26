@@ -1,4 +1,5 @@
 import { MessageType } from '@prisma/client';
+import { asRecord, providerMessage, reactionEmoji, tappedText } from './message-content';
 
 /**
  * Plain-language names for messages that have no text to show, such as calls and stickers. Used for
@@ -10,6 +11,7 @@ const PREVIEW_LENGTH = 160;
 /** WhatsApp gives some messages to the phone only, such as the first one from a new customer. */
 const ONLY_ON_PHONE = 'Open WhatsApp Business on the phone to see this message';
 const ONLY_ON_PHONE_ERROR = 131060;
+const FORM_ANSWER = 'Answered a form';
 
 /** What a deleted message is stored as, so its content is really gone. */
 export const DELETED_MESSAGE = { type: 'revoked' };
@@ -21,25 +23,18 @@ export const isDeleted = (type: MessageType, metadata: unknown): boolean =>
 export const isMediaPlaceholder = (metadata: unknown): boolean =>
   providerMessage(metadata).type === 'media_placeholder';
 
-/** The provider's own message object: the payload itself, or nested in a gateway event envelope. */
-function providerMessage(metadata: unknown): Record<string, unknown> {
-  const root = asRecord(metadata);
-  if (!root) return {};
-  return asRecord(root.data) ?? asRecord(root.message) ?? root;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 const hasError = (raw: Record<string, unknown>, code: number): boolean =>
   Array.isArray(raw.errors) && raw.errors.some((e) => asRecord(e)?.code === code);
 
 function callLabel(call: Record<string, unknown> | undefined): string {
   const kind = call?.video === true ? 'video call' : 'voice call';
   return call?.missed === true ? `Missed ${kind}` : kind[0].toUpperCase() + kind.slice(1);
+}
+
+/** Reactions were once stored as messages of their own. New ones belong to the message they are about. */
+function reactionLabel(value: unknown): string {
+  const emoji = reactionEmoji(value);
+  return emoji ? `Reacted ${emoji}` : 'Took back a reaction';
 }
 
 /** Null for text messages, which need no label. */
@@ -67,6 +62,11 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
     case 'contact': // OpenWA
     case 'contacts': // Meta
       return 'Contact card';
+    case 'button':
+    case 'interactive':
+      return tappedText(metadata) ?? FORM_ANSWER;
+    case 'reaction':
+      return reactionLabel(asRecord(raw.reaction)?.emoji);
     case 'revoked':
       return 'This message was deleted';
     case 'masked': // withheld from linked devices, e.g. one-time passcodes
@@ -81,8 +81,9 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
 /** Whether a customer's message normally needs an answer: not finished calls or deleted messages. */
 export function expectsReply(type: MessageType, metadata: unknown): boolean {
   if (type !== MessageType.SYSTEM) return true;
+  if (tappedText(metadata)) return true;
   const label = messageLabel(type, metadata) ?? '';
-  return label.startsWith('Missed') || ['Sticker', 'Contact card', ONLY_ON_PHONE].includes(label);
+  return label.startsWith('Missed') || ['Sticker', 'Contact card', FORM_ANSWER, ONLY_ON_PHONE].includes(label);
 }
 
 /** The text a person should see. Gateways also put contact files and thumbnails in the body. */

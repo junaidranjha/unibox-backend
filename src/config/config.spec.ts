@@ -32,6 +32,11 @@ describe('environment', () => {
     expect(publicConfig({ UNOFFICIAL_ENABLED: 'true' }).unofficial.enabled).toBe(false);
   });
 
+  it('offers the form for Meta details unless it is switched off', () => {
+    expect(publicConfig({}).metaDetails.enabled).toBe(true);
+    expect(publicConfig({ META_DETAILS_ENABLED: 'false' }).metaDetails.enabled).toBe(false);
+  });
+
   it('starts in production only with safe secrets and a stated number of proxies', () => {
     const key = 'ab'.repeat(32);
     const problems = (raw: Record<string, string>) => {

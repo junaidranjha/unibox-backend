@@ -3,6 +3,7 @@ import { ConversationsModule } from 'src/conversations/conversations.module';
 import { MediaModule } from 'src/media/media.module';
 import { RealtimeModule } from 'src/realtime/realtime.module';
 import { EmbeddedSignupService } from './embedded-signup.service';
+import { MetaLinkCheckService } from './meta-link-check.service';
 import { PhoneAppService } from './phone-app.service';
 import { PhoneImportService } from './phone-import.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
@@ -16,6 +17,7 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
   providers: [
     WhatsAppNumbersService,
     EmbeddedSignupService,
+    MetaLinkCheckService,
     PhoneAppService,
     PhoneImportService,
     ThreeSixtyDialogOnboardingService,

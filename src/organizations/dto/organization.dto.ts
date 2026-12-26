@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsString, MaxLength, MinLength } from 'class-validator';
+import { Trim } from 'src/common/trim.decorator';
 
 export class OrganizationDto {
   @ApiProperty() id!: string;
@@ -9,5 +10,10 @@ export class OrganizationDto {
 }
 
 export class UpdateOrganizationDto {
-  @ApiProperty() @IsString() @MinLength(1) @MaxLength(120) name!: string;
+  @ApiProperty()
+  @Trim()
+  @IsString()
+  @MinLength(1, { message: 'Enter a workspace name' })
+  @MaxLength(120, { message: 'The workspace name can have 120 characters at most' })
+  name!: string;
 }
