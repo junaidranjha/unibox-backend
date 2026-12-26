@@ -5,12 +5,14 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { MessageDirection, MessageType, Prisma, WhatsAppProvider } from '@prisma/client';
+import { MessageDirection, MessageType, OutageResult, Prisma, WhatsAppProvider } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { Env } from 'src/config/env.schema';
-import { ConversationsService } from 'src/conversations/conversations.service';
+import { ConversationsService, type GatewayMessage } from 'src/conversations/conversations.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
+import { PrismaService } from 'src/prisma/prisma.service';
 import { describeRefusal } from 'src/whatsapp/send-error';
+import { missedMessages } from './number-outages';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 /** A chat as returned by GET /api/sessions/{sid}/chats (ChatSummaryDto). */
@@ -40,6 +42,8 @@ interface GatewayHistoryMessage {
   media?: { mimetype?: string; data?: string } | null;
 }
 
+/** Imported customer messages older than this do not count as waiting for a reply. */
+const HISTORY_WAITING_MS = 7 * 24 * 60 * 60_000;
 const CHAT_PAGE = 200;
 const MAX_CHATS = 1000; // safety cap for one sync
 const MEDIA_TYPES = new Set<MessageType>([
@@ -61,6 +65,7 @@ export class UnofficialHistorySyncService {
 
   constructor(
     private readonly config: ConfigService<Env, true>,
+    private readonly prisma: PrismaService,
     private readonly numbers: WhatsAppNumbersService,
     private readonly conversations: ConversationsService,
     private readonly storage: MediaStorageService,
@@ -77,9 +82,12 @@ export class UnofficialHistorySyncService {
     if (number.provider !== WhatsAppProvider.UNOFFICIAL || !number.isConnected) {
       throw new BadRequestException('Connect this number first, then add its older chats.');
     }
-    void this.sync(organizationId, numberId).catch((err) =>
-      this.logger.error(`History sync for ${numberId} failed: ${(err as Error).message}`),
-    );
+    void this.sync(organizationId, numberId)
+      .catch(async (err) => {
+        this.logger.error(`History sync for ${numberId} failed: ${(err as Error).message}`);
+        await this.numbers.recordFetched(organizationId, numberId, OutageResult.NOTHING);
+      })
+      .catch((err) => this.logger.error(`History sync for ${numberId}: ${(err as Error).message}`));
   }
 
   async sync(
@@ -113,6 +121,7 @@ export class UnofficialHistorySyncService {
     const sessionId = number.externalId;
     const apiKey = this.credentials.decrypt(number.accessToken);
     const lidCache = new Map<string, string | undefined>();
+    const missed = await missedMessages(this.prisma, numberId, new Date(Date.now() - HISTORY_WAITING_MS));
 
     let imported = 0;
     let scanned = 0;
@@ -156,7 +165,8 @@ export class UnofficialHistorySyncService {
         ? await this.fetchMediaMap(sessionId, apiKey, chat.id)
         : new Map<string, { mimetype?: string; data?: string }>();
 
-      const before = imported;
+      await this.conversations.settle([conversation.id], missed.settledAt);
+      const messages: GatewayMessage[] = [];
       for (const msg of history) {
         scanned++;
         const waMessageId = msg.id;
@@ -167,8 +177,7 @@ export class UnofficialHistorySyncService {
           const inline = mediaMap.get(waMessageId);
           if (inline) mediaUrl = await this.saveBase64Media(conversation.id, waMessageId, inline);
         }
-        const saved = await this.conversations.recordHistoricalMessage({
-          conversationId: conversation.id,
+        messages.push({
           organizationId: number.organizationId,
           waMessageId,
           direction: msg.fromMe ? MessageDirection.OUTBOUND : MessageDirection.INBOUND,
@@ -178,10 +187,14 @@ export class UnofficialHistorySyncService {
           timestamp: msg.timestamp ? new Date(msg.timestamp * 1000) : new Date(),
           metadata: msg as unknown as Prisma.InputJsonValue,
         });
-        if (saved) imported++;
       }
-      if (imported > before) await this.conversations.settleHistory(conversation.id);
+      const added = await this.conversations.recordHistory(conversation.id, messages, missed);
+      imported += added.length;
+      // Also when nothing is new: an earlier try may have stopped right after storing the messages.
+      await this.conversations.settleHistory(conversation.id, missed);
     }
+    // Never "all": a chat can fail, and of each only the newest messages are read.
+    await this.numbers.recordFetched(organizationId, numberId, OutageResult.PART);
 
     this.logger.log(
       `History sync ${numberId}: imported ${imported} of ${scanned} across ${chatsDone} chats`,

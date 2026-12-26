@@ -16,6 +16,8 @@ export interface MetaWebhookValue {
   event?: string;
   waba_info?: { waba_id?: string; partner_app_id?: string };
   disconnection_info?: { reason?: string; initiated_by?: string };
+  restriction_info?: Array<{ restriction_type?: string; expiration?: number | string }>; // unix seconds
+  ban_info?: { waba_ban_state?: string; waba_ban_date?: string };
 }
 
 export interface MetaWebhookChange {
@@ -146,6 +148,13 @@ export interface MetaPhone {
   verifiedName?: string;
   /** When someone last connected it through Embedded Signup. */
   lastOnboardedAt?: Date;
+}
+
+/** Whether Meta lets a number send, and the codes of what is in the way. */
+export interface SendingHealth {
+  canSend: boolean;
+  isUnlimited: boolean;
+  codes: number[];
 }
 
 /** What Meta copies from the WhatsApp Business app, in the order it must be asked for. */

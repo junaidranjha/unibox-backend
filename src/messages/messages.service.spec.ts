@@ -21,6 +21,7 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
   const prisma = {
     whatsAppNumber: { findUniqueOrThrow: jest.fn().mockResolvedValue(number) },
     message: { findFirst: jest.fn().mockResolvedValue({ id: 'm1' }) },
+    numberOutage: { findFirst: jest.fn().mockResolvedValue(null) },
   };
   const conversations = {
     loadAccessible: jest
@@ -55,6 +56,7 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     storage as never,
     new CredentialsService({ get: () => '' } as never),
     numbers as never,
+    { noteRefusal: jest.fn() } as never,
   );
   return { svc, prisma, conversations, whatsapp, realtime, storage, numbers };
 }

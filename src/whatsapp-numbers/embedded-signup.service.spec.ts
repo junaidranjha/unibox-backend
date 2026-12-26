@@ -15,7 +15,7 @@ describe('EmbeddedSignupService', () => {
     const steps: string[] = [];
     const step = <T>(name: string, value: T) => jest.fn().mockImplementation(async () => (steps.push(name), value));
     const numbers = {
-      create: step('save', { id: 'n1' }), remove: step('remove', undefined),
+      create: step('save', { id: 'n1' }), remove: step('remove', undefined), getEntity: jest.fn().mockResolvedValue({ id: 'n1' }),
     };
     const whatsapp = {
       exchangeMetaCode: step('token', 'their-token'),
@@ -27,6 +27,7 @@ describe('EmbeddedSignupService', () => {
       { get: (key: keyof Env) => config[key] } as never,
       numbers as never,
       whatsapp as never,
+      { stopAfterDelete: step('stop at Meta', undefined) } as never,
     );
     const connect = () => service.connect({ organizationId: 'org1', code: 'c', wabaId: '77', phoneNumberId: '5' });
     return { steps, numbers, whatsapp, connect };
@@ -60,7 +61,7 @@ describe('EmbeddedSignupService', () => {
     const { steps, numbers, whatsapp, connect } = setup();
     whatsapp.subscribeToMeta.mockRejectedValue(err);
     await expect(connect()).rejects.toThrow(message);
-    expect(steps).toEqual(['token', 'check', 'is it on a phone', 'save', 'remove']);
+    expect(steps).toEqual(['token', 'check', 'is it on a phone', 'save', 'remove', 'stop at Meta']);
     expect(numbers.remove).toHaveBeenCalledWith('org1', 'n1');
   });
 

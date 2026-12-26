@@ -55,7 +55,8 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     credentials as never,
     mediaQueue as never,
     phoneApp as never,
-    { confirmReceiving: jest.fn() } as never,
+    { confirmReceiving: jest.fn(), noteInbound: jest.fn(), noteArrival: jest.fn() } as never,
+    { noteRefusal: jest.fn() } as never,
     inbox as never,
   );
   const run = (data: object, attemptsMade = 0) =>

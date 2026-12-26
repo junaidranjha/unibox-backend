@@ -8,6 +8,7 @@ import {
   MessageDirection,
   MessageStatus,
   MessageType,
+  OutageResult,
   Prisma,
   Role,
   type Contact,
@@ -22,6 +23,7 @@ import { OUTCOME_UNKNOWN } from 'src/whatsapp/send-error';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { copyHeldNames } from './held-names';
+import { isInGap, missingFrom, type Missed } from 'src/whatsapp-numbers/number-outages';
 import type { HistoricalMessage } from './imported-chats.service';
 import { contactsOf, locationOf, tappedText } from './message-content';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
@@ -35,11 +37,13 @@ import {
   readableText,
 } from './message-label';
 import type {
+  ChatGapDto,
   ConversationCountsDto,
   ConversationDto,
   ListConversationsQueryDto,
   ListMessagesQueryDto,
   MessageDto,
+  ReplyBlock,
 } from './dto/conversation.dto';
 
 /**
@@ -61,8 +65,6 @@ const REPLACEABLE_STATUSES: Record<MessageStatus, MessageStatus[]> = {
 
 /** A send still pending after this long was interrupted, for example by a server restart. */
 const PENDING_LIMIT_MS = 2 * 60_000;
-/** Imported customer messages older than this do not count as waiting for a reply. */
-const HISTORY_WAITING_MS = 7 * 24 * 60 * 60_000;
 /** An event about a message sent elsewhere is matched to our own sends of the last few minutes. */
 const ECHO_WINDOW_MS = 10 * 60_000;
 
@@ -82,6 +84,36 @@ interface Reaction {
   at: Date;
 }
 type MessageRow = Message & { sentBy?: { name: string } | null };
+/** An older message as the gateway of a QR number has it. */
+export interface GatewayMessage {
+  organizationId: string;
+  waMessageId: string;
+  direction: MessageDirection;
+  type: MessageType;
+  text?: string;
+  mediaUrl?: string;
+  timestamp: Date;
+  metadata?: Prisma.InputJsonValue;
+}
+
+/** Storing hundreds of older messages at once can take longer than Prisma's usual 5 seconds. */
+export const IMPORT_TX = { maxWait: 10_000, timeout: 60_000 } as const;
+
+/** What has to be known of a message that was just copied from a phone. */
+export type AddedMessage = Pick<Message, 'conversationId' | 'direction' | 'type' | 'metadata' | 'createdAt'>;
+
+/** The newest answer that left. */
+const lastReply = (conversationId: string) =>
+  ({
+    where: {
+      conversationId,
+      direction: MessageDirection.OUTBOUND,
+      type: { not: MessageType.SYSTEM },
+      status: { in: [MessageStatus.SENT, MessageStatus.DELIVERED, MessageStatus.READ] },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  }) satisfies Prisma.MessageFindFirstArgs;
 
 const CONVERSATION_INCLUDE = {
   contact: true,
@@ -101,7 +133,7 @@ const CONVERSATION_INCLUDE = {
     },
   },
   labels: { include: { label: true }, orderBy: { label: { name: 'asc' } } },
-  whatsappNumber: { select: { onPhoneApp: true, phoneImport: { select: { startedAt: true } } } },
+  whatsappNumber: { select: { onPhoneApp: true, createdAt: true, phoneImport: { select: { startedAt: true } } } },
   notes: {
     include: { author: { select: { name: true } } },
     orderBy: { createdAt: 'desc' },
@@ -251,6 +283,35 @@ export class ConversationsService {
     return messages.reverse().map((m) => this.messageToDto(m));
   }
 
+  /**
+   * When the number of this chat did not work, as far as that matters here: messages of that time were
+   * added to the chat later, or may still be missing.
+   */
+  async gaps(user: AuthenticatedUser, id: string): Promise<ChatGapDto[]> {
+    const { whatsappNumberId } = await this.loadAccessible(user, id);
+    const outages = await this.prisma.numberOutage.findMany({
+      where: { organizationId: user.organizationId, whatsappNumberId, endedAt: { not: null }, result: { not: null } },
+      orderBy: { endedAt: 'desc' },
+      take: 20,
+      include: { checker: { select: { name: true } } },
+    });
+    const gaps = await Promise.all(
+      outages.map(async (o): Promise<ChatGapDto | null> => {
+        const [from, to] = [missingFrom(o), o.endedAt!];
+        const isFetched = o.result === OutageResult.ALL || o.result === OutageResult.PART;
+        const matters = await this.prisma.message.findFirst({
+          // Not in the chat of somebody who wrote for the first time after it.
+          where: { conversationId: id, createdAt: isFetched ? { gt: from, lte: to } : { lte: to } },
+          select: { id: true },
+        });
+        if (!matters) return null;
+        const { result, checkedAt, checker } = o;
+        return { id: o.id, from, to, result: result!, checkedAt, checkedByName: checkedAt && checker ? checker.name : null };
+      }),
+    );
+    return gaps.filter((g) => g !== null);
+  }
+
   /** Clears the unread count for the whole team, and what was new to this user: mentions and a chat they were given. */
   async markRead(user: AuthenticatedUser, conversationId: string): Promise<void> {
     await this.loadAccessible(user, conversationId);
@@ -316,16 +377,7 @@ export class ConversationsService {
 
       let since: Date | null = null;
       if (conv.status !== ConversationStatus.RESOLVED) {
-        const reply = await tx.message.findFirst({
-          where: {
-            conversationId,
-            direction: MessageDirection.OUTBOUND,
-            type: { not: MessageType.SYSTEM },
-            status: { in: [MessageStatus.SENT, MessageStatus.DELIVERED, MessageStatus.READ] },
-          },
-          orderBy: { createdAt: 'desc' },
-          select: { createdAt: true },
-        });
+        const reply = await tx.message.findFirst(lastReply(conversationId));
         const from = Math.max(reply?.createdAt.getTime() ?? 0, conv.handledUntil?.getTime() ?? 0);
         const inbound = await tx.message.findMany({
           where: {
@@ -536,7 +588,8 @@ export class ConversationsService {
         ],
         skipDuplicates: true,
       });
-      const message = inserted ?? (await claimImported(tx, params));
+      const claimed = inserted ? null : await claimImported(tx, params);
+      const message = inserted ?? claimed?.message;
       if (!message) {
         const existing = await tx.message.findUniqueOrThrow({
           where: {
@@ -548,7 +601,8 @@ export class ConversationsService {
         });
         return { message: existing, created: false };
       }
-      if (!deleted) {
+      // One the number missed became new to the team with the import.
+      if (!deleted && !claimed?.wasMissed) {
         await reopen(tx, message);
         await tx.conversation.update({
           where: { id: params.conversationId },
@@ -584,82 +638,120 @@ export class ConversationsService {
   }
 
   /**
-   * Record a historical message pulled from a gateway's stored history (idempotent on
-   * waMessageId within the conversation).
-   * Handles both directions and preserves the original timestamp. Does not touch unreadCount —
-   * backfilled history should not inflate the unread badge. Returns null if the row already existed.
+   * Store messages of one chat from a gateway's history, and count those the number missed as new. All or
+   * none, so that a repeat after a failure still finds them new. Safe to repeat: returns only those that
+   * were not stored yet. Any other older message does not count as unread.
    */
-  async recordHistoricalMessage(params: {
-    conversationId: string;
-    organizationId: string;
-    waMessageId: string;
-    direction: MessageDirection;
-    type: MessageType;
-    text?: string;
-    mediaUrl?: string;
-    timestamp: Date;
-    metadata?: Prisma.InputJsonValue;
-  }): Promise<Message | null> {
+  async recordHistory(conversationId: string, messages: GatewayMessage[], missed: Missed): Promise<Message[]> {
+    if (messages.length === 0) return [];
+    const newest = (all: Message[]): Message => all.reduce((a, b) => (b.createdAt > a.createdAt ? b : a));
     return this.prisma.$transaction(async (tx) => {
-      const [message] = await tx.message.createManyAndReturn({
-        data: [
-          {
-            organizationId: params.organizationId,
-            conversationId: params.conversationId,
-            direction: params.direction,
-            type: params.type,
-            text: params.text,
-            mediaUrl: params.mediaUrl,
-            status:
-              params.direction === MessageDirection.OUTBOUND
-                ? MessageStatus.SENT
-                : MessageStatus.DELIVERED,
-            waMessageId: params.waMessageId,
-            metadata: params.metadata,
-            createdAt: params.timestamp,
-          },
-        ],
+      const added = await tx.message.createManyAndReturn({
+        data: messages.map(({ timestamp, ...m }) => ({
+          ...m,
+          conversationId,
+          status: m.direction === MessageDirection.OUTBOUND ? MessageStatus.SENT : MessageStatus.DELIVERED,
+          createdAt: timestamp,
+        })),
         skipDuplicates: true,
       });
-      if (!message) {
-        // Already imported — but backfill media onto it if a prior run stored it without one.
-        if (params.mediaUrl) {
-          await tx.message.updateMany({
-            where: {
-              conversationId: params.conversationId,
-              waMessageId: params.waMessageId,
-              mediaUrl: null,
-            },
-            data: { mediaUrl: params.mediaUrl },
-          });
-        }
-        return null;
+      // Files that an earlier import did not get.
+      const isNew = new Set(added.map((m) => m.waMessageId));
+      for (const { waMessageId, mediaUrl } of messages) {
+        if (!mediaUrl || isNew.has(waMessageId)) continue;
+        await tx.message.updateMany({ where: { conversationId, waMessageId, mediaUrl: null }, data: { mediaUrl } });
       }
-      // Advance the conversation's last-message pointer only when this historical row is newer.
-      await tx.conversation.updateMany({
-        where: {
-          id: params.conversationId,
-          OR: [{ lastMessageAt: null }, { lastMessageAt: { lt: params.timestamp } }],
-        },
-        data: {
-          lastMessageId: message.id,
-          lastMessageAt: params.timestamp,
-          lastMessagePreview: previewOf(params.type, params.text, params.metadata),
-        },
-      });
-      return message;
-    });
+      // The chat only now: a live event also stores its message first, so the two cannot block each other.
+      if (added.length > 0) {
+        const last = newest(added);
+        await tx.conversation.updateMany({
+          where: { id: conversationId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lt: last.createdAt } }] },
+          data: lastMessageData(last),
+        });
+        await this.markMissed(tx, added, missed);
+      }
+      return added;
+    }, IMPORT_TX);
   }
 
-  /** After importing history into a chat: old messages must not appear as waiting for a reply. */
-  async settleHistory(conversationId: string): Promise<void> {
-    const cutoff = new Date(Date.now() - HISTORY_WAITING_MS);
-    await this.prisma.conversation.updateMany({
-      where: { id: conversationId, OR: [{ handledUntil: null }, { handledUntil: { lt: cutoff } }] },
-      data: { handledUntil: cutoff },
-    });
+  /**
+   * After importing history into a chat: old messages must not appear as waiting for a reply. Those that
+   * customers sent while the number did not work do, and so does whoever was waiting already.
+   */
+  async settleHistory(conversationId: string, missed: Missed): Promise<void> {
+    await this.settle([conversationId], missed.settledAt);
     await this.refreshWaiting(conversationId);
     await this.publish(conversationId);
+  }
+
+  /**
+   * Count everything before `settledAt` as dealt with on the phone, but never somebody who is waiting and has
+   * no answer yet. Call it before older messages are stored too: then none of them can appear as waiting, even
+   * when that stops halfway.
+   */
+  async settle(conversationIds: string[], settledAt: Date): Promise<void> {
+    await this.prisma.$executeRaw`
+      UPDATE "Conversation" v SET "handledUntil" = n."until"
+      FROM (
+        SELECT c."id", LEAST(${settledAt}::timestamp, (
+          SELECT MIN(m."createdAt") - interval '1 millisecond' FROM "Message" m
+          WHERE m."conversationId" = c."id" AND m."direction" = 'INBOUND'
+            -- Came in live, or an earlier import brought it from a time when the number did not work.
+            AND (m."createdAt" = c."waitingSince"
+              OR (w."onPhoneApp" AND m."importedAt" IS NULL AND m."createdAt" > COALESCE(c."handledUntil", '-infinity')))
+            AND m."createdAt" > COALESCE((
+              SELECT MAX(r."createdAt") FROM "Message" r
+              WHERE r."conversationId" = c."id" AND r."direction" = 'OUTBOUND' AND r."type" <> 'SYSTEM'
+                AND r."status" IN ('SENT', 'DELIVERED', 'READ')), '-infinity')
+        )) AS "until"
+        FROM "Conversation" c JOIN "WhatsAppNumber" w ON w."id" = c."whatsappNumberId"
+        WHERE c."id" IN (${Prisma.join(conversationIds)})
+      ) n
+      WHERE v."id" = n."id" AND (v."handledUntil" IS NULL OR v."handledUntil" < n."until")`;
+  }
+
+  /**
+   * Chats that got messages from a time when the number did not work. For the team they are new only now, so
+   * as with a live message a chat counts as unread and a resolved one opens again, unless somebody answered
+   * on the phone. Call it in the transaction that stores the messages, with only those that are new: then a
+   * repeat counts nothing twice, and a failure in between forgets nobody.
+   */
+  async markMissed(tx: Prisma.TransactionClient, added: AddedMessage[], { settledAt, until }: Missed): Promise<void> {
+    if (!until) return;
+    const chats = new Map<string, AddedMessage[]>();
+    for (const m of added) {
+      if (m.createdAt <= settledAt || m.createdAt > until) continue;
+      chats.set(m.conversationId, [...(chats.get(m.conversationId) ?? []), m]);
+    }
+    // Always in the same order, so that two imports cannot block each other.
+    for (const [conversationId, messages] of [...chats].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      await tx.$queryRaw`SELECT "id" FROM "Conversation" WHERE "id" = ${conversationId} FOR NO KEY UPDATE`;
+      const reply = await tx.message.findFirst(lastReply(conversationId));
+      const unanswered = messages.filter(
+        (m) =>
+          m.direction === MessageDirection.INBOUND &&
+          expectsReply(m.type, m.metadata) &&
+          (!reply || m.createdAt > reply.createdAt),
+      );
+      if (unanswered.length > 0) {
+        const first = Math.min(...unanswered.map((m) => m.createdAt.getTime()));
+        await reopen(tx, { conversationId, createdAt: new Date(first) });
+        await tx.conversation.update({
+          where: { id: conversationId },
+          data: { unreadCount: { increment: unanswered.length } },
+        });
+      }
+      if (reply && messages.some((m) => m.direction === MessageDirection.OUTBOUND)) {
+        // Whoever answered on the phone has read what came before.
+        const unread = await tx.message.count({
+          where: { conversationId, direction: MessageDirection.INBOUND, createdAt: { gt: reply.createdAt } },
+        });
+        await tx.conversation.updateMany({
+          where: { id: conversationId, unreadCount: { gt: unread } },
+          data: { unreadCount: unread },
+        });
+      }
+    }
   }
 
   /**
@@ -857,7 +949,7 @@ export class ConversationsService {
     });
     if (known) {
       const claimed = known.importedAt && (await claimImported(this.prisma, params));
-      return claimed ? this.announceSentElsewhere(claimed) : null;
+      return claimed ? this.announceSentElsewhere(claimed.message) : null;
     }
 
     const candidates = params.mayBeOurs === false ? [] : await this.prisma.message.findMany({
@@ -1152,10 +1244,10 @@ export class ConversationsService {
    * WhatsApp refused a reply because the customer has not written to this number in time, whatever we
    * thought. Nobody can answer from here until they write again.
    */
-  async closeReplyWindow(message: Pick<Message, 'conversationId' | 'createdAt'>): Promise<void> {
+  async closeReplyWindow({ conversationId, createdAt }: Pick<Message, 'conversationId' | 'createdAt'>): Promise<void> {
     await this.prisma.conversation.updateMany({
-      where: { id: message.conversationId, customerWroteAt: { lte: message.createdAt } },
-      data: { customerWroteAt: null },
+      where: { id: conversationId, OR: [{ replyRefusedAt: null }, { replyRefusedAt: { lt: createdAt } }] },
+      data: { replyRefusedAt: createdAt },
     });
   }
 
@@ -1165,8 +1257,7 @@ export class ConversationsService {
     const { contact, assignment, lastMessage: last, notes, labels } = conv;
     const [note] = notes;
     const given = !!assignment?.assignedById && assignment.assignedById !== assignment.userId;
-    const limit = replyLimit(conv);
-    const canReply = !limit || limit > new Date();
+    const { limit, block } = replyLimit(conv);
     return {
       id: conv.id,
       whatsappNumberId: conv.whatsappNumberId,
@@ -1194,8 +1285,9 @@ export class ConversationsService {
           : null,
       unreadCount: conv.unreadCount,
       waitingSince: conv.waitingSince,
-      canReply,
-      canReplyUntil: canReply ? limit : null,
+      canReply: !block,
+      canReplyUntil: block ? null : limit,
+      replyBlock: block,
       labels: labels.map(({ label }) => ({ id: label.id, name: label.name })),
       contact: {
         id: contact.id,
@@ -1251,15 +1343,27 @@ export class ConversationsService {
   }
 }
 
+/** Connecting takes a few minutes, also after a first try that failed. */
+const CONNECTING_MS = 60 * 60_000;
+
 /**
- * Until when people can answer from here. Null when that has no limit we know of. For a number that is
+ * Until when people can answer from here, or why not. Null when that has no limit we know of. For a number that is
  * also on a phone, only a customer who wrote since it was connected can be answered here, for 24 hours.
  * Older chats came with the import, and can be answered on the phone.
  */
-function replyLimit({ customerWroteAt, whatsappNumber: number }: ConversationRow): Date | null {
-  if (!number.onPhoneApp) return null;
-  const wroteHere = customerWroteAt && customerWroteAt >= (number.phoneImport?.startedAt ?? new Date(0));
-  return wroteHere ? new Date(customerWroteAt.getTime() + REPLY_WINDOW_MS) : new Date(0);
+function replyLimit({ customerWroteAt, replyRefusedAt, whatsappNumber: number }: ConversationRow): {
+  limit: Date | null;
+  block: ReplyBlock | null;
+} {
+  if (!number.onPhoneApp) return { limit: null, block: null };
+  const connectedAt = number.phoneImport?.startedAt ?? new Date(0);
+  if (!customerWroteAt || customerWroteAt < connectedAt) {
+    const isAgain = !!customerWroteAt || connectedAt.getTime() - number.createdAt.getTime() > CONNECTING_MS;
+    return { limit: null, block: isAgain ? 'NOT_SINCE' : 'NOT_YET' };
+  }
+  const limit = new Date(customerWroteAt.getTime() + REPLY_WINDOW_MS);
+  if (limit <= new Date()) return { limit, block: 'TOO_LATE' };
+  return { limit, block: replyRefusedAt && replyRefusedAt >= customerWroteAt ? 'REFUSED' : null };
 }
 
 function isInterrupted(m: { status: MessageStatus; createdAt: Date }): boolean {
@@ -1275,7 +1379,10 @@ function isUnconfirmed(m: { status: MessageStatus; createdAt: Date; errorMessage
  * Call before a new message sets a resolved chat back to open: everything before that message was
  * dealt with, so only it and later ones can be waiting for a reply.
  */
-async function reopen(tx: Prisma.TransactionClient, message: Message): Promise<void> {
+async function reopen(
+  tx: Prisma.TransactionClient,
+  message: Pick<Message, 'conversationId' | 'createdAt'>,
+): Promise<void> {
   await tx.conversation.updateMany({
     where: { id: message.conversationId, status: ConversationStatus.RESOLVED },
     data: {
@@ -1301,7 +1408,7 @@ async function claimImported(
     timestamp: Date;
     metadata?: Prisma.InputJsonValue;
   },
-): Promise<Message | null> {
+): Promise<{ message: Message; wasMissed: boolean } | null> {
   const { conversationId, waMessageId, type, text, fileName, metadata, timestamp } = live;
   const stored = await db.message.findUnique({
     where: { conversationId_waMessageId: { conversationId, waMessageId } },
@@ -1316,7 +1423,20 @@ async function claimImported(
       ...(stored.editedAt ? {} : { type, text: text ?? null, fileName: fileName ?? null, metadata }),
     },
   });
-  return count ? db.message.findUnique({ where: { id: stored.id } }) : null;
+  if (count === 0) return null;
+  return {
+    message: await db.message.findUniqueOrThrow({ where: { id: stored.id } }),
+    wasMissed: await wasMissed(db, conversationId, stored.createdAt),
+  };
+}
+
+/** Whether the number missed a message of this time, so that an import made it new to the team. */
+async function wasMissed(db: Prisma.TransactionClient, conversationId: string, at: Date): Promise<boolean> {
+  const { whatsappNumberId } = await db.conversation.findUniqueOrThrow({
+    where: { id: conversationId },
+    select: { whatsappNumberId: true },
+  });
+  return isInGap(db, whatsappNumberId, at);
 }
 
 export function lastMessageData(m: Message) {

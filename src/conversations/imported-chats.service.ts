@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { MessageDirection, MessageStatus, MessageType, Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { ConversationsService, lastMessageData } from './conversations.service';
+import type { Missed } from 'src/whatsapp-numbers/number-outages';
+import { ConversationsService, IMPORT_TX, lastMessageData, type AddedMessage } from './conversations.service';
 import { copyHeldNames } from './held-names';
 
 /** A message as the phone had it. */
@@ -41,18 +42,19 @@ export class ImportedChatsService {
   ) {}
 
   /**
-   * Safe to repeat, and pieces may come in any order. Nothing here counts as unread, and customers who
-   * wrote before `settledAt` do not count as waiting, because those chats were handled on the phone. The
-   * exception is someone whose message arrived live and has no answer yet.
+   * Safe to repeat, and pieces may come in any order. Older chats do not count as unread, and customers who
+   * wrote before `missed.settledAt` do not count as waiting, because those chats were handled on the phone.
+   * The exception is someone whose message arrived live and has no answer yet. What customers wrote after that,
+   * while the number did not work, is as new as a live message.
    */
   async store(
     number: { organizationId: string; id: string },
     chats: ImportedChat[],
-    settledAt: Date,
+    missed: Missed,
   ): Promise<{ changed: string[]; unreadable: number }> {
     const result = { changed: [] as string[], unreadable: 0 };
     for (let i = 0; i < chats.length; i += CHATS_AT_ONCE) {
-      const done = await this.storeSome(number, chats.slice(i, i + CHATS_AT_ONCE), settledAt);
+      const done = await this.storeSome(number, chats.slice(i, i + CHATS_AT_ONCE), missed);
       result.changed.push(...done.changed);
       result.unreadable += done.unreadable;
     }
@@ -62,12 +64,13 @@ export class ImportedChatsService {
   private async storeSome(
     { organizationId, id: whatsappNumberId }: { organizationId: string; id: string },
     chats: ImportedChat[],
-    settledAt: Date,
+    missed: Missed,
   ) {
+    const { settledAt } = missed;
     const conversationOf = await this.openChats(organizationId, whatsappNumberId, chats.map((c) => c.waId));
     const ids = [...new Set(conversationOf.values())].sort();
     // Before the messages: should this stop halfway, no old message can appear as waiting.
-    await this.settle(ids, settledAt);
+    await this.conversations.settle(ids, settledAt);
 
     const importedAt = new Date();
     const rows = chats.flatMap(({ waId, messages }) =>
@@ -79,7 +82,7 @@ export class ImportedChatsService {
         importedAt,
       })),
     );
-    const { added, unreadable } = await this.insert(rows);
+    const { added, unreadable } = await this.insert(rows, missed);
     // The rest looks at what is stored, not at `added`, so a repeat finishes what an earlier try did not.
     for (let i = 0; i < rows.length; i += MESSAGES_AT_ONCE) {
       const some = rows.slice(i, i + MESSAGES_AT_ONCE).map((r) => r.waMessageId);
@@ -88,7 +91,7 @@ export class ImportedChatsService {
     }
     await this.showNewest(ids);
     // Again: the older messages can show that somebody answered a waiting customer on the phone.
-    await this.settle(ids, settledAt);
+    await this.conversations.settle(ids, settledAt);
     await this.refreshWaiting(ids);
     return { changed: [...new Set(added.map((m) => m.conversationId))], unreadable };
   }
@@ -122,42 +125,29 @@ export class ImportedChatsService {
     return new Map(contacts.map((c) => [c.waId, byContact.get(c.id)!]));
   }
 
-  /**
-   * Count everything before `settledAt` as dealt with on the phone, but never a live message that nobody
-   * has answered yet.
-   */
-  private async settle(ids: string[], settledAt: Date): Promise<void> {
-    await this.prisma.$executeRaw`
-      UPDATE "Conversation" v SET "handledUntil" = n."until"
-      FROM (
-        SELECT c."id", LEAST(${settledAt}::timestamp, (
-          SELECT MIN(m."createdAt") - interval '1 millisecond' FROM "Message" m
-          WHERE m."conversationId" = c."id" AND m."direction" = 'INBOUND' AND m."importedAt" IS NULL
-            AND m."createdAt" > COALESCE(c."handledUntil", '-infinity')
-            AND m."createdAt" > COALESCE((
-              SELECT MAX(r."createdAt") FROM "Message" r
-              WHERE r."conversationId" = c."id" AND r."direction" = 'OUTBOUND' AND r."type" <> 'SYSTEM'
-                AND r."status" IN ('SENT', 'DELIVERED', 'READ')), '-infinity')
-        )) AS "until"
-        FROM "Conversation" c WHERE c."id" IN (${Prisma.join(ids)})
-      ) n
-      WHERE v."id" = n."id" AND (v."handledUntil" IS NULL OR v."handledUntil" < n."until")`;
-  }
-
-  private async insert(rows: Prisma.MessageCreateManyInput[]) {
-    const added: { conversationId: string }[] = [];
+  /** Messages the number missed are counted as new together with storing them, or a repeat would not know them. */
+  private async insert(rows: Prisma.MessageCreateManyInput[], missed: Missed) {
+    const added: AddedMessage[] = [];
     let unreadable = 0;
-    const select = { conversationId: true };
+    const select = { conversationId: true, direction: true, type: true, metadata: true, createdAt: true };
+    const add = async (data: Prisma.MessageCreateManyInput[]): Promise<void> => {
+      const stored = await this.prisma.$transaction(async (tx) => {
+        const fresh = await tx.message.createManyAndReturn({ data, skipDuplicates: true, select });
+        await this.conversations.markMissed(tx, fresh, missed);
+        return fresh;
+      }, IMPORT_TX);
+      added.push(...stored);
+    };
     for (let i = 0; i < rows.length; i += MESSAGES_AT_ONCE) {
       const data = rows.slice(i, i + MESSAGES_AT_ONCE);
       try {
-        added.push(...(await this.prisma.message.createManyAndReturn({ data, skipDuplicates: true, select })));
+        await add(data);
       } catch (err) {
         if (!isAboutTheData(err)) throw err;
         // One message the database cannot store must not cost all the others.
         for (const row of data) {
           try {
-            added.push(...(await this.prisma.message.createManyAndReturn({ data: [row], skipDuplicates: true, select })));
+            await add([row]);
           } catch (one) {
             if (!isAboutTheData(one)) throw one;
             unreadable++;

@@ -11,14 +11,15 @@ import {
   MetaLink,
   NumberColor,
   Prisma,
+  UnlinkReason,
   WhatsAppProvider,
+  type OutageResult,
   type Role,
-  type UnlinkReason,
   type WhatsAppNumber,
 } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
-import { emptyHold, HOLD_MS } from 'src/conversations/held-names';
+import { emptyHoldIn, HOLD_MS } from 'src/conversations/held-names';
 import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -35,6 +36,20 @@ import type {
   WhatsAppNumberDto,
 } from './dto/whatsapp-number.dto';
 import { APP_NAME } from 'src/common/brand';
+import {
+  DOUBTED,
+  lockNumber,
+  Cause,
+  causeOf,
+  lostBecause,
+  openOutage,
+  recordArrival,
+  recordLinkChange,
+  SHORT_BREAK_MS,
+  unlinked,
+  UNRESOLVED,
+  type LinkChange,
+} from './number-outages';
 
 export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId'> {
   provider?: WhatsAppProvider;
@@ -194,11 +209,16 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   }
 
   /**
-   * Meta answered a request for this number with TOKEN_REFUSED. A new token helps for numbers added with
-   * Meta details, so those now offer "Reconnect". Returns whether this is such a number.
+   * Meta answered a request for this number with TOKEN_REFUSED, so nobody can send until somebody renews the
+   * access. A number next to the phone app stays connected: its messages still arrive, and when the link
+   * itself ended, Meta says so in an event. Returns false for numbers of another provider.
    */
   async tokenRefused(number: WhatsAppNumber): Promise<boolean> {
-    if (!isTypedIn(number)) return false;
+    if (number.provider !== WhatsAppProvider.META) return false;
+    if (number.onPhoneApp) {
+      await this.recordChange(number, lostBecause(Cause.ACCESS));
+      return true;
+    }
     if (await this.setMetaLink(number, MetaLink.TOKEN_REFUSED)) {
       this.logger.warn(`Meta no longer accepts the access token of number ${number.id}`);
     }
@@ -225,6 +245,17 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     await this.setMetaLink(number, link, { metaLink: null });
   }
 
+  /** Meta sends us nothing any more for the numbers of this account, though they count as connected. */
+  async markEventsStopped(wabaId: string): Promise<void> {
+    const numbers = await this.prisma.whatsAppNumber.findMany({
+      where: { wabaId, provider: WhatsAppProvider.META, isConnected: true },
+    });
+    for (const number of numbers) {
+      if (isTypedIn(number)) await this.setMetaLink(number, MetaLink.NOT_SUBSCRIBED);
+      else await this.setLink(number, false, new Date(), UnlinkReason.META);
+    }
+  }
+
   /**
    * The only place that changes a MetaLink. `number` is as it was when Meta was asked: a token that was
    * replaced since then is not judged by an answer about the old one.
@@ -235,12 +266,76 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     only: Pick<Prisma.WhatsAppNumberWhereInput, 'metaLink'> = {},
   ): Promise<boolean> {
     const isConnected = metaLink === MetaLink.RECEIVING;
-    const { count } = await this.prisma.whatsAppNumber.updateMany({
-      where: { id, organizationId, accessToken, ...only },
-      data: { metaLink, isConnected },
+    const isSaved = await this.prisma.$transaction(async (tx) => {
+      const before = await lockNumber(tx, id);
+      const { count } = await tx.whatsAppNumber.updateMany({
+        where: { id, organizationId, accessToken, ...only },
+        data: { metaLink, isConnected },
+      });
+      if (count === 0 || !before) return false;
+      const cause = metaLink === MetaLink.TOKEN_REFUSED ? Cause.ACCESS : Cause.META;
+      if (isConnected) await recordLinkChange(tx, before, { kind: 'back', at: new Date(), fetching: false });
+      // Never checked and never a message: it did not stop, it never started.
+      else if (before.metaLink || before.lastInboundAt) await recordLinkChange(tx, before, lostBecause(cause));
+      return true;
     });
-    if (count > 0) this.realtime.emitNumberUpdated(organizationId, id);
-    return count > 0;
+    if (isSaved) this.realtime.emitNumberUpdated(organizationId, id);
+    return isSaved;
+  }
+
+  /**
+   * Something other than the link changed whether a number works. `number` is as it was when Meta was asked.
+   * `over` limits it to outages of these causes. Returns whether anything changed.
+   */
+  async recordChange(number: WhatsAppNumber, change: LinkChange, over?: Cause[]): Promise<boolean> {
+    const { id, organizationId, accessToken } = number;
+    const isChanged = await this.prisma.$transaction(async (tx) => {
+      const before = await lockNumber(tx, id);
+      if (before?.accessToken !== accessToken) return false;
+      const was = await openOutage(tx, id);
+      if (over && !(was && over.includes(causeOf(was)))) return false;
+      await recordLinkChange(tx, before, change);
+      const is = await openOutage(tx, id);
+      return was?.id !== is?.id || (!!was && !!is && causeOf(was) !== causeOf(is)) || was?.until?.getTime() !== is?.until?.getTime();
+    });
+    if (isChanged) this.realtime.emitNumberUpdated(organizationId, id);
+    return isChanged;
+  }
+
+  /** Somebody tried to repair a number that was still linked, such as after a test that failed. */
+  async confirmLink(organizationId: string, id: string): Promise<void> {
+    const change = { kind: 'back', at: new Date(), fetching: false } as const;
+    await this.recordChange(await this.getOrThrow(organizationId, id), change, DOUBTED);
+  }
+
+  /** We got a customer's message at this moment, whenever it was sent. That proves that the number receives. */
+  async noteArrival(id: string, receivedAt: Date): Promise<void> {
+    // Hardly ever true, so messages need not wait for the lock.
+    const awaited = await this.prisma.whatsAppNumber.findFirst({
+      where: {
+        id,
+        OR: [
+          { quietSince: { not: null } },
+          { tests: { some: { arrivedAt: null } } },
+          { outages: { some: { endedAt: null, linkedCause: { in: DOUBTED } } } },
+        ],
+      },
+      select: { organizationId: true },
+    });
+    if (!awaited) return;
+    await this.prisma.$transaction(async (tx) => {
+      const number = await lockNumber(tx, id);
+      if (number) await recordArrival(tx, number, receivedAt);
+    });
+    this.realtime.emitNumberUpdated(awaited.organizationId, id);
+  }
+
+  /** A customer's message arrived, sent `at` that moment. Late ones change nothing. */
+  async noteInbound(id: string, at: Date): Promise<void> {
+    await this.prisma.whatsAppNumber.updateMany({
+      where: { id, OR: [{ lastInboundAt: null }, { lastInboundAt: { lt: at } }] },
+      data: { lastInboundAt: at },
+    });
   }
 
   async assertNotConnected(phoneNumberId: string): Promise<void> {
@@ -299,24 +394,50 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
    * connected and has no unlinkReason. This is the first step for a number that was connected before. The
    * row stays, and so do its chats, staff and colour. Meta may have given the number new ids.
    */
-  startLinkAgain(
+  async startLinkAgain(
     organizationId: string,
     id: string,
     ids: Pick<WhatsAppNumber, 'phoneNumberId' | 'wabaId' | 'displayPhone' | 'accessToken'>,
+    byUserId: string,
   ): Promise<WhatsAppNumberDto> {
+    await this.takeOutage(id, byUserId);
     return this.write(organizationId, id, { ...ids, unlinkReason: null });
+  }
+
+  /** Whoever connects a number again has its phone at hand, so they check it for what is still missing. */
+  async takeOutage(id: string, userId: string): Promise<void> {
+    await this.prisma.numberOutage.updateMany({
+      where: { whatsappNumberId: id, endedAt: null },
+      data: { checkerId: userId },
+    });
+  }
+
+  /** Whether it has been out for longer than a moment, so that customers' messages may be missing. */
+  async hasMissed(id: string): Promise<boolean> {
+    const longEnough = { lt: new Date(Date.now() - SHORT_BREAK_MS) };
+    return (await this.prisma.numberOutage.count({ where: { whatsappNumberId: id, endedAt: null, startedAt: longEnough } })) > 0;
+  }
+
+  /** The older chats of a QR number were added, or that did not work. For the phone app see recordImportResult. */
+  async recordFetched(organizationId: string, id: string, result: OutageResult): Promise<void> {
+    const { count } = await this.prisma.numberOutage.updateMany({
+      where: { whatsappNumberId: id, endedAt: { not: null }, result: { in: UNRESOLVED } },
+      data: { result },
+    });
+    if (count > 0) this.realtime.emitNumberUpdated(organizationId, id);
   }
 
   /** Meta sends events now, so the number is connected and its import can start. */
   finishLink(organizationId: string, id: string, since: Date): Promise<WhatsAppNumberDto> {
     const fresh = newImport(since);
-    return this.write(organizationId, id, {
+    const data = {
       isConnected: true,
       linkChangedAt: since,
       unlinkReason: null,
       heldNames: { deleteMany: {} },
       phoneImport: { upsert: { create: { organizationId, ...fresh }, update: fresh } },
-    });
+    };
+    return this.write(organizationId, id, data, { kind: 'back', at: since, fetching: true });
   }
 
   /** Meta did not agree. Put the number back as it was, or remove it when it was new. */
@@ -330,16 +451,43 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     this.realtime.emitNumberUpdated(organizationId, id);
   }
 
-  /** Record that the link between a number and its phone app ended, or works again. */
-  async setLink(
+  /**
+   * Record that the link between a number and its phone app ended, or works again. Only a new signup
+   * (`finishLink`) makes Meta send the older chats.
+   */
+  setLink(
     number: WhatsAppNumber,
     isConnected: boolean,
     linkChangedAt: Date,
     unlinkReason: UnlinkReason | null = null,
+    asSeen?: WhatsAppNumber,
   ): Promise<WhatsAppNumberDto> {
-    // Names of people without a chat are kept only while an import runs.
-    if (!isConnected) await emptyHold(this.prisma, number.id);
-    return this.write(number.organizationId, number.id, { isConnected, linkChangedAt, unlinkReason });
+    return this.write(
+      number.organizationId,
+      number.id,
+      { isConnected, linkChangedAt, unlinkReason },
+      isConnected ? { kind: 'back', at: linkChangedAt, fetching: false } : unlinked(unlinkReason, linkChangedAt),
+      asSeen,
+    );
+  }
+
+  /**
+   * The same after asking Meta about a number, which can take a while. Changes nothing and returns false when
+   * somebody connected or disconnected it meanwhile: what Meta said is about the link before that.
+   */
+  async setLinkIfUnchanged(
+    number: WhatsAppNumber,
+    isConnected: boolean,
+    linkChangedAt: Date,
+    unlinkReason: UnlinkReason | null = null,
+  ): Promise<boolean> {
+    try {
+      await this.setLink(number, isConnected, linkChangedAt, unlinkReason, number);
+      return true;
+    } catch (err) {
+      if (err instanceof LinkChangedError) return false;
+      throw err;
+    }
   }
 
   /** One phone twice would split its chats over two numbers. */
@@ -384,8 +532,13 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   }
 
   /** Record whether the number is linked to WhatsApp. Separate from an admin switching it off. */
-  setConnected(organizationId: string, id: string, isConnected: boolean): Promise<WhatsAppNumberDto> {
-    return this.write(organizationId, id, { isConnected });
+  setConnected(
+    organizationId: string,
+    id: string,
+    isConnected: boolean,
+    change?: LinkChange,
+  ): Promise<WhatsAppNumberDto> {
+    return this.write(organizationId, id, { isConnected }, change);
   }
 
   /** Point a QR number at a new gateway session. Its chats stay, because the number stays. */
@@ -394,40 +547,52 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     id: string,
     session: { sessionId: string; accessToken: string },
   ): Promise<WhatsAppNumberDto> {
-    return this.write(organizationId, id, {
-      phoneNumberId: session.sessionId,
-      externalId: session.sessionId,
-      accessToken: session.accessToken,
-      isConnected: false,
-    });
+    return this.write(
+      organizationId,
+      id,
+      {
+        phoneNumberId: session.sessionId,
+        externalId: session.sessionId,
+        accessToken: session.accessToken,
+        isConnected: false,
+      },
+      lostBecause(Cause.QR), // the old session is gone
+    );
   }
 
   /** Forget a session that was linked to the wrong phone, so none of its events match this number. */
   async dropSession(organizationId: string, id: string, sessionId: string): Promise<void> {
     const number = await this.getOrThrow(organizationId, id);
     if (number.phoneNumberId !== sessionId) return; // someone already started a new one
-    await this.write(organizationId, id, {
-      phoneNumberId: `dropped-${sessionId}`,
-      externalId: null,
-      isConnected: false,
-    });
+    const data = { phoneNumberId: `dropped-${sessionId}`, externalId: null, isConnected: false };
+    await this.write(organizationId, id, data, lostBecause(Cause.QR));
   }
 
   private async write(
     organizationId: string,
     id: string,
     data: Omit<Prisma.WhatsAppNumberUncheckedUpdateInput, 'accessToken'> & { accessToken?: string },
+    change?: LinkChange,
+    asSeen?: WhatsAppNumber,
   ): Promise<WhatsAppNumberDto> {
-    const number = await this.getOrThrow(organizationId, id);
-    const updated = await this.prisma.whatsAppNumber.update({
-      where: { id: number.id },
-      data: {
-        ...data,
-        ...(data.accessToken !== undefined
-          ? { accessToken: this.credentials.encrypt(data.accessToken) }
-          : {}),
-      },
-      include: NUMBER_INCLUDE,
+    await this.getOrThrow(organizationId, id);
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const before = change && (await lockNumber(tx, id));
+      if (asSeen && !(before && isSameLink(before, asSeen))) throw new LinkChangedError();
+      // Names of people without a chat are kept only while an import runs.
+      if (before?.onPhoneApp && data.isConnected === false) await emptyHoldIn(tx, id);
+      const number = await tx.whatsAppNumber.update({
+        where: { id, organizationId },
+        data: {
+          ...data,
+          ...(data.accessToken !== undefined
+            ? { accessToken: this.credentials.encrypt(data.accessToken) }
+            : {}),
+        },
+        include: NUMBER_INCLUDE,
+      });
+      if (change && before) await recordLinkChange(tx, before, change);
+      return number;
     });
     this.realtime.emitNumberUpdated(organizationId, id);
     return this.toDto(updated, updated.assignments.map((a) => a.userId));
@@ -522,6 +687,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       isActive: n.isActive,
       isConnected: n.isConnected,
       metaLink: n.metaLink,
+      lastInboundAt: n.lastInboundAt,
       phoneApp: n.onPhoneApp
         ? {
             unlinkReason: n.unlinkReason,
@@ -549,6 +715,12 @@ export class NumberDeletedError extends NotFoundException {
     super('WhatsApp number not found');
   }
 }
+
+/** Somebody connected or disconnected the number while Meta was asked about it. */
+class LinkChangedError extends Error {}
+
+const isSameLink = (a: WhatsAppNumber, b: WhatsAppNumber): boolean =>
+  a.accessToken === b.accessToken && a.linkChangedAt?.getTime() === b.linkChangedAt?.getTime();
 
 /** Added with IDs and a token from Meta. Those from Meta's own signup window look the same to us. */
 export const isTypedIn = (n: Pick<WhatsAppNumber, 'provider' | 'onPhoneApp'>): boolean =>

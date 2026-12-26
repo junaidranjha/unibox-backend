@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ConversationStatus } from '@prisma/client';
+import { ConversationStatus, OutageResult } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -67,6 +67,19 @@ export class LastNoteDto {
   @ApiProperty() createdAt!: Date;
 }
 
+export const REPLY_BLOCKS = ['TOO_LATE', 'NOT_YET', 'NOT_SINCE', 'REFUSED'] as const;
+export type ReplyBlock = (typeof REPLY_BLOCKS)[number];
+
+/** A time in which the number of a chat did not work, so messages may be missing in it. */
+export class ChatGapDto {
+  @ApiProperty() id!: string;
+  @ApiProperty({ description: 'The last message that arrived on the number before it' }) from!: Date;
+  @ApiProperty() to!: Date;
+  @ApiProperty({ enum: OutageResult }) result!: OutageResult;
+  @ApiProperty({ nullable: true, type: Date, description: 'When somebody looked on the phone' }) checkedAt!: Date | null;
+  @ApiProperty({ nullable: true, type: String }) checkedByName!: string | null;
+}
+
 export class ConversationDto {
   @ApiProperty() id!: string;
   @ApiProperty() whatsappNumberId!: string;
@@ -86,6 +99,12 @@ export class ConversationDto {
   canReply!: boolean;
   @ApiPropertyOptional({ description: 'When canReply ends, unless the customer writes again' })
   canReplyUntil?: Date | null;
+  @ApiPropertyOptional({
+    enum: REPLY_BLOCKS,
+    description:
+      'Why canReply is false. TOO_LATE: the last 24 hours are over. NOT_YET: the customer has not written since the number was connected. NOT_SINCE: not since it was connected again. REFUSED: WhatsApp refused a reply although the customer wrote in time',
+  })
+  replyBlock?: ReplyBlock | null;
   @ApiProperty({ type: [LabelDto] }) labels!: LabelDto[];
   @ApiProperty({ type: ConversationContactDto }) contact!: ConversationContactDto;
   @ApiPropertyOptional({ type: ConversationAssignmentDto })

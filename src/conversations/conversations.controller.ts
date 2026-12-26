@@ -14,6 +14,7 @@ import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { ConversationsService } from './conversations.service';
 import { NotesService } from './notes.service';
 import {
+  ChatGapDto,
   ConversationCountsDto,
   ConversationDto,
   CreateNoteDto,
@@ -62,6 +63,12 @@ export class ConversationsController {
     @Param('id') id: string,
   ): Promise<ConversationDto[]> {
     return this.conversations.related(user, id);
+  }
+
+  /** Times in which the number of this chat did not work, so messages may be missing. */
+  @Get(':id/gaps')
+  gaps(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ChatGapDto[]> {
+    return this.conversations.gaps(user, id);
   }
 
   @Get(':id/notes')

@@ -28,6 +28,8 @@ export class FakeMeta {
   readonly ownAppId = '1';
   /** The Meta app the tokens were made for. It is the one that `subscribed` is about. */
   appId = '1';
+  /** What Meta says about sending, for numbers that are not in here: that they can. */
+  readonly health = new Map<string, { can_send_message: string; entities?: object[] }>();
   /** Requests whose path contains this get this status instead. */
   broken: { path: string; status: number; code?: number } | null = null;
   /** Answers to requests whose path contains this break off halfway, after status 200. */
@@ -129,6 +131,9 @@ export class FakeMeta {
     }
     const phone = account.phones.find((p) => p.id === id);
     if (!phone) return refuse(400, 100, 33);
+    if (!what && url.searchParams.get('fields') === 'health_status') {
+      return send(200, { id, health_status: this.health.get(id) ?? { can_send_message: 'AVAILABLE', entities: [] } });
+    }
     if (!what) return send(200, { id, is_on_biz_app: phone.is_on_biz_app, platform_type: phone.platform_type });
     const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
     if (what === 'smb_app_data') {

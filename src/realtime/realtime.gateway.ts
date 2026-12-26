@@ -38,6 +38,7 @@ export const SOCKET_EVENTS = {
   CONVERSATION_TYPING: 'conversation.typing',
   NOTE_CREATED: 'note.created',
   NUMBER_UPDATED: 'number.updated',
+  NUMBER_ASKED: 'number.asked',
   WORKSPACE_DELETED: 'workspace.deleted',
 } as const;
 
@@ -200,6 +201,15 @@ export class RealtimeGateway
       .catch((err) =>
         this.logger.error(`Dropped number.updated for ${numberId}: ${(err as Error).message}`),
       );
+  }
+
+  /** An agent asks these owners and admins to look at a number that does not work. */
+  emitNumberAsked(
+    organizationId: string,
+    userIds: string[],
+    payload: { numberId: string; askedByName: string },
+  ): void {
+    this.emitToMembers(organizationId, userIds, SOCKET_EVENTS.NUMBER_ASKED, payload);
   }
 
   /**

@@ -214,10 +214,68 @@ suite('chat rules on a real database', () => {
       expect(await row(id)).toMatchObject({ waitingSince: null, unreadCount: 0 });
     });
 
+    const fromGateway = (waMessageId: string, text: string, timestamp: Date) => ({
+      organizationId: orgId,
+      waMessageId,
+      direction: MessageDirection.INBOUND,
+      type: MessageType.TEXT,
+      text,
+      timestamp,
+    });
+
+    it('starts for a customer a QR number missed, also when fetching the chat fails halfway at first', async () => {
+      const id = await chat('5551003');
+      await chats.updateStatus(owner, id, ConversationStatus.RESOLVED);
+      const missed = { settledAt: ago(3 * 60 * MINUTE), until: ago(MINUTE) };
+      const fetched = [
+        fromGateway('m-1', 'long before', ago(DAY)),
+        fromGateway('m-2', 'are you there?', ago(60 * MINUTE)),
+        fromGateway('m-3', 'hello?', ago(30 * MINUTE)),
+      ];
+      const fetchAgain = async () => {
+        await chats.settle([id], missed.settledAt);
+        await chats.recordHistory(id, fetched, missed);
+        await chats.settleHistory(id, missed);
+      };
+      const crash = jest.spyOn(chats, 'markMissed').mockRejectedValueOnce(new Error('crash'));
+      await expect(fetchAgain()).rejects.toThrow('crash');
+      crash.mockRestore();
+      expect(await db.message.count({ where: { conversationId: id } })).toBe(0);
+      await fetchAgain();
+      await fetchAgain();
+      expect(await row(id)).toMatchObject({ status: 'OPEN', unreadCount: 2, waitingSince: fetched[1].timestamp });
+    });
+
+    it('and a fetched chat and live messages in it do not block each other', async () => {
+      const id = await chat('5551904');
+      const missed = { settledAt: ago(3 * 60 * MINUTE), until: new Date(Date.now() + MINUTE) };
+      for (let round = 0; round < 5; round++) {
+        const all = Array.from({ length: 12 }, (_, i) => fromGateway(`b-${round}-${i}`, `Message ${i}`, ago((60 - i) * MINUTE)));
+        await Promise.all([
+          chats.recordHistory(id, all, missed),
+          ...[...all].reverse().map((m) => chats.recordInboundMessage({ ...m, conversationId: id })),
+        ]);
+      }
+      expect(await db.message.count({ where: { conversationId: id } })).toBe(60);
+      expect((await row(id)).unreadCount).toBe(60);
+    });
+
+    it('keeps a fetched file for a message that was stored without one, and shows the newest message', async () => {
+      const id = await chat('5551905');
+      const [photo, last] = [{ ...fromGateway('f-1', '', ago(DAY)), type: MessageType.IMAGE }, fromGateway('f-2', 'the newest', ago(60 * MINUTE))];
+      const nothing = { settledAt: new Date(), until: null };
+      expect(await chats.recordHistory(id, [last, photo], nothing)).toHaveLength(2);
+      expect(await chats.recordHistory(id, [{ ...photo, mediaUrl: 'media/x' }, last], nothing)).toEqual([]);
+      expect(await chats.recordHistory(id, [], nothing)).toEqual([]);
+      expect(await db.message.findFirst({ where: { waMessageId: 'f-1' } })).toMatchObject({ mediaUrl: 'media/x' });
+      expect(await row(id)).toMatchObject({ lastMessagePreview: 'the newest', unreadCount: 0 });
+    });
+
     it('is the same as before after Resolve and Undo', async () => {
       const id = await chat('5551002');
-      await receive(id, 'an old question', ago(90 * DAY));
-      await chats.settleHistory(id); // imported history is not waiting
+      const nothing = { settledAt: new Date(), until: null };
+      await chats.recordHistory(id, [fromGateway('old-1', 'an old question', ago(90 * DAY))], nothing);
+      await chats.settleHistory(id, nothing); // imported history is not waiting
       expect((await row(id)).waitingSince).toBeNull();
       await chats.updateStatus(owner, id, ConversationStatus.RESOLVED);
       await chats.updateStatus(owner, id, ConversationStatus.OPEN);

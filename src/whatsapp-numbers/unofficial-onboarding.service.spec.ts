@@ -20,6 +20,7 @@ function numbersMock() {
   return {
     create: jest.fn(),
     setConnected: jest.fn(),
+    hasMissed: jest.fn().mockResolvedValue(false),
     replaceSession: jest.fn(),
     dropSession: jest.fn(),
     assertPhoneIsNew: jest.fn(),
@@ -121,7 +122,7 @@ describe('UnofficialOnboardingService', () => {
     const res = await svc.getConnectionStatus('org1', 'n1');
 
     expect(res.connected).toBe(true);
-    expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true);
+    expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true, expect.objectContaining({ kind: 'back' }));
   });
 
   it('unlinks another phone at once and forgets its session', async () => {
@@ -306,7 +307,7 @@ describe('UnofficialOnboardingService', () => {
         await svc.handleSessionStatus(number(), 'ready');
         jest.runAllTimers();
 
-        expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true);
+        expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', true, expect.objectContaining({ kind: 'back' }));
         expect(historySync.syncInBackground).toHaveBeenCalledTimes(1);
       } finally {
         jest.useRealTimers();
@@ -328,8 +329,8 @@ describe('UnofficialOnboardingService', () => {
       jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
       await svc.handleSessionStatus(number({ isConnected: true }), 'failed');
       expect(numbers.setConnected.mock.calls).toEqual([
-        ['org1', 'n1', false],
-        ['org1', 'n1', false],
+        ['org1', 'n1', false, expect.objectContaining({ kind: 'lost', cause: 'QR' })],
+        ['org1', 'n1', false, expect.objectContaining({ kind: 'lost', cause: 'QR' })],
       ]);
     });
 
@@ -489,7 +490,7 @@ describe('UnofficialOnboardingService', () => {
         'http://gw.internal:3000/sessions/sess1/logout',
         'http://gw.internal:3000/sessions/sess1/logout',
       ]);
-      expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', false);
+      expect(numbers.setConnected).toHaveBeenCalledWith('org1', 'n1', false, { kind: 'ended here' });
     });
   });
 });

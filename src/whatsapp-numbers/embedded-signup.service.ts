@@ -2,12 +2,14 @@ import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from 'src/config/env.schema';
 import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
+import { PhoneAppService } from './phone-app.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 
@@ -17,6 +19,7 @@ export class EmbeddedSignupService {
     private readonly config: ConfigService<Env, true>,
     private readonly numbers: WhatsAppNumbersService,
     private readonly whatsapp: WhatsAppService,
+    private readonly phoneApp: PhoneAppService,
   ) {}
 
   /**
@@ -47,10 +50,16 @@ export class EmbeddedSignupService {
       displayName: phone.verifiedName || phone.displayPhone,
       accessToken,
     });
+    const saved = await this.numbers.getEntity(params.organizationId, number.id);
     try {
       await this.subscribeWaba(params.wabaId, accessToken);
+      await this.numbers.getEntity(params.organizationId, number.id); // nobody deleted it meanwhile
     } catch (err) {
-      await this.numbers.remove(params.organizationId, number.id);
+      await this.numbers.remove(params.organizationId, number.id).catch((e: unknown) => {
+        if (!(e instanceof NotFoundException)) throw e;
+      });
+      // Meta may have started all the same.
+      void this.phoneApp.stopAfterDelete([saved]);
       throw err;
     }
     return number;

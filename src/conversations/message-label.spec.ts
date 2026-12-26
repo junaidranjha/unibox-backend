@@ -46,6 +46,7 @@ describe('message labels', () => {
 
   it('knows that a tapped button waits for an answer and an old reaction does not', () => {
     expect(expectsReply(SYSTEM, { type: 'button', button: { text: 'Yes' } })).toBe(true);
+    expect(expectsReply(SYSTEM, { type: 'media_placeholder' })).toBe(true);
     expect(expectsReply(SYSTEM, { type: 'reaction', reaction: { emoji: '👍' } })).toBe(false);
   });
 });

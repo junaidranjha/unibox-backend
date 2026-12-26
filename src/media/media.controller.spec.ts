@@ -95,7 +95,7 @@ describe('media endpoint', () => {
   it('rejects missing, tampered, reused and expired signatures', async () => {
     const url = link('video');
     await http().get('/api/v1/media/video').expect(403);
-    await http().get(url.replace(/sig=./, 'sig=_')).expect(403);
+    await http().get(url.replace(/sig=(.)/, (_m, first) => `sig=${first === '_' ? '-' : '_'}`)).expect(403);
     await http().get(url.replace(/exp=(\d+)/, (_m, e) => `exp=${Number(e) + 900}`)).expect(403);
     await http().get(url.replace('/video?', '/html?')).expect(403);
     await http().get(`${url}&sig=x`).expect(403);

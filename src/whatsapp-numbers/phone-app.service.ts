@@ -15,6 +15,7 @@ import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type { MetaPhone, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
+import { Cause, DOUBTED } from './number-outages';
 import { PhoneImportService } from './phone-import.service';
 import { isTypedIn, WhatsAppNumbersService } from './whatsapp-numbers.service';
 
@@ -62,6 +63,7 @@ export class PhoneAppService {
    */
   async connect(params: {
     organizationId: string;
+    userId: string;
     code: string;
     wabaId: string;
     phoneNumberId?: string;
@@ -74,7 +76,7 @@ export class PhoneAppService {
 
     const ids = { phoneNumberId: phone.id, wabaId, displayPhone: phone.displayPhone, accessToken };
     const { id } = before
-      ? await this.numbers.startLinkAgain(organizationId, before.id, ids)
+      ? await this.numbers.startLinkAgain(organizationId, before.id, ids, params.userId)
       : await this.numbers.create(organizationId, {
           ...ids,
           displayName: phone.verifiedName || phone.displayPhone,
@@ -116,7 +118,12 @@ export class PhoneAppService {
       if (err instanceof MetaRefusedError) return false;
       throw err;
     }
-    if (number.isConnected) return true;
+    if (number.isConnected) {
+      // Meta accepts the saved access again, or somebody tries to repair a number that failed a test.
+      const change = { kind: 'back', at: new Date(), fetching: false } as const;
+      await this.numbers.recordChange(number, change, [Cause.ACCESS, ...DOUBTED]);
+      return true;
+    }
     await this.numbers.setLink(number, true, new Date());
     this.resumeImport(number);
     return true;
@@ -187,9 +194,7 @@ export class PhoneAppService {
         const isOurs = await this.whatsapp.isSubscribedAtMeta(wabaId, token);
         if (isOurs === false) return null;
         if (isOurs && (await this.whatsapp.isOwnMetaToken(token))) {
-          await this.whatsapp.unsubscribeFromMeta(wabaId, token);
-          // Somebody may have added a number of this account while Meta was asked.
-          if (await this.isNeeded(wabaId)) await this.whatsapp.subscribeToMeta(wabaId, token);
+          await this.endSubscription(wabaId, token);
           return null;
         }
         problem = isOurs ? "the access token is another app's" : 'META_APP_ID or META_APP_SECRET is not set';
@@ -199,6 +204,25 @@ export class PhoneAppService {
       }
     }
     return problem;
+  }
+
+  /**
+   * Somebody can add or connect a number of this account while Meta is asked, and get no messages then. So
+   * look again after each answer. Throws only when Meta did not end the subscription.
+   */
+  private async endSubscription(wabaId: string, token: string, leaving: string[] = []): Promise<void> {
+    await this.whatsapp.unsubscribeFromMeta(wabaId, token);
+    if (!(await this.isNeeded(wabaId, leaving))) return;
+    try {
+      await this.whatsapp.subscribeToMeta(wabaId, token);
+    } catch (err) {
+      this.logger.error(
+        `Account ${wabaId} has a new number, but its events could not be started again: ${(err as Error).message}`,
+      );
+      await this.numbers.markEventsStopped(wabaId);
+      return;
+    }
+    if (!(await this.isNeeded(wabaId, leaving))) await this.whatsapp.unsubscribeFromMeta(wabaId, token);
   }
 
   /** The same as stopBeforeDelete for a workspace that is deleted with all its numbers. */
@@ -261,8 +285,9 @@ export class PhoneAppService {
         isSettled = false;
         continue;
       }
-      this.logger.log(`Number ${number.id} unlinked: ${reason}`);
-      await this.numbers.setLink(number, false, at, reason);
+      if (await this.numbers.setLinkIfUnchanged(number, false, at, reason)) {
+        this.logger.log(`Number ${number.id} unlinked: ${reason}`);
+      } else isSettled = false;
     }
     return isSettled;
   }
@@ -274,8 +299,7 @@ export class PhoneAppService {
       // Without a reason it is still being connected here.
       if (!number.unlinkReason || number.unlinkReason === UnlinkReason.HERE || isOutdated(number, at)) continue;
       if (!(await this.stillLinked(number))) continue;
-      await this.numbers.setLink(number, true, at);
-      this.resumeImport(number);
+      if (await this.numbers.setLinkIfUnchanged(number, true, at)) this.resumeImport(number);
     }
     return true;
   }
@@ -303,16 +327,18 @@ export class PhoneAppService {
     }
   }
 
-  /** Meta sends events per account, not per number. Numbers of all workspaces count. */
+  /**
+   * Meta sends events per account, not per number. Numbers of all workspaces count. One that is `leaving`
+   * counts only when somebody connected it again.
+   */
   private async isNeeded(wabaId: string, leaving: string[] = []): Promise<boolean> {
     const others = await this.prisma.whatsAppNumber.count({
       where: {
         wabaId,
         provider: WhatsAppProvider.META,
-        id: { notIn: leaving },
         OR: [
           { isConnected: true },
-          { onPhoneApp: true, unlinkReason: null }, // connecting now
+          { onPhoneApp: true, unlinkReason: null, id: { notIn: leaving } }, // connecting now
           { onPhoneApp: false }, // its messages count, also while it is not connected
         ],
       },
@@ -325,7 +351,7 @@ export class PhoneAppService {
     if (!number.wabaId) return;
     try {
       if (await this.isNeeded(number.wabaId, leaving)) return;
-      await this.whatsapp.unsubscribeFromMeta(number.wabaId, this.credentials.decrypt(number.accessToken));
+      await this.endSubscription(number.wabaId, this.credentials.decrypt(number.accessToken), leaving);
     } catch (err) {
       this.logger.warn(`Events of number ${number.id} not stopped at Meta: ${(err as Error).message}`);
     }

@@ -19,6 +19,8 @@ import {
   TOKEN_REFUSED,
   WhatsAppSendError,
 } from 'src/whatsapp/send-error';
+import { NumberBlocksService } from 'src/whatsapp-numbers/number-blocks.service';
+import { cannotSend, Cause } from 'src/whatsapp-numbers/number-outages';
 import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { ConversationsService, type ConversationRow } from 'src/conversations/conversations.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
@@ -47,6 +49,7 @@ export class MessagesService {
     private readonly storage: MediaStorageService,
     private readonly credentials: CredentialsService,
     private readonly numbers: WhatsAppNumbersService,
+    private readonly blocks: NumberBlocksService,
   ) {}
 
   async send(
@@ -136,6 +139,13 @@ export class MessagesService {
     if (!number.isConnected) {
       throw new BadRequestException(`${number.displayName} is not connected, so nothing was sent.`);
     }
+    const reason = await cannotSend(this.prisma, number);
+    if (reason === Cause.BLOCKED) {
+      throw new BadRequestException(`WhatsApp has blocked sending from ${number.displayName}, so nothing was sent.`);
+    }
+    if (reason) {
+      throw new BadRequestException(`Meta no longer accepts the access to ${number.displayName}, so nothing was sent.`);
+    }
     if (!this.conversations.toDto(conv).canReply) throw new BadRequestException(ANSWER_ON_PHONE);
     return { conv, number };
   }
@@ -166,6 +176,7 @@ export class MessagesService {
       } else if (code === TOKEN_REFUSED && (await this.numbers.tokenRefused(number))) {
         failure = { reason: NEEDS_NEW_TOKEN, canRetry: true };
       }
+      await this.blocks.noteRefusal(number, code);
       result = await this.conversations.markMessageFailed(message.id, failure);
     }
     const dto = this.dto(result);

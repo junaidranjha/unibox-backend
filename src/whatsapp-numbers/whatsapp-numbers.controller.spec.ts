@@ -18,6 +18,9 @@ it('stops the provider before deleting the number', async () => {
     {} as never,
     phoneApp as never,
     {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   await controller.remove({ organizationId: 'org1' } as AuthenticatedUser, 'n1');
   expect(calls).toEqual(['logout', 'stop events', 'remove', 'stop the rest']);
@@ -29,7 +32,7 @@ it('refuses numbers with Meta details while that is switched off', () => {
   const numbers = { connectMeta: jest.fn() };
   const none = {} as never;
   const config = { get: (key: string) => key !== 'META_DETAILS_ENABLED' };
-  const controller = new WhatsAppNumbersController(numbers as never, none, none, none, none, none, config as never);
+  const controller = new WhatsAppNumbersController(numbers as never, none, none, none, none, none, config as never, none, none, none);
   expect(() => controller.create({ organizationId: 'org1' } as AuthenticatedUser, {} as never)).toThrow('not available');
   expect(numbers.connectMeta).not.toHaveBeenCalled();
 });

@@ -120,7 +120,7 @@ export class HistoryProcessor extends SavedEventWorker {
     const { changed, unreadable } = await this.importedChats.store(
       number,
       withoutFiles,
-      number.linkChangedAt ?? number.createdAt,
+      await this.imports.missedMessages(number),
     );
     await this.fetchFiles(number, chats.flatMap((c) => c.messages));
     // With more, the app loads its lists again after the event about the number.

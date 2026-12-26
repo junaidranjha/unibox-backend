@@ -1,5 +1,5 @@
 import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
-import { ImportState, Prisma, type PhoneImport, type WhatsAppNumber } from '@prisma/client';
+import { ImportState, OutageResult, Prisma, WhatsAppProvider, type PhoneImport, type WhatsAppNumber } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { emptyHold, HOLD_MS, shortenHold } from 'src/conversations/held-names';
@@ -8,6 +8,7 @@ import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type { MetaContactChange, PhoneAppSync } from 'src/whatsapp/whatsapp.types';
+import { missedMessages, recordImportResult, type Missed } from './number-outages';
 
 /** The year 9999: later times cannot be stored. */
 export const LAST_SECOND = 253_402_300_800;
@@ -21,6 +22,8 @@ const LONGEST_WAIT_MS = 60 * MINUTE;
 const MAX_ATTEMPTS = 8;
 /** Nothing new for this long means Meta has stopped. */
 const STALLED_AFTER_MS = DAY;
+/** Copying the chats of a QR number takes less than this. */
+const QR_FETCH_MS = 2 * 60 * MINUTE;
 const UPSERT_SIZE = 1000;
 /** More chats than this at once, and the app loads its lists again instead. */
 export const MAX_PUBLISHED = 50;
@@ -89,11 +92,32 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
       });
       for (const state of stalled) {
         await this.save(state, { historyState: ImportState.STALLED, finishedAt: new Date() });
+        await recordImportResult(this.prisma, state.whatsappNumberId);
         await emptyHold(this.prisma, state.whatsappNumberId);
         this.realtime.emitNumberUpdated(state.organizationId, state.whatsappNumberId);
       }
+      await this.giveUpOnQr();
     } catch (err) {
       this.logger.error(`Phone imports not checked: ${(err as Error).message}`);
+    }
+  }
+
+  /** The server stopped while it copied the chats of a QR number. Nobody goes on with that. */
+  private async giveUpOnQr(): Promise<void> {
+    const stuck = await this.prisma.numberOutage.findMany({
+      where: {
+        result: OutageResult.FETCHING,
+        endedAt: { lt: new Date(Date.now() - QR_FETCH_MS) },
+        whatsappNumber: { provider: WhatsAppProvider.UNOFFICIAL },
+      },
+      take: 100,
+    });
+    for (const { id, organizationId, whatsappNumberId } of stuck) {
+      await this.prisma.numberOutage.updateMany({
+        where: { id, result: OutageResult.FETCHING },
+        data: { result: OutageResult.NOTHING },
+      });
+      this.realtime.emitNumberUpdated(organizationId, whatsappNumberId);
     }
   }
 
@@ -153,7 +177,10 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
     };
     const giveUp = async (): Promise<true> => {
       await settle({ [field]: ImportState.FAILED, ...(part === 'history' ? { finishedAt: new Date() } : {}) });
-      if (part === 'history') await emptyHold(this.prisma, number.id);
+      if (part === 'history') {
+        await recordImportResult(this.prisma, number.id);
+        await emptyHold(this.prisma, number.id);
+      }
       return true;
     };
     if (over) return giveUp();
@@ -187,6 +214,15 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
 
   // ---------- what arrived ----------
 
+  /** Which of the messages that this import brings are new to the team. */
+  async missedMessages(number: WhatsAppNumber): Promise<Missed> {
+    const current = await this.prisma.phoneImport.findUnique({
+      where: { whatsappNumberId: number.id },
+      select: { startedAt: true },
+    });
+    return missedMessages(this.prisma, number.id, number.linkChangedAt ?? number.createdAt, current?.startedAt);
+  }
+
   /**
    * Pieces arrive in any order and more than once, so the progress only ever goes up, messages are
    * counted where they are stored, and what is left out is remembered per piece. Meta ends with 100.
@@ -211,6 +247,7 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
         "progress" = GREATEST("progress", ${progress}),
         "lastEventAt" = ${now}
       WHERE "whatsappNumberId" = ${id}`;
+    await recordImportResult(this.prisma, id);
     if (progress >= 100) await shortenHold(this.prisma, id);
     this.realtime.emitNumberUpdated(organizationId, id);
   }
@@ -221,6 +258,7 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
       where: { whatsappNumberId: id, historyState: { not: ImportState.DONE } },
       data: { historyState: ImportState.DECLINED, finishedAt: new Date(), lastEventAt: new Date() },
     });
+    await recordImportResult(this.prisma, id);
     await emptyHold(this.prisma, id);
     this.realtime.emitNumberUpdated(organizationId, id);
   }

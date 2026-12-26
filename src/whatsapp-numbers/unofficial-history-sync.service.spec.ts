@@ -5,6 +5,7 @@ it('refuses history sync while QR numbers are off', async () => {
   const numbers = { getEntity: jest.fn() };
   const svc = new UnofficialHistorySyncService(
     { get: () => false } as never,
+    {} as never,
     numbers as never,
     {} as never,
     {} as never,
@@ -21,6 +22,7 @@ it('refuses to import from a number that is not connected, whose phone may be th
   const fetchSpy = jest.spyOn(globalThis, 'fetch');
   const svc = new UnofficialHistorySyncService(
     { get: () => true } as never,
+    {} as never,
     numbers as never,
     {} as never,
     {} as never,
@@ -39,6 +41,7 @@ it.each([
   const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body, { status }));
   const svc = new UnofficialHistorySyncService(
     { get: () => 'http://gateway.test' } as never,
+    {} as never,
     {} as never,
     {} as never,
     {} as never,

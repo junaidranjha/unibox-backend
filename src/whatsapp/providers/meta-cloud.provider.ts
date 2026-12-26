@@ -8,12 +8,13 @@ import type {
   DownloadMediaRequest,
   MetaPhone,
   PhoneAppSync,
+  SendingHealth,
   SendMediaRequest,
   SendTextRequest,
   SendTextResponse,
   WhatsAppRoute,
 } from '../whatsapp.types';
-import { type CloudError, describeError, describeRefusal, RATE_LIMITS } from '../send-error';
+import { APP_LIMIT, type CloudError, describeError, describeRefusal, RATE_LIMITS } from '../send-error';
 import {
   fetchFile,
   lookUpMedia,
@@ -60,8 +61,16 @@ export class MetaRefusedError extends Error {
   }
 }
 
-/** Meta wants fewer requests for a while, so asking about other numbers does not help either. */
-export class MetaLimitedError extends ServiceUnavailableException {}
+/** Meta wants fewer requests for a while. */
+export class MetaLimitedError extends ServiceUnavailableException {
+  /** A limit of our app, so asking about other numbers does not help either. The others are about one account. */
+  readonly isForAll: boolean;
+
+  constructor(message: string, code: number | undefined) {
+    super(message);
+    this.isForAll = code === undefined || code === APP_LIMIT;
+  }
+}
 
 @Injectable()
 export class MetaCloudProvider implements IWhatsAppProvider {
@@ -201,6 +210,24 @@ export class MetaCloudProvider implements IWhatsAppProvider {
     return phone.is_on_biz_app === true && phone.platform_type === 'CLOUD_API';
   }
 
+  /**
+   * Whether Meta lets a number send, as a whole: a limit on new chats still counts as sending. Null in stub
+   * mode. https://developers.facebook.com/documentation/business-messaging/whatsapp/support/health-status
+   */
+  async sendingHealth(phoneNumberId: string, accessToken: string): Promise<SendingHealth | null> {
+    if (this.stubMode) return null;
+    const { health_status: health } = await this.graph<{
+      health_status?: { can_send_message?: string; entities?: Array<{ errors?: Array<{ error_code?: number }> }> };
+    }>('GET', phoneNumberId, { accessToken, query: { fields: 'health_status' } });
+    if (typeof health?.can_send_message !== 'string') throw new ServiceUnavailableException(NO_ANSWER);
+    const errors = (health.entities ?? []).flatMap((e) => e?.errors ?? []);
+    return {
+      canSend: health.can_send_message !== 'BLOCKED',
+      isUnlimited: health.can_send_message === 'AVAILABLE',
+      codes: errors.map((e) => Number(e?.error_code)).filter((code) => Number.isFinite(code)),
+    };
+  }
+
   /** Ask Meta to copy names or older chats from the phone. Returns the id Meta's support asks for. */
   async requestPhoneAppSync(
     phoneNumberId: string,
@@ -245,7 +272,9 @@ export class MetaCloudProvider implements IWhatsAppProvider {
     const refused = new MetaRefusedError(what, res.status, answer?.error);
     const { code } = refused;
     this.logger.warn(res.ok ? `${what} got only part of an answer` : refused.message);
-    if (res.status === 429 || (code !== undefined && RATE_LIMITS.has(code))) throw new MetaLimitedError(NO_ANSWER);
+    if (res.status === 429 || (code !== undefined && RATE_LIMITS.has(code))) {
+      throw new MetaLimitedError(NO_ANSWER, code);
+    }
     if (res.ok || res.status >= 500) throw new ServiceUnavailableException(NO_ANSWER);
     throw refused;
   }

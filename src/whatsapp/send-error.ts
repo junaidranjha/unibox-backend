@@ -25,7 +25,9 @@ const UNREACHABLE = 'WhatsApp could not be reached.';
 const REPLY_WINDOW_CLOSED = 131047;
 /** Meta's code for an access token that is wrong, has run out or was withdrawn. */
 export const TOKEN_REFUSED = 190;
-/** For numbers added with Meta details, where a new token helps. The frontend adds who can reconnect it. */
+/** WhatsApp has locked or restricted the business account, so none of its numbers can send. */
+export const ACCOUNT_BLOCKED = new Set([368, 131031]);
+/** For numbers of Meta, where renewing the access helps. The frontend adds who can reconnect it. */
 export const NEEDS_NEW_TOKEN = 'Meta no longer accepts the access token of this number.';
 /** For numbers next to the WhatsApp Business app. The frontend puts "Not sent." before it. */
 export const ANSWER_ON_PHONE =
@@ -54,8 +56,10 @@ const CLOUD_REASONS: Record<number, { reason: string; canRetry: boolean }> = {
   368: { reason: 'WhatsApp has temporarily restricted this number.', canRetry: true },
   [TOKEN_REFUSED]: { reason: 'The connection to this number has expired. An admin needs to renew it.', canRetry: true },
 };
+/** Our app asks Meta too much, for all accounts together. */
+export const APP_LIMIT = 4;
 /** Meta sends some of these with status 400. */
-export const RATE_LIMITS = new Set([4, 80007, 130429, 131048, 131056]);
+export const RATE_LIMITS = new Set([APP_LIMIT, 80007, 130429, 131048, 131056]);
 const TOO_FAST = 'Too many messages were sent in a short time. Wait a minute, then try again.';
 
 /** Explain a Cloud API error, from a refused request or a later "failed" status event. */

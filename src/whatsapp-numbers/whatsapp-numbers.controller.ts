@@ -18,11 +18,24 @@ import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { Env } from 'src/config/env.schema';
 import { EmbeddedSignupService } from './embedded-signup.service';
+import { NumberBlocksService } from './number-blocks.service';
+import { NumberOutagesService } from './number-outages.service';
+import { NumberTestsService } from './number-tests.service';
 import { PhoneAppService } from './phone-app.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { NumberDeletedError, WhatsAppNumbersService } from './whatsapp-numbers.service';
+import {
+  AnswerTestDto,
+  GapCheckedDto,
+  HideNoticeDto,
+  HideQuietDto,
+  HideTestDto,
+  ListedNumberDto,
+  SetCheckerDto,
+  TestIdDto,
+} from './dto/number-outage.dto';
 import {
   AssignUsersDto,
   ConnectionStatusDto,
@@ -49,11 +62,88 @@ export class WhatsAppNumbersController {
     private readonly historySync: UnofficialHistorySyncService,
     private readonly phoneApp: PhoneAppService,
     private readonly config: ConfigService<Env, true>,
+    private readonly outages: NumberOutagesService,
+    private readonly tests: NumberTestsService,
+    private readonly blocks: NumberBlocksService,
   ) {}
 
   @Get()
-  list(@CurrentUser() user: AuthenticatedUser): Promise<WhatsAppNumberDto[]> {
-    return this.numbers.list(user);
+  async list(@CurrentUser() user: AuthenticatedUser): Promise<ListedNumberDto[]> {
+    return this.outages.addTo(user, await this.numbers.list(user));
+  }
+
+  /** Close the notice about a number that does not work, or works again. Only for you. */
+  @Post(':id/outage/hide')
+  hideNotice(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: HideNoticeDto,
+  ): Promise<void> {
+    return this.outages.hide(user, id, dto.outageId, dto.state);
+  }
+
+  /** Ask the owners and admins to look at a number that does not work. */
+  @Post(':id/outage/ask')
+  askToLook(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<void> {
+    return this.outages.ask(user, id);
+  }
+
+  /** Who looks on the phone for customers who wrote while the number did not work. */
+  @Post(':id/outage/checker')
+  @Roles(Role.OWNER, Role.ADMIN)
+  setChecker(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: SetCheckerDto,
+  ): Promise<void> {
+    return this.outages.setChecker(user.organizationId, id, dto.outageId, dto.userId);
+  }
+
+  @Post(':id/outage/checked')
+  @Roles(Role.OWNER, Role.ADMIN)
+  setChecked(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: GapCheckedDto,
+  ): Promise<void> {
+    return this.outages.setChecked(user.organizationId, id, dto.outageId, user.userId);
+  }
+
+  /** Ask Meta now whether it lets the number send again. */
+  @Post(':id/outage/check')
+  @Roles(Role.OWNER, Role.ADMIN)
+  checkAgain(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<void> {
+    return this.blocks.checkAgain(user.organizationId, id);
+  }
+
+  /** Close the notice that nothing arrives, for the rest of the day. Only for you. */
+  @Post(':id/quiet/hide')
+  hideQuiet(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: HideQuietDto): Promise<void> {
+    return this.outages.hideQuiet(user, id, new Date(dto.since));
+  }
+
+  /** You have just sent a message to this number from another phone. */
+  @Post(':id/test')
+  startTest(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<void> {
+    return this.tests.start(user, id);
+  }
+
+  /** What that phone shows beside a message that did not arrive here. */
+  @Post(':id/test/answer')
+  answerTest(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: AnswerTestDto): Promise<void> {
+    return this.tests.answer(user, id, dto.testId, dto.ticks);
+  }
+
+  /** Take back "two ticks", right after it. */
+  @Post(':id/test/undo')
+  undoTest(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: TestIdDto): Promise<void> {
+    return this.tests.undo(user, id, dto.testId);
+  }
+
+  /** Close a notice about a test. Only for you. */
+  @Post(':id/test/hide')
+  hideTest(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: HideTestDto): Promise<void> {
+    return this.outages.hideTest(user, id, dto.testId, dto.notice);
   }
 
   @Post()
@@ -123,7 +213,7 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: PhoneAppConnectDto,
   ): Promise<WhatsAppNumberDto> {
-    return this.phoneApp.connect({ organizationId: user.organizationId, ...dto });
+    return this.phoneApp.connect({ organizationId: user.organizationId, userId: user.userId, ...dto });
   }
 
   @Get('360dialog/onboarding-url')
@@ -195,7 +285,10 @@ export class WhatsAppNumbersController {
       const problem = await this.stopIfDeleted(this.numbers.receiveFromMeta(user.organizationId, id));
       return problem ? { status: 'not_receiving', connected: false, problem } : { status: 'ready', connected: true };
     }
-    return this.unofficial.reconnect(user.organizationId, id);
+    await this.numbers.takeOutage(id, user.userId);
+    const status = await this.unofficial.reconnect(user.organizationId, id);
+    if (status.connected) await this.numbers.confirmLink(user.organizationId, id);
+    return status;
   }
 
   /** Alternative to QR: request an 8-char pairing code for the given phone number. */

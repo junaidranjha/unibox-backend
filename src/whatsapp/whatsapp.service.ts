@@ -12,6 +12,7 @@ import type {
   DownloadMediaRequest,
   MetaPhone,
   PhoneAppSync,
+  SendingHealth,
   SendMediaRequest,
   SendTextRequest,
   SendTextResponse,
@@ -102,6 +103,10 @@ export class WhatsAppService {
 
   worksNextToPhoneApp(phoneNumberId: string, accessToken: string): Promise<boolean> {
     return this.meta.worksNextToPhoneApp(phoneNumberId, accessToken);
+  }
+
+  sendingHealthAtMeta(phoneNumberId: string, accessToken: string): Promise<SendingHealth | null> {
+    return this.meta.sendingHealth(phoneNumberId, accessToken);
   }
 
   requestPhoneAppSync(phoneNumberId: string, accessToken: string, what: PhoneAppSync): Promise<string | null> {

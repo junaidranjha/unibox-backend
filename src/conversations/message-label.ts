@@ -81,7 +81,8 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
 /** Whether a customer's message normally needs an answer: not finished calls or deleted messages. */
 export function expectsReply(type: MessageType, metadata: unknown): boolean {
   if (type !== MessageType.SYSTEM) return true;
-  if (tappedText(metadata)) return true;
+  // A placeholder is a photo, file or voice message that follows in a later event.
+  if (tappedText(metadata) || isMediaPlaceholder(metadata)) return true;
   const label = messageLabel(type, metadata) ?? '';
   return label.startsWith('Missed') || ['Sticker', 'Contact card', FORM_ANSWER, ONLY_ON_PHONE].includes(label);
 }

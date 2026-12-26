@@ -5,11 +5,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
+import { OutageCause, OutageResult, WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { parseSecretList, type Env } from 'src/config/env.schema';
 import { describeRefusal } from 'src/whatsapp/send-error';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
+import { lostBecause } from './number-outages';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { buildStubQr } from './stub-qr';
 import type {
@@ -306,7 +307,7 @@ export class UnofficialOnboardingService {
       await this.logoutSession(sessionId);
     }
     this.historyScheduled.delete(numberId); // a later re-link imports history again
-    return this.numbers.setConnected(organizationId, numberId, false);
+    return this.numbers.setConnected(organizationId, numberId, false, { kind: 'ended here' });
   }
 
   /** Best effort: unlink the device before its number is deleted. Never blocks the deletion. */
@@ -366,7 +367,7 @@ export class UnofficialOnboardingService {
       await this.numbers.dropSession(number.organizationId, number.id, sessionId);
     } else if (number.isConnected) {
       // Keep the session id: the next check tries to unlink the phone again.
-      await this.numbers.setConnected(number.organizationId, number.id, false);
+      await this.numbers.setConnected(number.organizationId, number.id, false, lostBecause(OutageCause.QR));
     }
   }
 
@@ -402,7 +403,7 @@ export class UnofficialOnboardingService {
   private async markDisconnected(number: WhatsAppNumber, status: string): Promise<void> {
     if (!number.isConnected) return;
     this.logger.warn(`Number ${number.id} session is ${status} — marking not connected`);
-    await this.numbers.setConnected(number.organizationId, number.id, false);
+    await this.numbers.setConnected(number.organizationId, number.id, false, lostBecause(OutageCause.QR));
   }
 
   /** Dev stub: serve a placeholder QR for a few polls, then report ready and connect the number. */
@@ -420,7 +421,9 @@ export class UnofficialOnboardingService {
       return { status: 'qr_ready', connected: false, qrCode: buildStubQr(`${sessionId}:${polls}`) };
     }
 
-    if (!isConnected) await this.numbers.setConnected(organizationId, numberId, true);
+    if (!isConnected) {
+      await this.numbers.setConnected(organizationId, numberId, true, { kind: 'back', at: new Date(), fetching: false });
+    }
     this.stubPolls.delete(numberId);
     return { status: 'ready', connected: true, qrCode: null };
   }
@@ -432,7 +435,10 @@ export class UnofficialOnboardingService {
     if (phone === 'wrong') {
       await this.rejectPhone(number);
     } else if (phone === 'right' && !number.isConnected) {
-      await this.numbers.setConnected(number.organizationId, number.id, true);
+      // Also when it came back by itself: people wrote meanwhile.
+      if (await this.numbers.hasMissed(number.id)) this.historyScheduled.delete(number.id);
+      const fetching = !this.historyScheduled.has(number.id);
+      await this.numbers.setConnected(number.organizationId, number.id, true, { kind: 'back', at: new Date(), fetching });
       this.scheduleHistorySync(number.organizationId, number.id);
     }
     // An already connected number was checked before, so a missing phone changes nothing.
@@ -450,7 +456,11 @@ export class UnofficialOnboardingService {
       () =>
         this.historySync
           .syncInBackground(organizationId, numberId)
-          .catch((err) => this.logger.warn(`No history for ${numberId}: ${(err as Error).message}`)),
+          .catch(async (err) => {
+            this.logger.warn(`No history for ${numberId}: ${(err as Error).message}`);
+            await this.numbers.recordFetched(organizationId, numberId, OutageResult.NOTHING);
+          })
+          .catch((err) => this.logger.error(`History of ${numberId}: ${(err as Error).message}`)),
       HISTORY_SYNC_DELAY_MS,
     ).unref();
   }

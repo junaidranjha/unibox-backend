@@ -24,6 +24,7 @@ import {
   type WebhookEventData,
   type WebhookJobData,
 } from 'src/queues/queue.constants';
+import { NumberBlocksService } from 'src/whatsapp-numbers/number-blocks.service';
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
@@ -66,6 +67,7 @@ export class WebhookProcessor extends SavedEventWorker {
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
     private readonly phoneApp: PhoneAppService,
     private readonly numbers: WhatsAppNumbersService,
+    private readonly blocks: NumberBlocksService,
     protected readonly inbox: WebhookInboxService,
   ) {
     super();
@@ -84,7 +86,7 @@ export class WebhookProcessor extends SavedEventWorker {
     }
     const { numbers, unknown } = await this.numbersOf(changes, event.source);
     for (const number of numbers.values()) await this.numbers.confirmReceiving(number);
-    const receivedAt = new Date(Date.parse(event.receivedAt) || Date.now());
+    const receivedAt = receivedAtOf(event);
     for (const { value } of changes) {
       const number = numbers.get(value.metadata?.phone_number_id ?? '');
       if (number) await this.handleCloud(number, value, attempt.isRetry, receivedAt);
@@ -105,10 +107,12 @@ export class WebhookProcessor extends SavedEventWorker {
     };
     // Without an id a message could not be stored once, and a status could match any message.
     const withId = <T extends { id: string }>(list: T[] | undefined): T[] => listOf(list).filter((m) => m?.id);
+    let hasArrived = false;
     for (const msg of withId(value.messages)) {
       // A notice, not a message. Chats are found by phone number, so there is nothing to change here.
       if (msg.type === 'system' && msg.system?.type === 'user_changed_user_id') continue;
       if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
+      hasArrived = true;
       if (msg.type === 'reaction') {
         await this.react(number, msg, 'customer', receivedAt);
         continue;
@@ -117,11 +121,13 @@ export class WebhookProcessor extends SavedEventWorker {
       if (change === 'done') continue;
       if (change === 'no number' || !msg.from) {
         await keepForLater('messages', msg);
+        await this.numbers.noteInbound(number.id, sentAt(Number(msg.timestamp)));
         continue;
       }
       const profileName = value.contacts?.find((c) => c?.wa_id === msg.from)?.profile?.name;
       await this.ingestInbound(number, isRetry, { waId: msg.from, profileName, ...cloudContent(msg) });
     }
+    if (hasArrived) await this.numbers.noteArrival(number.id, receivedAt);
     // Only for numbers that people also use in the WhatsApp Business app on their phone.
     for (const msg of number.onPhoneApp ? withId(value.message_echoes) : []) {
       if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
@@ -156,6 +162,7 @@ export class WebhookProcessor extends SavedEventWorker {
       if (mapped === MessageStatus.FAILED) {
         const [error] = status.errors ?? [];
         this.logger.warn(`Delivery failed on number ${number.id}: code ${error?.code}`);
+        await this.blocks.noteRefusal(number, error?.code, new Date(Number(status.timestamp) * 1000 || receivedAt));
       }
       if (updated) this.announceChange(number, updated);
     }
@@ -255,6 +262,7 @@ export class WebhookProcessor extends SavedEventWorker {
       mediaUrl: await this.saveFile(conversation.id, content.waMessageId, file),
       ...content,
     });
+    if (messageCreated) await this.numbers.noteInbound(whatsappNumberId, content.timestamp);
     const message = await this.withEarlyChanges(number, stored);
     if (remoteFile && !message.mediaUrl && !wasDeleted(message)) await this.fetchLater(message.id, remoteFile);
     if (!messageCreated && !isRetry) return; // the provider sent the event twice
@@ -491,6 +499,7 @@ export class WebhookProcessor extends SavedEventWorker {
         profileName: data.chatName ?? undefined,
         ...content,
       });
+      await this.numbers.noteArrival(number.id, receivedAtOf(job));
     } else {
       await this.ingestSentElsewhere(number, isRetry, { waId, ...content });
     }
@@ -537,6 +546,8 @@ export class WebhookProcessor extends SavedEventWorker {
 
 const NOT_DELIVERED =
   'WhatsApp did not deliver this. Check the chat in WhatsApp before sending it again.';
+
+const receivedAtOf = (event: { receivedAt: string }): Date => new Date(Date.parse(event.receivedAt) || Date.now());
 
 /**
  * When a message was sent. Provider times are whole seconds, so within a quick exchange an answer

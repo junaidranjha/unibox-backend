@@ -49,6 +49,8 @@ export class WhatsAppNumberDto {
   })
   metaLink!: MetaLink | null;
   @ApiProperty({ type: PhoneAppDto, nullable: true }) phoneApp!: PhoneAppDto | null;
+  @ApiProperty({ nullable: true, type: Date, description: 'When the newest live message of a customer was sent' })
+  lastInboundAt!: Date | null;
   @ApiProperty() createdAt!: Date;
   @ApiProperty({ type: [String] }) assignedUserIds!: string[];
 }

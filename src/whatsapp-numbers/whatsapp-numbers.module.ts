@@ -4,8 +4,12 @@ import { MediaModule } from 'src/media/media.module';
 import { RealtimeModule } from 'src/realtime/realtime.module';
 import { EmbeddedSignupService } from './embedded-signup.service';
 import { MetaLinkCheckService } from './meta-link-check.service';
+import { NumberBlocksService } from './number-blocks.service';
+import { NumberOutagesService } from './number-outages.service';
+import { NumberTestsService } from './number-tests.service';
 import { PhoneAppService } from './phone-app.service';
 import { PhoneImportService } from './phone-import.service';
+import { QuietNumbersService } from './quiet-numbers.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
@@ -18,13 +22,23 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
     WhatsAppNumbersService,
     EmbeddedSignupService,
     MetaLinkCheckService,
+    NumberBlocksService,
+    NumberOutagesService,
+    NumberTestsService,
     PhoneAppService,
     PhoneImportService,
+    QuietNumbersService,
     ThreeSixtyDialogOnboardingService,
     UnofficialOnboardingService,
     UnofficialHistorySyncService,
   ],
   controllers: [WhatsAppNumbersController],
-  exports: [WhatsAppNumbersService, UnofficialOnboardingService, PhoneAppService, PhoneImportService],
+  exports: [
+    WhatsAppNumbersService,
+    NumberBlocksService,
+    UnofficialOnboardingService,
+    PhoneAppService,
+    PhoneImportService,
+  ],
 })
 export class WhatsAppNumbersModule {}

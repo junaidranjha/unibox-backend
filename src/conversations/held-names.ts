@@ -29,12 +29,14 @@ export async function copyHeldNames(db: Db, whatsappNumberId: string, conversati
 
 /** Delete the names of everybody without a chat, and take no more. */
 export async function emptyHold(prisma: PrismaClient, whatsappNumberId: string): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    // First: it waits for names being added right now, and the next ones find it closed.
-    await tx.phoneImport.updateMany({ where: { whatsappNumberId }, data: { holdUntil: null } });
-    await copyHeldNames(tx, whatsappNumberId);
-    await tx.heldPhoneName.deleteMany({ where: { whatsappNumberId } });
-  });
+  await prisma.$transaction((tx) => emptyHoldIn(tx, whatsappNumberId));
+}
+
+export async function emptyHoldIn(tx: Prisma.TransactionClient, whatsappNumberId: string): Promise<void> {
+  // First: it waits for names being added right now, and the next ones find it closed.
+  await tx.phoneImport.updateMany({ where: { whatsappNumberId }, data: { holdUntil: null } });
+  await copyHeldNames(tx, whatsappNumberId);
+  await tx.heldPhoneName.deleteMany({ where: { whatsappNumberId } });
 }
 
 /** The older chats are all here. Keep the names a little longer, for pieces that come late. */
