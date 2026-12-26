@@ -10,6 +10,7 @@ import type { IWhatsAppProvider } from './providers/whatsapp-provider.interface'
 import type {
   DownloadedMedia,
   DownloadMediaRequest,
+  MetaPhone,
   SendMediaRequest,
   SendTextRequest,
   SendTextResponse,
@@ -35,7 +36,7 @@ export class WhatsAppService {
 
   constructor(
     config: ConfigService<Env, true>,
-    meta: MetaCloudProvider,
+    private readonly meta: MetaCloudProvider,
     threeSixty: ThreeSixtyDialogProvider,
     unofficial: UnofficialProvider,
   ) {
@@ -65,6 +66,11 @@ export class WhatsAppService {
   /** Fetch a file a customer sent. */
   downloadMedia(req: DownloadMediaRequest): Promise<DownloadedMedia> {
     return this.providers[req.provider].downloadMedia(req);
+  }
+
+  /** Prove with an access token that its owner may use this Meta number. See MetaCloudProvider.findPhone. */
+  findMetaPhone(wabaId: string, phoneNumberId: string, accessToken: string): Promise<MetaPhone | null> {
+    return this.meta.findPhone(wabaId, phoneNumberId, accessToken);
   }
 
   /**

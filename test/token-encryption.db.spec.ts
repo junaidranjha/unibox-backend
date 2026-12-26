@@ -18,7 +18,7 @@ suite('saved tokens on a real database', () => {
   const withKeys = (keys: string) => {
     const credentials = new CredentialsService({ get: () => keys } as never);
     const live = { emitNumberUpdated: jest.fn() };
-    return { credentials, numbers: new WhatsAppNumbersService(db as never, live as never, credentials, {} as never) };
+    return { credentials, numbers: new WhatsAppNumbersService(db as never, live as never, credentials, {} as never, {} as never) };
   };
   const stored = async (id: string) =>
     (await db.whatsAppNumber.findUniqueOrThrow({ where: { id } })).accessToken;

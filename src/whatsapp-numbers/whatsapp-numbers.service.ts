@@ -12,6 +12,7 @@ import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
+import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type {
   AssignUsersDto,
   CreateWhatsAppNumberDto,
@@ -37,6 +38,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     private readonly realtime: RealtimeGateway,
     private readonly credentials: CredentialsService,
     private readonly files: FileCleanupService,
+    private readonly whatsapp: WhatsAppService,
   ) {}
 
   /** Encrypt tokens saved before there was a key, or with an older key. */
@@ -79,23 +81,41 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     );
   }
 
+  /**
+   * Connect a Meta number from details an admin typed in. IDs are not secret, so Meta must first
+   * confirm that the token may use the number.
+   */
+  async connectMeta(organizationId: string, dto: CreateWhatsAppNumberDto): Promise<WhatsAppNumberDto> {
+    const phone = await this.whatsapp.findMetaPhone(dto.wabaId, dto.phoneNumberId, dto.accessToken);
+    return this.create(organizationId, { ...dto, displayPhone: phone?.displayPhone ?? dto.displayPhone });
+  }
+
+  async assertNotConnected(phoneNumberId: string): Promise<void> {
+    const exists = await this.prisma.whatsAppNumber.findUnique({ where: { phoneNumberId } });
+    if (exists) throw alreadyConnected();
+  }
+
+  /** Saves a number. The caller must first prove that this workspace may use it. */
   async create(organizationId: string, dto: CreateNumberInput): Promise<WhatsAppNumberDto> {
-    const exists = await this.prisma.whatsAppNumber.findUnique({
-      where: { phoneNumberId: dto.phoneNumberId },
-    });
-    if (exists) throw new ConflictException(`This number is already connected to ${APP_NAME}`);
+    await this.assertNotConnected(dto.phoneNumberId);
 
     const { provider, externalId, accessToken, ...rest } = dto;
-    const number = await this.prisma.whatsAppNumber.create({
-      data: {
-        organizationId,
-        provider: provider ?? WhatsAppProvider.META,
-        externalId,
-        accessToken: this.credentials.encrypt(accessToken),
-        color: await this.leastUsedColor(organizationId),
-        ...rest,
-      },
-    });
+    const number = await this.prisma.whatsAppNumber
+      .create({
+        data: {
+          organizationId,
+          provider: provider ?? WhatsAppProvider.META,
+          externalId,
+          accessToken: this.credentials.encrypt(accessToken),
+          color: await this.leastUsedColor(organizationId),
+          ...rest,
+        },
+      })
+      .catch((err: unknown) => {
+        // Two people connected it at the same moment.
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw alreadyConnected();
+        throw err;
+      });
     this.realtime.emitNumberUpdated(organizationId, number.id);
     return this.toDto(number, []);
   }
@@ -278,6 +298,9 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     };
   }
 }
+
+const alreadyConnected = (): ConflictException =>
+  new ConflictException(`This number is already connected to ${APP_NAME}`);
 
 async function deleteContactsWithoutChats(tx: Prisma.TransactionClient, organizationId: string): Promise<void> {
   const withoutChats = Prisma.sql`c."organizationId" = ${organizationId}

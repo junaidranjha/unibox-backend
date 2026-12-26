@@ -1,13 +1,13 @@
 import 'reflect-metadata';
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
-import { UnofficialConnectDto } from './dto/whatsapp-number.dto';
+import { CreateWhatsAppNumberDto, UnofficialConnectDto } from './dto/whatsapp-number.dto';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 describe('WhatsAppNumbersService.list', () => {
   const findMany = jest.fn().mockResolvedValue([]);
-  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never, {} as never, {} as never);
+  const service = new WhatsAppNumbersService({ whatsAppNumber: { findMany } } as never, {} as never, {} as never, {} as never, {} as never);
   const whereFor = async (role: Role) => {
     await service.list({ userId: 'u1', role, organizationId: 'org1' });
     return findMany.mock.lastCall[0].where;
@@ -41,8 +41,9 @@ describe('WhatsAppNumbersService changes', () => {
     };
     const realtime = { emitNumberUpdated: jest.fn() };
     const credentials = { encrypt: (token: string) => `sealed(${token})` };
-    const service = new WhatsAppNumbersService(prisma as never, realtime as never, credentials as never, {} as never);
-    return { prisma, realtime, service };
+    const whatsapp = { findMetaPhone: jest.fn() };
+    const service = new WhatsAppNumbersService(prisma as never, realtime as never, credentials as never, {} as never, whatsapp as never);
+    return { prisma, realtime, whatsapp, service };
   };
   const input = { phoneNumberId: 'p', displayPhone: '+1', displayName: 'N', accessToken: 't' };
 
@@ -55,6 +56,32 @@ describe('WhatsAppNumbersService changes', () => {
     expect(prisma.whatsAppNumber.update.mock.lastCall![0].data).toEqual({ accessToken: 'sealed(new)' });
     await service.update('org1', 'n1', { displayName: 'N2' });
     expect(prisma.whatsAppNumber.update.mock.lastCall![0].data).toEqual({ displayName: 'N2' });
+  });
+
+  const typed = { ...input, wabaId: '9' };
+
+  it('saves nothing when Meta does not confirm that the token may use the number', async () => {
+    const { service, prisma, whatsapp } = setup();
+    whatsapp.findMetaPhone.mockRejectedValue(new Error('not in that account'));
+    await expect(service.connectMeta('org1', typed)).rejects.toThrow('not in that account');
+    expect(whatsapp.findMetaPhone).toHaveBeenCalledWith('9', 'p', 't');
+    expect(prisma.whatsAppNumber.create).not.toHaveBeenCalled();
+    // Nor does it say whether another workspace has this number.
+    expect(prisma.whatsAppNumber.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('keeps the phone number Meta reports, not the one typed in', async () => {
+    const { service, whatsapp } = setup();
+    whatsapp.findMetaPhone.mockResolvedValue({ id: 'p', displayPhone: '+44 20 7946 0000' });
+    expect((await service.connectMeta('org1', typed)).displayPhone).toBe('+44 20 7946 0000');
+  });
+
+  it('says the number is taken when two people connect it at once', async () => {
+    const { service, prisma } = setup();
+    prisma.whatsAppNumber.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('duplicate', { code: 'P2002', clientVersion: 'x' }),
+    );
+    await expect(service.create('org1', input)).rejects.toThrow(/already connected/);
   });
 
   it('gives a new number the colour used least in the organization', async () => {
@@ -96,5 +123,19 @@ describe('UnofficialConnectDto', () => {
 
   it.each(['0300 1234567', '1234', '', 'hello', '+0300 1234567'])('refuses %p', (typed) => {
     expect(check(typed).ok).toBe(false);
+  });
+});
+
+describe('CreateWhatsAppNumberDto', () => {
+  const problems = (ids: object) =>
+    validateSync(
+      plainToInstance(CreateWhatsAppNumberDto, {
+        phoneNumberId: '1', wabaId: '2', displayPhone: '+923001234567', displayName: 'N', accessToken: 't', ...ids,
+      }),
+    ).map((e) => e.property);
+
+  it('takes only plain numbers as Meta IDs, because they go into a web address', () => {
+    expect(problems({ phoneNumberId: ' 106540352242922 ' })).toEqual([]);
+    expect(problems({ wabaId: '1/../me', phoneNumberId: '1?x' }).sort()).toEqual(['phoneNumberId', 'wabaId']);
   });
 });

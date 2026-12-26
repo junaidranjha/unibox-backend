@@ -45,7 +45,7 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateWhatsAppNumberDto,
   ): Promise<WhatsAppNumberDto> {
-    return this.numbers.create(user.organizationId, dto);
+    return this.numbers.connectMeta(user.organizationId, dto);
   }
 
   @Patch(':id')
@@ -85,8 +85,11 @@ export class WhatsAppNumbersController {
 
   @Get('360dialog/onboarding-url')
   @Roles(Role.OWNER, Role.ADMIN)
-  threeSixtyOnboardingUrl(@Query('redirectUrl') redirectUrl: string): ThreeSixtyOnboardingUrlDto {
-    return { url: this.threeSixty.getOnboardingUrl(redirectUrl) };
+  threeSixtyOnboardingUrl(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('redirectUrl') redirectUrl: string,
+  ): ThreeSixtyOnboardingUrlDto {
+    return { url: this.threeSixty.getOnboardingUrl(user.organizationId, redirectUrl) };
   }
 
   @Post('360dialog/connect')

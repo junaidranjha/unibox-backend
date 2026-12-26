@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from 'src/config/env.schema';
+import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 
@@ -16,12 +17,6 @@ interface TokenExchangeResponse {
   expires_in?: number;
 }
 
-interface MetaPhoneNumber {
-  id: string;
-  display_phone_number: string;
-  verified_name: string;
-}
-
 @Injectable()
 export class EmbeddedSignupService {
   private readonly logger = new Logger(EmbeddedSignupService.name);
@@ -29,12 +24,16 @@ export class EmbeddedSignupService {
   constructor(
     private readonly config: ConfigService<Env, true>,
     private readonly numbers: WhatsAppNumbersService,
+    private readonly whatsapp: WhatsAppService,
   ) {}
 
   /**
    * Full Embedded Signup exchange: short-lived auth code → business access
-   * token → subscribe the app to the WABA → fetch the connected phone number
-   * → persist a WhatsAppNumber row ready for use.
+   * token → check that the token gives access to this phone number → subscribe
+   * the app to the WABA → persist a WhatsAppNumber row ready for use.
+   *
+   * The IDs come from the browser, so nothing may depend on them before the check. Subscribing comes
+   * after the conflict check: from then on the customer's messages reach us.
    */
   async connect(params: {
     organizationId: string;
@@ -45,14 +44,17 @@ export class EmbeddedSignupService {
     this.assertEnabled();
 
     const accessToken = await this.exchangeCode(params.code);
+    const phone = await this.whatsapp.findMetaPhone(params.wabaId, params.phoneNumberId, accessToken);
+    // Only without META_APP_SECRET, and assertEnabled refuses that.
+    if (!phone) throw new InternalServerErrorException('The phone number was not checked with Meta');
+    await this.numbers.assertNotConnected(phone.id);
     await this.subscribeWaba(params.wabaId, accessToken);
-    const phone = await this.fetchPhoneNumber(params.phoneNumberId, accessToken);
 
     return this.numbers.create(params.organizationId, {
       phoneNumberId: phone.id,
       wabaId: params.wabaId,
-      displayPhone: phone.display_phone_number,
-      displayName: phone.verified_name ?? phone.display_phone_number,
+      displayPhone: phone.displayPhone,
+      displayName: phone.verifiedName || phone.displayPhone,
       accessToken,
     });
   }
@@ -101,22 +103,5 @@ export class EmbeddedSignupService {
       this.logger.error(`WABA subscribe failed: ${res.status} ${body}`);
       throw new BadRequestException('Could not subscribe to WhatsApp webhooks');
     }
-  }
-
-  private async fetchPhoneNumber(
-    phoneNumberId: string,
-    accessToken: string,
-  ): Promise<MetaPhoneNumber> {
-    const graphUrl = this.config.get('META_GRAPH_API_URL', { infer: true });
-    const res = await fetch(
-      `${graphUrl}/${phoneNumberId}?fields=id,display_phone_number,verified_name`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-    );
-    if (!res.ok) {
-      const body = await res.text();
-      this.logger.error(`Phone fetch failed: ${res.status} ${body}`);
-      throw new BadRequestException('Could not read phone number details');
-    }
-    return (await res.json()) as MetaPhoneNumber;
   }
 }

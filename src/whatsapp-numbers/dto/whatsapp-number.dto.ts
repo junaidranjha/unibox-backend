@@ -45,9 +45,13 @@ const InternationalPhone = (): PropertyDecorator =>
     }),
   );
 
+/** An ID from Meta. Digits only, because it becomes part of a web address. */
+const MetaId = (): PropertyDecorator =>
+  applyDecorators(Trim(), Matches(/^\d{1,30}$/, { message: '$property must be a number, without spaces' }));
+
 export class CreateWhatsAppNumberDto {
-  @ApiProperty() @Trim() @IsString() @MinLength(1) phoneNumberId!: string;
-  @ApiProperty() @Trim() @IsString() @MinLength(1) wabaId!: string;
+  @ApiProperty() @MetaId() phoneNumberId!: string;
+  @ApiProperty() @MetaId() wabaId!: string;
   @ApiProperty() @InternationalPhone() displayPhone!: string;
   @ApiProperty() @Trim() @IsString() @MinLength(1) @MaxLength(120) displayName!: string;
   @ApiProperty() @Trim() @IsString() @MinLength(1) accessToken!: string;
@@ -72,8 +76,7 @@ export class ThreeSixtyOnboardingUrlDto {
 
 export class ThreeSixtyConnectDto {
   @ApiProperty({ description: '360dialog channel id from the onboarding redirect' })
-  @IsString()
-  @MinLength(1)
+  @Matches(/^\w{1,64}$/, { message: 'This is not a 360dialog channel' })
   channelId!: string;
 }
 
@@ -147,12 +150,10 @@ export class EmbeddedSignupDto {
   code!: string;
 
   @ApiProperty({ description: 'WABA id Meta returned in the signup message event' })
-  @IsString()
-  @MinLength(1)
+  @MetaId()
   wabaId!: string;
 
   @ApiProperty({ description: 'Phone number id Meta returned in the signup message event' })
-  @IsString()
-  @MinLength(1)
+  @MetaId()
   phoneNumberId!: string;
 }

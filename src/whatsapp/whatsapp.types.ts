@@ -82,3 +82,10 @@ export interface DownloadedMedia {
   data: Buffer;
   mimeType: string;
 }
+
+/** A phone number in a WhatsApp Business Account, as Meta itself describes it. */
+export interface MetaPhone {
+  id: string;
+  displayPhone: string;
+  verifiedName?: string;
+}
