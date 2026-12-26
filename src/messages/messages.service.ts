@@ -12,8 +12,9 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import {
-  ANSWER_ON_PHONE,
   isTooLate,
+  replyTimeOver,
+  tooLateReason,
   NEEDS_NEW_TOKEN,
   OUTCOME_UNKNOWN,
   TOKEN_REFUSED,
@@ -146,7 +147,7 @@ export class MessagesService {
     if (reason) {
       throw new BadRequestException(`Meta no longer accepts the access to ${number.displayName}, so nothing was sent.`);
     }
-    if (!this.conversations.toDto(conv).canReply) throw new BadRequestException(ANSWER_ON_PHONE);
+    if (!this.conversations.toDto(conv).canReply) throw new BadRequestException(replyTimeOver(number.onPhoneApp));
     return { conv, number };
   }
 
@@ -170,9 +171,9 @@ export class MessagesService {
       this.logger.warn(`Message ${message.id} not sent: ${(err as Error).message}`);
       let failure = err instanceof WhatsAppSendError ? err : { reason: OUTCOME_UNKNOWN, canRetry: false };
       const code = err instanceof WhatsAppSendError ? err.code : undefined;
-      if (isTooLate(code, number.onPhoneApp)) {
+      if (isTooLate(code)) {
         await this.conversations.closeReplyWindow(message);
-        failure = { reason: ANSWER_ON_PHONE, canRetry: false };
+        failure = { reason: tooLateReason(number.onPhoneApp), canRetry: false };
       } else if (code === TOKEN_REFUSED && (await this.numbers.tokenRefused(number))) {
         failure = { reason: NEEDS_NEW_TOKEN, canRetry: true };
       }

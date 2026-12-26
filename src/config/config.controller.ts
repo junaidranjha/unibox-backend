@@ -2,7 +2,7 @@ import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import { Public } from 'src/common/decorators/public.decorator';
-import { mailWorks } from 'src/mail/mail.service';
+import { alertEmailsOn, mailWorks } from 'src/mail/mail.service';
 import { coexistenceWorks } from 'src/whatsapp-numbers/phone-app.service';
 import type { Env } from './env.schema';
 
@@ -21,6 +21,9 @@ export interface PublicConfigDto {
   coexistence: {
     enabled: boolean;
   };
+  approvedMessages: {
+    enabled: boolean;
+  };
   threeSixtyDialog: {
     enabled: boolean;
   };
@@ -28,6 +31,10 @@ export interface PublicConfigDto {
     enabled: boolean;
   };
   passwordReset: {
+    enabled: boolean;
+  };
+  /** Emails about numbers that stopped working. */
+  alertEmails: {
     enabled: boolean;
   };
 }
@@ -51,6 +58,7 @@ export class ConfigController {
       },
       metaDetails: { enabled: this.config.get('META_DETAILS_ENABLED', { infer: true }) },
       coexistence: { enabled: coexistenceWorks(this.config) },
+      approvedMessages: { enabled: this.config.get('APPROVED_MESSAGES_ENABLED', { infer: true }) },
       threeSixtyDialog: {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),
       },
@@ -63,6 +71,7 @@ export class ConfigController {
               this.config.get('NODE_ENV', { infer: true }) !== 'production')),
       },
       passwordReset: { enabled: mailWorks(this.config) },
+      alertEmails: { enabled: alertEmailsOn(this.config) },
     };
   }
 }

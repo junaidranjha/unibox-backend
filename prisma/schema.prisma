@@ -53,6 +53,13 @@ enum MessageType {
   SYSTEM
 }
 
+/// Never add a value to this enum: the version before could not read the row.
+enum QuietHours {
+  NEVER
+  DAYS
+  CLOSED // whenever the number is closed; not offered yet, because numbers have no working hours
+}
+
 enum ConversationStatus {
   OPEN
   RESOLVED
@@ -171,6 +178,40 @@ model Organization {
   earlyReactions          EarlyReaction[]
   numberOutages           NumberOutage[]
   numberTests             NumberTest[]
+  alertEmails             AlertEmail[]
+  approvedAccounts        ApprovedAccount[]
+  approvedMessages        ApprovedMessage[]
+}
+
+/// The newest link with which a person confirms their address. A table of its own, because "User" can be big
+/// and a unique hash there would need a new index.
+model EmailLink {
+  userId    String    @id
+  tokenHash String    @unique
+  expiresAt DateTime
+  sentAt    DateTime? // null while the mail server has not taken it
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Written before an alert is sent, so nobody gets the same one twice, whatever goes wrong afterwards.
+/// `event` names what happened, such as one loss of one number (see number-emails.service.ts).
+model AlertEmail {
+  event          String
+  userId         String
+  organizationId String
+  claimedAt      DateTime  @default(now())
+  // Null: being sent, or nobody knows whether it went out. Then it is not sent again.
+  sentAt         DateTime?
+  // Only when the mail server refused it for now, so it certainly did not go out.
+  retryAt        DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([event, userId])
+  @@index([userId])
+  @@index([organizationId])
 }
 
 model User {
@@ -187,6 +228,8 @@ model User {
   resetExpiresAt    DateTime?
   /// Sessions from before this moment are over.
   passwordChangedAt DateTime?
+  /// When they opened a link that we sent to `email`. Alerts go only to confirmed addresses.
+  emailConfirmedAt  DateTime?
 
   memberships             Membership[]
   invitesSent             Invite[]                 @relation("InvitesSent")
@@ -200,25 +243,58 @@ model User {
   outagesToCheck          NumberOutage[]           @relation("OutageChecker")
   outagesAskedAbout       NumberOutage[]           @relation("OutageAsker")
   numberTests             NumberTest[]
+  emailLink               EmailLink?
+  alertEmails             AlertEmail[]
+  advertisingAllowed      ApprovedMessage[]        @relation("AdvertisingAllowed")
+  checksOpened            ApprovedMessage[]        @relation("CheckOpened")
 }
 
 model Membership {
-  id             String   @id @default(cuid())
-  organizationId String
-  userId         String
-  role           Role     @default(AGENT)
+  id                String    @id @default(cuid())
+  organizationId    String
+  userId            String
+  role              Role      @default(AGENT)
   /// Lets an AGENT give their chats to a teammate. Owners and admins always can.
-  canHandOver    Boolean  @default(false)
-  createdAt      DateTime @default(now())
+  canHandOver       Boolean   @default(false)
+  createdAt         DateTime  @default(now())
+  /// Their last click or key in the app on any device, to the minute. An open tab does not count.
+  lastActiveAt      DateTime?
+  /// Of the device they used last, such as "Europe/London". For times in emails, and for their quiet hours.
+  timeZone          String?
+  /// Minutes a customer has waited, and this person was away, before we email them.
+  emailAfter        Int       @default(15)
+  /// Customers who were waiting already at this moment cause no email. Null until the first look.
+  alertsSince       DateTime?
+  /// When we last emailed them about waiting customers.
+  waitingEmailAt    DateTime?
+  /// The chats in that email.
+  waitingEmailChats String[]  @default([])
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   hiddenNotices HiddenNotice[]
+  numberAlerts  NumberAlert[]
 
   @@unique([organizationId, userId])
   @@index([organizationId])
   @@index([userId])
+}
+
+/// What one person chose for one number. Without a row: emails, and never quiet.
+model NumberAlert {
+  membershipId     String
+  whatsappNumberId String
+  email            Boolean    @default(true)
+  quiet            QuietHours @default(NEVER)
+  // For DAYS: [{ day: 0 to 6 from Sunday, all, until, from, to }], see quiet-hours.ts. Kept when it is not DAYS.
+  quietDays        Json       @default("[]")
+
+  membership     Membership     @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([membershipId, whatsappNumberId])
+  @@index([whatsappNumberId])
 }
 
 model Invite {
@@ -288,6 +364,7 @@ model WhatsAppNumber {
   outages        NumberOutage[]
   hiddenNotices  HiddenNotice[]
   tests          NumberTest[]
+  alerts         NumberAlert[]
 
   @@index([organizationId])
   @@index([wabaId])
@@ -490,7 +567,7 @@ model Conversation {
   phoneBookName      String?
   phoneBookNameAt    DateTime?
   // The customer's newest message that arrived live, not with an import. WhatsApp allows replies for 24
-  // hours after it. Only read for numbers with onPhoneApp.
+  // hours after it, except from QR numbers, which have no such limit.
   customerWroteAt    DateTime?
   // When we sent the newest reply that WhatsApp refused as too late, whatever customerWroteAt says. Nobody
   // can answer from here until the customer writes after it.
@@ -555,6 +632,8 @@ model Message {
   metadata           Json?
   editedAt           DateTime? // when its writer last changed the text in WhatsApp
   importedAt         DateTime? // when it was copied from the phone; null once its live event was handled
+  // The phone sent it within seconds after a customer wrote, so nobody typed it. It answers nobody.
+  isAutomatic        Boolean          @default(false)
   // Emoji under this message. One from the customer, and one this number gave it on the phone. The time says
   // when it last changed, also when it was taken back, so that an older event cannot undo a newer one.
   customerReaction   String?
@@ -699,4 +778,94 @@ model PhoneAppEvent {
 
   @@index([nextTryAt])
   @@index([expiresAt])
+}
+
+/// What Meta said about an approved message (a template). What people see is worked out from it, see
+/// approved-messages/state.ts.
+enum ApprovedStatus {
+  DRAFT // never sent to Meta, or Meta does not have it after all
+  SENDING // sent, and no answer yet: a later read of Meta's list tells
+  WAITING
+  APPROVED
+  REFUSED
+  PAUSED
+  DISABLED
+  ARCHIVED // unused for a year, and deleted 28 days later
+  GONE // no longer in Meta's list
+}
+
+enum ApprovedCategory {
+  UTILITY
+  MARKETING // Meta charges more, and some people turned it off
+  AUTHENTICATION // only for sign-in codes. Meta refuses other texts it counts as this
+}
+
+/// The messages we prepare for every Meta account.
+enum ApprovedPurpose {
+  ASKED_US // to people who asked us to write to them
+  FIRST_MESSAGE // to people who did not, so it is sent to Meta as MARKETING
+  ASK_NUMBER // with WhatsApp's own button that shares the customer's phone number
+}
+
+/// A Meta business account in one workspace, and when to read its messages from Meta again. The same Meta
+/// account can also be in another workspace: that is another row, and neither knows of the other.
+model ApprovedAccount {
+  organizationId String
+  wabaId         String
+  createdAt      DateTime  @default(now())
+  nextReadAt     DateTime
+  lastReadAt     DateTime? // when Meta last gave its whole list
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, wabaId])
+  @@index([nextReadAt])
+}
+
+/// A message for customers who wrote more than 24 hours ago, or never. Meta approves each one first. Only
+/// messages made here; Meta can have more, made elsewhere.
+model ApprovedMessage {
+  id             String            @id @default(cuid())
+  organizationId String
+  wabaId         String
+  name           String // only the team sees it
+  text           String // with blanks such as [First name]
+  language       String            @db.VarChar(16)
+  examples       Json // one for each blank, by its name
+  purpose        ApprovedPurpose?
+  status         ApprovedStatus    @default(DRAFT)
+  statusAt       DateTime? // time of Meta's last event about it. Older ones come too late
+  sentAt         DateTime? // to Meta
+  metaId         String?
+  metaName       String?
+  // The template that this one takes the place of. Deleted at Meta once Meta has the new one.
+  oldMetaId      String?
+  oldMetaName    String?
+  category       ApprovedCategory  @default(UTILITY)
+  askedCategory  ApprovedCategory  @default(UTILITY)
+  categoryAt     DateTime? // time of Meta's last event about it
+  adSince        DateTime? // not later than when it became advertising
+  comingCategory ApprovedCategory?
+  comingAt       DateTime? // null when Meta did not say
+  adAllowedAt    DateTime? // an owner or admin accepted that it is advertising
+  adAllowedById  String?
+  openedAt       DateTime? // somebody went to Meta's page to ask for another check of the category
+  openedById     String?
+  pauses         Int               @default(0) // 1 or 2 as Meta counted, 0 when it did not say
+  pausedUntil    DateTime?
+  refusedReason  String?           @db.VarChar(64) // Meta's word for it
+  metaAdvice     String? // Meta's own sentences
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  adAllowedBy  User?        @relation("AdvertisingAllowed", fields: [adAllowedById], references: [id], onDelete: SetNull)
+  openedBy     User?        @relation("CheckOpened", fields: [openedById], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, metaId])
+  @@index([organizationId, wabaId])
+  @@index([wabaId, metaId])
+  @@index([wabaId, metaName])
+  @@index([adAllowedById])
+  @@index([openedById])
 }

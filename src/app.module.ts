@@ -12,6 +12,7 @@ import { SessionEventsModule } from './common/session-events/session-events.modu
 import { MailModule } from './mail/mail.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
+import { AlertsModule } from './alerts/alerts.module';
 import { AuthModule } from './auth/auth.module';
 import { OrganizationsModule } from './organizations/organizations.module';
 import { UsersModule } from './users/users.module';
@@ -23,6 +24,7 @@ import { MessagesModule } from './messages/messages.module';
 import { AssignmentsModule } from './assignments/assignments.module';
 import { LabelsModule } from './labels/labels.module';
 import { SavedRepliesModule } from './saved-replies/saved-replies.module';
+import { ApprovedMessagesModule } from './approved-messages/approved-messages.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { QueuesModule } from './queues/queues.module';
 import { HealthModule } from './health/health.module';
@@ -58,12 +60,14 @@ import type { Env } from './config/env.schema';
     OrganizationsModule,
     UsersModule,
     WhatsAppNumbersModule,
+    AlertsModule,
     MediaModule,
     ConversationsModule,
     MessagesModule,
     AssignmentsModule,
     LabelsModule,
     SavedRepliesModule,
+    ApprovedMessagesModule,
     RealtimeModule,
     WebhooksModule,
     HealthModule,

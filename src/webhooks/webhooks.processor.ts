@@ -155,7 +155,7 @@ export class WebhookProcessor extends SavedEventWorker {
         mapped,
         mapped === MessageStatus.FAILED ? explainCloudError(code, number.onPhoneApp) : undefined,
       );
-      if (updated && isTooLate(code, number.onPhoneApp)) {
+      if (updated && isTooLate(code)) {
         await this.conversations.closeReplyWindow(updated);
         await this.conversations.publish(updated.conversationId);
       }

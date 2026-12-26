@@ -1,6 +1,7 @@
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import type { Job } from 'bullmq';
+import { mailProblem } from 'src/mail/mail.service';
 import { QUEUE_NAMES, type MailJobData } from 'src/queues/queue.constants';
 import { PasswordResetService } from './password-reset.service';
 
@@ -21,6 +22,6 @@ export class PasswordResetProcessor extends WorkerHost {
   @OnWorkerEvent('failed')
   onFailed(job: Job<MailJobData> | undefined, err: Error): void {
     const tries = job ? ` (try ${job.attemptsMade} of ${job.opts.attempts ?? 1})` : '';
-    this.logger.error(`Mail "${job?.data.kind}" not sent${tries}: ${err.message}`);
+    this.logger.error(`Mail "${job?.data.kind}" not sent${tries}: ${mailProblem(err)}`);
   }
 }

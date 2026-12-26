@@ -11,6 +11,13 @@ export class FailedTestDto {
   @ApiProperty({ nullable: true, type: String }) byName!: string | null;
 }
 
+/** Owners and admins who got an email about it, or get one at that time if the number is not back by then. */
+export class OutageEmailDto {
+  @ApiProperty() at!: Date;
+  @ApiProperty() isSent!: boolean;
+  @ApiProperty({ type: [String] }) userIds!: string[];
+}
+
 /** A number that stopped working by itself and has not come back. It can be connected all the same. */
 export class NumberOutageDto {
   @ApiProperty() id!: string;
@@ -20,6 +27,7 @@ export class NumberOutageDto {
       'ACCESS: Meta does not accept the access token, so nobody can send, but messages still arrive. BLOCKED: WhatsApp does not let it send, messages still arrive. TEST: connected, but a test message did not arrive. UNPROVEN: connected again after such a test, and no message has arrived yet',
   })
   cause!: Cause;
+  @ApiProperty({ type: OutageEmailDto, nullable: true }) email!: OutageEmailDto | null;
   @ApiProperty() since!: Date;
   @ApiProperty({ nullable: true, type: Date, description: 'BLOCKED: when it ends, if WhatsApp said so' })
   until!: Date | null;

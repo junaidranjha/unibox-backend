@@ -21,6 +21,8 @@ const KINDS: Record<string, PhoneAppEventKind> = {
   history: PhoneAppEventKind.HISTORY,
   smb_app_state_sync: PhoneAppEventKind.CONTACTS,
   account_update: PhoneAppEventKind.ACCOUNT,
+  message_template_status_update: PhoneAppEventKind.ACCOUNT,
+  template_category_update: PhoneAppEventKind.ACCOUNT,
 };
 
 /** Every change in an event. Null when it is not something we know. */

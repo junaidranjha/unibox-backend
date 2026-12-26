@@ -2,6 +2,7 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { Role } from '@prisma/client';
+import { EmailAddressService } from 'src/auth/email-address.service';
 import { UsersService } from './users.service';
 import { AuthService } from 'src/auth/auth.service';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -70,6 +71,7 @@ describe('UsersService.removeMember', () => {
       providers: [
         UsersService,
         { provide: PrismaService, useValue: prisma },
+        { provide: EmailAddressService, useValue: {} },
         { provide: AuthService, useValue: {} },
         { provide: ConfigService, useValue: {} },
         { provide: SessionEventsService, useValue: sessionEvents },
@@ -153,7 +155,7 @@ describe('UsersService permissions', () => {
     };
     const invite = { updateMany: jest.fn() };
     const prisma = { membership, $transaction: (run: (tx: object) => unknown) => run({ membership, invite }) };
-    const service = new UsersService(prisma as never, {} as never, {} as never, {} as never);
+    const service = new UsersService(prisma as never, {} as never, {} as never, {} as never, {} as never);
     return { service, membership, invite };
   };
 

@@ -6,6 +6,7 @@ import type { Env } from 'src/config/env.schema';
 import { QueuesModule } from 'src/queues/queues.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { EmailAddressService } from './email-address.service';
 import { PasswordResetProcessor } from './password-reset.processor';
 import { PasswordResetService } from './password-reset.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
@@ -22,8 +23,8 @@ import { JwtStrategy } from './strategies/jwt.strategy';
       }),
     }),
   ],
-  providers: [AuthService, PasswordResetService, PasswordResetProcessor, JwtStrategy],
+  providers: [AuthService, EmailAddressService, PasswordResetService, PasswordResetProcessor, JwtStrategy],
   controllers: [AuthController],
-  exports: [AuthService, JwtModule, PassportModule],
+  exports: [AuthService, EmailAddressService, JwtModule, PassportModule],
 })
 export class AuthModule {}

@@ -11,6 +11,8 @@ import type {
   DownloadedMedia,
   DownloadMediaRequest,
   MetaPhone,
+  MetaTemplate,
+  NewMetaTemplate,
   PhoneAppSync,
   SendingHealth,
   SendMediaRequest,
@@ -111,6 +113,22 @@ export class WhatsAppService {
 
   requestPhoneAppSync(phoneNumberId: string, accessToken: string, what: PhoneAppSync): Promise<string | null> {
     return this.meta.requestPhoneAppSync(phoneNumberId, accessToken, what);
+  }
+
+  createMetaTemplate(
+    wabaId: string,
+    accessToken: string,
+    template: NewMetaTemplate,
+  ): Promise<{ id?: string; status?: string; category?: string }> {
+    return this.meta.createTemplate(wabaId, accessToken, template);
+  }
+
+  metaTemplatesOf(wabaId: string, accessToken: string): Promise<{ templates: MetaTemplate[]; isComplete: boolean } | null> {
+    return this.meta.templatesOf(wabaId, accessToken);
+  }
+
+  deleteMetaTemplate(wabaId: string, accessToken: string, id: string, name: string): Promise<void> {
+    return this.meta.deleteTemplate(wabaId, accessToken, id, name);
   }
 
   /**

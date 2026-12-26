@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { FakeTemplates, isRefusal } from './fake-templates';
 
 /**
  * A small copy of the parts of Meta's Graph API that connecting a number uses, for tests. It answers in the
@@ -24,6 +25,7 @@ export class FakeMeta {
   /** The account each code or token belongs to. A code works once. */
   readonly codes = new Map<string, string>();
   readonly tokens = new Map<string, string>();
+  readonly templates = new FakeTemplates();
   /** Our own Meta app. */
   readonly ownAppId = '1';
   /** The Meta app the tokens were made for. It is the one that `subscribed` is about. */
@@ -114,7 +116,8 @@ export class FakeMeta {
       return send(200, { data: { app_id: this.appId, is_valid: this.tokens.has(token) } });
     }
 
-    const wabaId = this.tokens.get((req.headers.authorization ?? '').replace('Bearer ', ''));
+    const token = (req.headers.authorization ?? '').replace('Bearer ', '');
+    const wabaId = this.tokens.get(token);
     if (!wabaId) return refuse(401, 190);
     const account = this.accounts.get(wabaId)!;
     const [, id, what] = path.split('/');
@@ -128,6 +131,13 @@ export class FakeMeta {
       }
       account.subscribed = req.method === 'POST';
       return send(200, { success: true });
+    }
+    if (what === 'message_templates' && id === wabaId) {
+      const sent = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
+      const { weak } = this.templates;
+      const answer = weak?.token === token ? weak : this.templates.answer(req.method ?? '', id, url.searchParams, sent);
+      if (!answer) return void res.destroy();
+      return isRefusal(answer) ? refuse(answer.status, answer.code, answer.subcode) : send(200, answer);
     }
     const phone = account.phones.find((p) => p.id === id);
     if (!phone) return refuse(400, 100, 33);

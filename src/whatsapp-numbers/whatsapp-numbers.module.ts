@@ -5,6 +5,7 @@ import { RealtimeModule } from 'src/realtime/realtime.module';
 import { EmbeddedSignupService } from './embedded-signup.service';
 import { MetaLinkCheckService } from './meta-link-check.service';
 import { NumberBlocksService } from './number-blocks.service';
+import { NumberEmailsService } from './number-emails.service';
 import { NumberOutagesService } from './number-outages.service';
 import { NumberTestsService } from './number-tests.service';
 import { PhoneAppService } from './phone-app.service';
@@ -23,6 +24,7 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
     EmbeddedSignupService,
     MetaLinkCheckService,
     NumberBlocksService,
+    NumberEmailsService,
     NumberOutagesService,
     NumberTestsService,
     PhoneAppService,

@@ -36,6 +36,9 @@ export function providerMessage(metadata: unknown): Record<string, unknown> {
   return asRecord(root.data) ?? asRecord(root.message) ?? root;
 }
 
+/** Meta reports in the customer's name that their number changed. They wrote nothing, so it is no reason to answer. */
+export const isMetaNotice = (metadata: unknown): boolean => asRecord(metadata)?.type === 'system';
+
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)

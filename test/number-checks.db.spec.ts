@@ -111,12 +111,12 @@ databaseSuite('numbers that are connected but do not work', () => {
     numbers = new WhatsAppNumbersService(db as never, realtime as never, credentials, none, whatsapp);
     const imports = new PhoneImportService(db as never, chats, realtime as never, credentials, whatsapp);
     phoneApp = new PhoneAppService(config, db as never, numbers, imports, whatsapp, credentials);
-    outages = new NumberOutagesService(db as never, realtime as never);
+    outages = new NumberOutagesService(db as never, realtime as never, { about: async () => new Map() } as never);
     tests = new NumberTestsService(db as never, realtime as never);
     blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials);
     quiet = new QuietNumbersService(db as never, realtime as never);
     messages = new MessagesService(db as never, chats, whatsapp, realtime as never, none, credentials, numbers, blocks);
-    account = new AccountProcessor(db as never, phoneApp, blocks, none);
+    account = new AccountProcessor(db as never, phoneApp, blocks, none, { handleEvent: jest.fn() } as never);
     live = new WebhookProcessor(
       db as never, chats, new AssignmentsService(db as never, chats, realtime as never), realtime as never, config, none,
       none, credentials, { add: jest.fn() } as never, phoneApp, numbers, blocks, none,

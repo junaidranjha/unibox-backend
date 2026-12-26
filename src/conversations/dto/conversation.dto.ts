@@ -94,7 +94,7 @@ export class ConversationDto {
   waitingSince?: Date | null;
   @ApiProperty({
     description:
-      'False when WhatsApp would refuse a reply from here, because the customer has not written to this connected number in the last 24 hours. Only for numbers that are also used in the WhatsApp Business app; notes always work',
+      'False when WhatsApp would refuse a reply from here, because the customer has not written to this connected number in the last 24 hours. Always true for QR numbers; notes always work',
   })
   canReply!: boolean;
   @ApiPropertyOptional({ description: 'When canReply ends, unless the customer writes again' })
@@ -102,7 +102,7 @@ export class ConversationDto {
   @ApiPropertyOptional({
     enum: REPLY_BLOCKS,
     description:
-      'Why canReply is false. TOO_LATE: the last 24 hours are over. NOT_YET: the customer has not written since the number was connected. NOT_SINCE: not since it was connected again. REFUSED: WhatsApp refused a reply although the customer wrote in time',
+      'Why canReply is false. TOO_LATE: the last 24 hours are over. NOT_YET: the customer has not written since the number was connected. NOT_SINCE: not since it was connected again, only for numbers that are also used in the WhatsApp Business app. REFUSED: WhatsApp refused a reply although the customer wrote in time',
   })
   replyBlock?: ReplyBlock | null;
   @ApiProperty({ type: [LabelDto] }) labels!: LabelDto[];

@@ -39,6 +39,8 @@ export async function closeAccount(tx: Prisma.TransactionClient, userId: string)
     await tx.user.delete({ where: { id: userId } });
     return;
   }
+  await tx.emailLink.deleteMany({ where: { userId } });
+  await tx.alertEmail.deleteMany({ where: { userId } });
   await tx.user.update({
     where: { id: userId },
     data: {
@@ -48,6 +50,7 @@ export async function closeAccount(tx: Prisma.TransactionClient, userId: string)
       refreshTokenHash: null,
       resetTokenHash: null,
       resetExpiresAt: null,
+      emailConfirmedAt: null,
     },
   });
 }

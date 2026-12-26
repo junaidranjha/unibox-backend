@@ -24,14 +24,14 @@ describe('ConversationsService', () => {
     assignment: { userId: 'u1', user: { name: 'A' } },
     lastMessage: null,
     labels: [],
-    whatsappNumber: { onPhoneApp: false, phoneImport: null },
+    whatsappNumber: { provider: 'META', onPhoneApp: false, createdAt: new Date(0), phoneImport: null },
     notes: [],
   };
 
   beforeEach(() => {
     prisma = {
       $transaction: (work: any) => (typeof work === 'function' ? work(prisma) : Promise.all(work)),
-      $queryRaw: jest.fn(),
+      $queryRaw: jest.fn().mockResolvedValue([]),
       conversation: {
         findUnique: jest.fn().mockResolvedValue(conv),
         update: jest.fn(),

@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { createTransport } from 'nodemailer';
-import { MailService } from './mail.service';
+import { certainlyNotSent, mailProblem, MailService } from './mail.service';
 
 jest.mock('nodemailer', () => ({ createTransport: jest.fn() }));
 
@@ -46,4 +46,35 @@ it('says at startup that the mail server does not work', async () => {
   await new Promise(process.nextTick);
   expect(error.mock.calls[0][0]).toContain('Invalid login');
   service({ NODE_ENV: 'development', SMTP_HOST: '' }).onApplicationBootstrap(); // nothing to check
+});
+
+it('keeps a phone number on one line, and only in the HTML', async () => {
+  await service({ NODE_ENV: 'development', SMTP_HOST: 'h', SMTP_PORT: 25 }).send({ ...mail, lines: ['Bookings: +44 207 946 0011 or 2'], facts: [['What to do', 'Look on the phone with +1 555 010 1360 first.']] });
+  const { text, html } = sendMail.mock.calls[0][0];
+  expect(html).toContain('Bookings: +44&nbsp;207&nbsp;946&nbsp;0011 or 2');
+  expect(html).toContain('phone with +1&nbsp;555&nbsp;010&nbsp;1360 first.');
+  expect(text).toContain('Look on the phone with +1 555 010 1360 first.');
+});
+
+it('puts a small link below everything', async () => {
+  await service({ NODE_ENV: 'development', SMTP_HOST: 'h', SMTP_PORT: 25 }).send({ ...mail, link: { label: 'Change my alerts', url: 'https://x.test/settings#alerts' } });
+  const { text, html } = sendMail.mock.calls[0][0];
+  expect(text).toMatch(/Last <b>\n\nChange my alerts: https:\/\/x\.test\/settings#alerts$/);
+  expect(html.indexOf('>Change my alerts</a>')).toBeGreaterThan(html.indexOf('Last &lt;b&gt;'));
+});
+
+it('knows when an email certainly did not go out', () => {
+  const problem = (more: object, message = 'Refused: 550 nobody@example.test') => Object.assign(new Error(message), more);
+  for (const timeoutType of ['CONNECT_TIMEOUT', 'GREETING_TIMEOUT']) {
+    expect(certainlyNotSent(problem({ code: 'ETIMEDOUT', command: 'CONN', timeoutType }))).toBe(true);
+  }
+  expect(certainlyNotSent(problem({ code: 'ETIMEDOUT', command: 'CONN', timeoutType: 'SOCKET_TIMEOUT' }))).toBe(false);
+  expect(certainlyNotSent(problem({ code: 'ECONNECTION', command: 'CONN' }))).toBe(false);
+  expect(certainlyNotSent(problem({ code: 'EMESSAGE', command: 'DATA', responseCode: 550 }))).toBe(false);
+  expect(mailProblem(problem({ responseCode: 550 }))).toBe('550');
+
+  // Resend's own words.
+  const quota = problem({ code: 'EMESSAGE', command: 'DATA', responseCode: 550 }, 'Message failed: 550 You have reached your daily email sending quota.');
+  expect(certainlyNotSent(quota)).toBe(true);
+  expect(mailProblem(quota)).toBe('550, our sending quota is used up');
 });

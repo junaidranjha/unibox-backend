@@ -12,6 +12,7 @@ import type { Subscription } from 'rxjs';
 import { Server, Socket } from 'socket.io';
 import type { Env } from 'src/config/env.schema';
 import { isFromOldPassword, type JwtAccessPayload } from 'src/auth/strategies/jwt.strategy';
+import type { ApprovedNewsDto } from 'src/approved-messages/approved-message.dto';
 import {
   SessionEventsService,
   type SessionRevocation,
@@ -39,6 +40,7 @@ export const SOCKET_EVENTS = {
   NOTE_CREATED: 'note.created',
   NUMBER_UPDATED: 'number.updated',
   NUMBER_ASKED: 'number.asked',
+  APPROVED_UPDATED: 'approved.updated',
   WORKSPACE_DELETED: 'workspace.deleted',
 } as const;
 
@@ -210,6 +212,11 @@ export class RealtimeGateway
     payload: { numberId: string; askedByName: string },
   ): void {
     this.emitToMembers(organizationId, userIds, SOCKET_EVENTS.NUMBER_ASKED, payload);
+  }
+
+  /** Approved messages changed, for people who may see one of their numbers. Clients refetch theirs. */
+  emitApprovedUpdated(organizationId: string, userIds: string[], news?: ApprovedNewsDto): void {
+    this.emitToMembers(organizationId, userIds, SOCKET_EVENTS.APPROVED_UPDATED, news ?? {});
   }
 
   /**

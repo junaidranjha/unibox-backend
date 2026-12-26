@@ -54,6 +54,8 @@ export const isOut = (n: Pick<WhatsAppNumber, 'isConnected' | 'onPhoneApp'>, o: 
 export const isDoubted = (cause: Cause): boolean => (DOUBTED as Cause[]).includes(cause);
 /** How long we wait for a test message before we ask about the ticks. */
 export const TEST_WAIT_MS = 10 * MINUTE;
+/** How long an answer about the ticks can be taken back. The screen offers it for ten seconds. */
+export const UNDO_MS = 15_000;
 /** Somebody sends the test message and says so afterwards. It can arrive in between. */
 export const SAYS_SO_LATER_MS = 10 * MINUTE;
 

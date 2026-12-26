@@ -74,7 +74,7 @@ databaseSuite('deleting data on a real database', () => {
     files = new FileCleanupService(db as never, storage, queue as never);
     numbers = new WhatsAppNumbersService(db as never, live as never, {} as never, files, {} as never);
     orgs = new OrganizationsService(db as never, auth as never, phones as never, files, sessions as never, { stopAllBeforeDelete: jest.fn(), stopAfterDelete: jest.fn() } as never);
-    users = new UsersService(db as never, auth as never, {} as never, sessions as never);
+    users = new UsersService(db as never, auth as never, {} as never, sessions as never, {} as never);
   });
   beforeEach(() => jest.clearAllMocks());
   afterAll(async () => {

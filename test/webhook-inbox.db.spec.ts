@@ -157,7 +157,7 @@ suite('webhook inbox', () => {
     it('a slow answer from Meta about an account does not delay messages', async () => {
       let answer!: (isSettled: boolean) => void;
       const asking = new Promise<boolean>((done) => (answer = done));
-      const account = new AccountProcessor(prisma as never, { handleAccountEvent: () => asking } as never, { handleAccountEvent: jest.fn() } as never, inbox);
+      const account = new AccountProcessor(prisma as never, { handleAccountEvent: () => asking } as never, { handleAccountEvent: jest.fn() } as never, inbox, { handleEvent: jest.fn() } as never);
       const slow = new Worker(`${name}-account`, (job) => account.process(job), { connection });
       await accept(mixed);
       await until(async () => (await accountQueue.getActiveCount()) === 1);
@@ -170,7 +170,7 @@ suite('webhook inbox', () => {
     });
 
     it('asks Meta once more later when it still calls the number linked', async () => {
-      const account = new AccountProcessor(prisma as never, { handleAccountEvent: async () => false } as never, { handleAccountEvent: jest.fn() } as never, inbox);
+      const account = new AccountProcessor(prisma as never, { handleAccountEvent: async () => false } as never, { handleAccountEvent: jest.fn() } as never, inbox, { handleEvent: jest.fn() } as never);
       await accept({ ...mixed, entry: [{ ...mixed.entry[0], changes: [change('account_update')] }] });
       const [{ id: eventId }] = await others();
       const run = (again: boolean) =>

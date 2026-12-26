@@ -102,8 +102,8 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
     );
     live = liveWith(none);
     embeddedSignup = new EmbeddedSignupService(config, numbers, whatsapp, phoneApp);
-    outages = new NumberOutagesService(db as never, realtime as never);
-    account = new AccountProcessor(db as never, phoneApp, blocks, none);
+    outages = new NumberOutagesService(db as never, realtime as never, { about: async () => new Map() } as never);
+    account = new AccountProcessor(db as never, phoneApp, blocks, none, { handleEvent: jest.fn() } as never);
     history = new HistoryProcessor(db as never, chats, new ImportedChatsService(db as never, chats), realtime as never, imports, phoneApp, mediaQueue as never, none);
     messages = new MessagesService(db as never, chats, whatsapp, realtime as never, storage as never, credentials, numbers, blocks);
     orgs = new OrganizationsService(
@@ -170,8 +170,10 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
   const text = (id: string, from: string, body: string, ago = 0, more = {}) => ({
     from, id, timestamp: seconds(ago), type: 'text', text: { body }, ...more,
   });
-  const inbound = (id: string, from: string, body: string) =>
-    on('messages', { contacts: [{ wa_id: from, profile: { name: 'Their own name' } }], messages: [text(id, from, body)] });
+  /** An answer that comes much sooner counts as sent by the phone itself. */
+  const TYPING = 10_000;
+  const inbound = (id: string, from: string, body: string, ago = 0) =>
+    on('messages', { contacts: [{ wa_id: from, profile: { name: 'Their own name' } }], messages: [text(id, from, body, ago)] });
   const echo = (id: string, to: string, body: string, ago = 0) =>
     on('smb_message_echoes', { message_echoes: [text(id, SHOP, body, ago, { to })] });
   const chunk = (progress: number, threads: object[], order = 1) =>
@@ -491,9 +493,18 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
   describe('messages sent from the phone', () => {
     const customer = '15550002001';
 
+    it('answer nobody when the phone sent them by itself', async () => {
+      await connect();
+      await inbound('w1', customer, 'Are you open?', 2000);
+      await echo('e1', customer, 'Thanks, we will be right back');
+      const { waitingSince, unreadCount, messages } = await chat(customer);
+      expect({ waitingSince, unreadCount }).toEqual({ waitingSince: messages[0].createdAt, unreadCount: 1 });
+      expect(messages.map((m) => m.isAutomatic)).toEqual([false, true]);
+    });
+
     it('appear once and end the waiting time', async () => {
       await connect();
-      await inbound('w1', customer, 'Are you open?');
+      await inbound('w1', customer, 'Are you open?', TYPING);
       expect((await chat(customer)).waitingSince).not.toBeNull();
       await echo('e1', `+${customer}`, 'Yes');
       await echo('e1', `+${customer}`, 'Yes');
@@ -677,7 +688,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
 
     it('a reply from the phone that the import brought first still marks the chat as read', async () => {
       await connect();
-      await inbound('w1', customer, 'Hello?');
+      await inbound('w1', customer, 'Hello?', TYPING);
       await chunk(100, [thread(customer, text('e1', SHOP, 'Hi!'))]);
       await echo('e1', customer, 'Hi!');
       expect(await chat(customer)).toMatchObject({ unreadCount: 0, waitingSince: null });
@@ -2102,12 +2113,6 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       await expect(send()).rejects.toThrow(/Answer on the phone/);
       await inbound('w2', customer, 'Hello?');
       expect(await block()).toBeNull();
-    });
-
-    it('has no limit we know of for other numbers', async () => {
-      await numbers.create(orgId, { phoneNumberId: phoneId, displayName: 'Desk', displayPhone: '+1 555', accessToken: 't' });
-      await inbound('w1', customer, 'Hello');
-      expect(await state()).toEqual({ canReply: true, canReplyUntil: null });
     });
   });
 

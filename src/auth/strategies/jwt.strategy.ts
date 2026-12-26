@@ -37,7 +37,8 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   async validate(payload: JwtAccessPayload): Promise<AuthenticatedUser> {
     const membership = await this.prisma.membership.findUnique({
       where: { id: payload.mid },
-      include: { user: true },
+      // Runs for every request, so without the lists a membership may hold.
+      select: { id: true, userId: true, organizationId: true, role: true, user: true },
     });
     if (!membership || membership.userId !== payload.sub || membership.organizationId !== payload.org) {
       throw new UnauthorizedException('Invalid session');

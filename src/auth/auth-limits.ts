@@ -53,6 +53,17 @@ export const resetMailLimits = (email: string, ip: string): Limit[] => {
   ];
 };
 
+/** Links to confirm an address, which may be somebody else's. */
+export const confirmMailLimits = (userId: string): Limit[] => [
+  {
+    name: 'confirm-mail',
+    key: userId,
+    max: 3,
+    windowMs: 60 * MINUTE,
+    message: (wait) => `You already asked for 3 links. Use the newest one, or wait ${wait}.`,
+  },
+];
+
 /** Every public auth route together. Generous, because an office shares one address. */
 export const publicAuthLimits = (ip: string): Limit[] => [
   { name: 'auth', key: clientNetwork(ip).near, max: 300, windowMs: 5 * MINUTE },

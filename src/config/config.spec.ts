@@ -37,6 +37,19 @@ describe('environment', () => {
     expect(publicConfig({ META_DETAILS_ENABLED: 'false' }).metaDetails.enabled).toBe(false);
   });
 
+  it('sends no emails about numbers unless they are switched on and there is a mail server', () => {
+    const production = { NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '0', FRONTEND_URL, ALERT_EMAILS_ENABLED: 'true' };
+    const smtp = { SMTP_HOST: 'smtp.example.com', MAIL_FROM: 'ingeniousTrio <no-reply@example.com>' };
+    expect(publicConfig(smtp).alertEmails.enabled).toBe(false);
+    expect(publicConfig(production).alertEmails.enabled).toBe(false);
+    expect(publicConfig({ ...production, ...smtp }).alertEmails.enabled).toBe(true);
+  });
+
+  it('keeps approved messages off unless they are switched on', () => {
+    expect(publicConfig({}).approvedMessages.enabled).toBe(false);
+    expect(publicConfig({ APPROVED_MESSAGES_ENABLED: 'true' }).approvedMessages.enabled).toBe(true);
+  });
+
   it('starts in production only with safe secrets and a stated number of proxies', () => {
     const key = 'ab'.repeat(32);
     const problems = (raw: Record<string, string>) => {

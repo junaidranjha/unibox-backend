@@ -14,6 +14,17 @@ export class MemberDto {
   @ApiProperty() createdAt!: Date;
 }
 
+export class MeDto extends MemberDto {
+  @ApiProperty({ nullable: true, type: Date, description: 'Alerts only go to confirmed addresses' })
+  emailConfirmedAt!: Date | null;
+  @ApiProperty({ nullable: true, type: Date, description: 'When the newest link that still works was sent' })
+  emailLinkSentAt!: Date | null;
+}
+
+export class ActivityDto {
+  @ApiPropertyOptional({ example: 'Europe/London' }) @IsOptional() @IsString() @MaxLength(64) timeZone?: string;
+}
+
 export class InviteMemberDto {
   @ApiProperty()
   @Trim()

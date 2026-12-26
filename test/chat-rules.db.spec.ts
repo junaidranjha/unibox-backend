@@ -147,6 +147,126 @@ suite('chat rules on a real database', () => {
     await db.$disconnect();
   });
 
+  describe('what a phone sends by itself', () => {
+    const start = Math.floor(Date.now() / 1000) * 1000 - 60_000;
+    const at = (seconds: number) => new Date(start + seconds * 1000);
+    const state = async (id: string) => {
+      const { waitingSince, unreadCount, lastMessagePreview } = await row(id);
+      return { waitingSince, unreadCount, lastMessagePreview };
+    };
+
+    it('answers nobody: the customer still waits and the chat stays unread, whichever event comes first', async () => {
+      const [first, second] = [await chat('5550101'), await chat('5550102')];
+      await receive(first, 'Are you open?', at(0));
+      await phoneSent(first, 'auto-1', 'Thanks, we will be right back', at(5));
+      await phoneSent(second, 'auto-2', 'Thanks, we will be right back', at(0));
+      await receive(second, 'Are you open?', at(0));
+      for (const id of [first, second]) {
+        expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1 });
+        expect(await db.message.count({ where: { conversationId: id, isAutomatic: true } })).toBe(1);
+      }
+      expect((await state(first)).lastMessagePreview).toBe('Thanks, we will be right back');
+    });
+
+    it('leaves everything unread that was, also when it comes before the message that caused it', async () => {
+      const [waits, wasRead] = [await chat('5550113'), await chat('5550114')];
+      for (const id of [waits, wasRead]) {
+        await receive(id, 'Hello', at(-3000));
+        await phoneSent(id, `real-${id}`, 'Hi', at(-2000));
+        for (const seconds of [-900, -600, -300]) await receive(id, 'Are you open?', at(seconds));
+      }
+      await phoneSent(waits, 'auto-5', 'Thanks', at(1));
+      await receive(waits, 'Hello?', at(0));
+      expect(await state(waits)).toMatchObject({ waitingSince: at(-900), unreadCount: 4 });
+      // In the usual order, what somebody has read stays read.
+      await receive(wasRead, 'Hello?', at(0));
+      await phoneSent(wasRead, 'auto-6', 'Thanks', at(1));
+      await chats.markRead(owner, wasRead);
+      await receive(wasRead, 'Anybody?', at(30));
+      expect(await state(wasRead)).toMatchObject({ waitingSince: at(-900), unreadCount: 1 });
+    });
+
+    it('is not the same as an answer: after six seconds, or without a new message, or from here', async () => {
+      const [late, onItsOwn, fromHere] = [await chat('5550103'), await chat('5550104'), await chat('5550105')];
+      const first = await chat('5550112');
+      await phoneSent(first, 'real-0', 'Your order is here', at(0));
+      await receive(first, 'Thanks!', at(3));
+      expect(await db.message.count({ where: { conversationId: first, isAutomatic: true } })).toBe(0);
+      await receive(late, 'Are you open?', at(0));
+      await phoneSent(late, 'real-1', 'Yes, until six', at(6));
+      await phoneSent(onItsOwn, 'real-2', 'Your order is here', at(0));
+      await receive(fromHere, 'Are you open?', new Date());
+      const { id } = await write(fromHere, 'Yes');
+      await chats.markMessageSent(id, 'sent-1');
+      for (const chatId of [late, onItsOwn, fromHere]) {
+        expect(await state(chatId)).toMatchObject({ waitingSince: null, unreadCount: 0 });
+        expect(await db.message.count({ where: { conversationId: chatId, isAutomatic: true } })).toBe(0);
+      }
+    });
+
+    it('does not stand in the way of the real answer', async () => {
+      const id = await chat('5550106');
+      await receive(id, 'Are you open?', at(0));
+      await phoneSent(id, 'auto-3', 'Thanks', at(1));
+      await phoneSent(id, 'real-3', 'Yes, until six', at(20));
+      expect(await state(id)).toMatchObject({ waitingSince: null, unreadCount: 0 });
+    });
+
+    it('answers nobody either when it is fetched after a time without a connection', async () => {
+      const id = await chat('5550107');
+      const missed = { settledAt: at(-10), until: at(30) };
+      const stored = (waMessageId: string, direction: MessageDirection, timestamp: Date) => ({
+        organizationId: orgId, waMessageId, direction, type: MessageType.TEXT, text: waMessageId, timestamp,
+      });
+      await chats.settle([id], missed.settledAt);
+      await chats.recordHistory(id, [stored('gap-1', 'INBOUND', at(0)), stored('gap-2', 'OUTBOUND', at(1))], missed);
+      await chats.settleHistory(id, missed);
+      expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1 });
+    });
+
+    it('answers nobody when older chats are counted as dealt with', async () => {
+      const id = await chat('5550108');
+      await receive(id, 'Are you open?', at(0));
+      await phoneSent(id, 'auto-4', 'Thanks', at(1));
+      await chats.settle([id], at(30));
+      await chats.refreshWaiting(id);
+      expect((await state(id)).waitingSince).toEqual(at(0));
+    });
+
+    it('is told by the times of WhatsApp, not by when the events reach us', async () => {
+      const [late, busy] = [await chat('5550110'), await chat('5550111')];
+      const sent = (seconds: number) => ({ timestamp: String(at(seconds).getTime() / 1000) });
+      const event = (conversationId: string, waMessageId: string, arrives: number, wasSent: number) => ({
+        conversationId, organizationId: orgId, waMessageId, type: MessageType.TEXT, text: waMessageId, timestamp: at(arrives), metadata: sent(wasSent),
+      });
+      await chats.recordInboundMessage(event(late, 'q-1', 1, 0));
+      await chats.recordSentElsewhere(event(late, 'greeting', 15, 1)); // delivered late
+      expect((await state(late)).waitingSince).toEqual(at(1));
+      await chats.recordInboundMessage(event(busy, 'q-2', 40, 0));
+      await chats.recordSentElsewhere(event(busy, 'typed', 41, 30)); // both came at once, after a pause
+      expect((await state(busy)).waitingSince).toBeNull();
+    });
+
+    it('is not what a teammate wrote here who has left since', async () => {
+      const id = await chat('5550109');
+      const { message } = await chats.recordOutboundPlaceholder({
+        conversationId: id, organizationId: orgId, sentByUserId: sara.userId, text: 'Yes', clientId: 'from-here',
+      });
+      await chats.markMessageSent(message.id, 'sent-2');
+      await db.message.update({ where: { id: message.id }, data: { sentByUserId: null } });
+      await receive(id, 'Are you open?', new Date(message.createdAt.getTime() - 2000)); // it comes late
+      expect((await state(id)).waitingSince).toBeNull();
+    });
+
+    it('is seen when both events come at the same moment', async () => {
+      for (let i = 0; i < 12; i++) {
+        const id = await chat(`55502${i}`);
+        await Promise.all([receive(id, 'Are you open?', at(0)), phoneSent(id, `auto-same-${i}`, 'Thanks', at(1))]);
+        expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1 });
+      }
+    });
+  });
+
   describe('who sees what', () => {
     it("shows an agent the same customer's other chats only where the agent may see them", async () => {
       const onSales = await chat('5550001');

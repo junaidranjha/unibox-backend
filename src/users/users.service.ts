@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { InviteStatus, Role, type Membership, type User } from '@prisma/client';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { EmailAddressService } from 'src/auth/email-address.service';
 import { AuthService, cancelInvites } from 'src/auth/auth.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import type { Env } from 'src/config/env.schema';
@@ -18,11 +19,14 @@ import type {
   CreatedInviteDto,
   InviteDto,
   InviteMemberDto,
+  MeDto,
   MemberDto,
   UpdateMemberPermissionsDto,
   UpdateMemberRoleDto,
   UpdateProfileDto,
 } from './dto/user.dto';
+
+const ACTIVE_EVERY_MS = 45_000;
 
 @Injectable()
 export class UsersService {
@@ -31,6 +35,7 @@ export class UsersService {
     private readonly auth: AuthService,
     private readonly config: ConfigService<Env, true>,
     private readonly sessionEvents: SessionEventsService,
+    private readonly addresses: EmailAddressService,
   ) {}
 
   async listMembers(organizationId: string): Promise<MemberDto[]> {
@@ -42,16 +47,27 @@ export class UsersService {
     return memberships.map(toMember);
   }
 
-  async getMe(user: AuthenticatedUser): Promise<MemberDto> {
+  async getMe(user: AuthenticatedUser): Promise<MeDto> {
     const membership = await this.prisma.membership.findUnique({
       where: { id: user.membershipId },
       include: { user: true },
     });
     if (!membership) throw new NotFoundException('Membership not found');
-    return toMember(membership);
+    return { ...toMember(membership), ...(await this.addresses.status(user.userId)) };
   }
 
-  async updateProfile(user: AuthenticatedUser, dto: UpdateProfileDto): Promise<MemberDto> {
+  /** They clicked or typed just now. Every device and tab reports it, so not each one is written down. */
+  async noteActivity({ membershipId }: AuthenticatedUser, timeZone?: string): Promise<void> {
+    await this.prisma.membership.updateMany({
+      where: {
+        id: membershipId,
+        OR: [{ lastActiveAt: null }, { lastActiveAt: { lt: new Date(Date.now() - ACTIVE_EVERY_MS) } }],
+      },
+      data: { lastActiveAt: new Date(), ...(timeZone && isTimeZone(timeZone) ? { timeZone } : {}) },
+    });
+  }
+
+  async updateProfile(user: AuthenticatedUser, dto: UpdateProfileDto): Promise<MeDto> {
     await this.prisma.user.update({
       where: { id: user.userId },
       data: {
@@ -209,6 +225,15 @@ export class UsersService {
       }, DELETE_TX),
     );
     this.sessionEvents.revoke({ userId: user.userId });
+  }
+}
+
+/** Browsers can know names that this server does not. Times are then shown in UTC. */
+function isTimeZone(name: string): boolean {
+  try {
+    return !!new Intl.DateTimeFormat('en', { timeZone: name });
+  } catch {
+    return false;
   }
 }
 

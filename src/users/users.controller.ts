@@ -5,11 +5,14 @@ import { ConfirmPasswordDto } from 'src/auth/dto/auth.dto';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
+import { EmailAddressService } from 'src/auth/email-address.service';
 import { UsersService } from './users.service';
 import {
+  ActivityDto,
   CreatedInviteDto,
   InviteDto,
   InviteMemberDto,
+  MeDto,
   MemberDto,
   UpdateMemberPermissionsDto,
   UpdateMemberRoleDto,
@@ -19,10 +22,13 @@ import {
 @ApiTags('users')
 @Controller()
 export class UsersController {
-  constructor(private readonly users: UsersService) {}
+  constructor(
+    private readonly users: UsersService,
+    private readonly addresses: EmailAddressService,
+  ) {}
 
   @Get('me')
-  me(@CurrentUser() user: AuthenticatedUser): Promise<MemberDto> {
+  me(@CurrentUser() user: AuthenticatedUser): Promise<MeDto> {
     return this.users.getMe(user);
   }
 
@@ -30,8 +36,22 @@ export class UsersController {
   updateMe(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: UpdateProfileDto,
-  ): Promise<MemberDto> {
+  ): Promise<MeDto> {
     return this.users.updateProfile(user, dto);
+  }
+
+  /** After a real click or key, once a minute at most. So we know who is away, over all their devices. */
+  @Post('me/activity')
+  @HttpCode(204)
+  async activity(@CurrentUser() user: AuthenticatedUser, @Body() dto: ActivityDto): Promise<void> {
+    await this.users.noteActivity(user, dto.timeZone);
+  }
+
+  /** Email yourself a link that confirms your address. */
+  @Post('me/confirm-email')
+  @HttpCode(204)
+  async sendEmailLink(@CurrentUser() user: AuthenticatedUser): Promise<void> {
+    await this.addresses.sendLink(user.userId);
   }
 
   /** Permanently deletes your own account. A POST, because it needs the password. */

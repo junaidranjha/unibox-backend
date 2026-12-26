@@ -105,6 +105,13 @@ const envFields = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // Messages that Meta approves first, for customers who wrote more than 24 hours ago. Off until proven with
+  // Meta's test number, and until people can also send them. Switching it off again deletes nothing.
+  APPROVED_MESSAGES_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // ---------- 360dialog (BSP alternative to direct Meta onboarding) ----------
   THREESIXTY_API_BASE: z.string().url().default('https://waba-v2.360dialog.io'),
   THREESIXTY_HUB_BASE: z.string().url().default('https://hub.360dialog.com'),
@@ -166,6 +173,13 @@ const envFields = z.object({
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASSWORD: z.string().optional().default(''),
   MAIL_FROM: z.string().default(LOCAL_SENDER),
+
+  // Emails to owners and admins about numbers that stopped working. Off until launch. Needs SMTP_HOST in
+  // production, and each person first confirms their address.
+  ALERT_EMAILS_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
 
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 });

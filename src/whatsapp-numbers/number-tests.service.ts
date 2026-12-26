@@ -12,13 +12,12 @@ import {
   recordFailedTest,
   SAYS_SO_LATER_MS,
   TEST_WAIT_MS,
+  UNDO_MS,
   undoFailedTest,
 } from './number-outages';
 
 /** The clock in the browser may be a little ahead. */
 const CLOCK_MS = 60_000;
-/** The screen offers it for ten seconds. */
-const UNDO_MS = 15_000;
 
 /**
  * Only a real message proves that a number receives. Somebody sends one from another phone and says so

@@ -106,6 +106,8 @@ export class PasswordResetService {
       data: {
         passwordHash,
         passwordChangedAt: new Date(),
+        // The link came in an email, so the address is theirs.
+        emailConfirmedAt: user.emailConfirmedAt ?? new Date(),
         resetTokenHash: null,
         resetExpiresAt: null,
         refreshTokenHash: null,
@@ -125,10 +127,10 @@ export class PasswordResetService {
     }
   }
 
-  private async findUser(token: string): Promise<{ id: string; email: string }> {
+  private async findUser(token: string): Promise<{ id: string; email: string; emailConfirmedAt: Date | null }> {
     const user = await this.prisma.user.findFirst({
       where: { resetTokenHash: hashToken(token), resetExpiresAt: { gt: new Date() } },
-      select: { id: true, email: true },
+      select: { id: true, email: true, emailConfirmedAt: true },
     });
     if (!user) throw deadLink();
     return user;

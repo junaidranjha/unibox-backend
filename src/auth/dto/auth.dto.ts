@@ -65,6 +65,16 @@ export class ResetPasswordDto extends ResetTokenDto {
   password!: string;
 }
 
+export class EmailTokenDto extends ResetTokenDto {}
+
+export class ConfirmedEmailDto {
+  @ApiProperty() email!: string;
+}
+
+export class EmailPreviewDto extends ConfirmedEmailDto {
+  @ApiProperty() isConfirmed!: boolean;
+}
+
 export class ResetPreviewDto {
   @ApiProperty() email!: string;
 }

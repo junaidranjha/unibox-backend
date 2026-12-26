@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { OutageResult, Role, TestAnswer, WhatsAppProvider, type NumberOutage, type NumberTest } from '@prisma/client';
+import { LinkedCause, OutageResult, Role, TestAnswer, WhatsAppProvider, type NumberOutage, type NumberTest } from '@prisma/client';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { visibleConversationsWhere, visibleNumbersWhere } from 'src/conversations/conversation-visibility';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -12,6 +12,7 @@ import {
   type NumberTestDto,
   type TestNotice,
 } from './dto/number-outage.dto';
+import { NumberEmailsService, type OutageEmail } from './number-emails.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 import {
   causeOf,
@@ -58,18 +59,22 @@ export class NumberOutagesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
+    private readonly emails: NumberEmailsService,
   ) {}
 
-  /** Add what this person should know about each number. A number that is turned off is nobody's problem. */
+  /**
+   * Add what this person should know about each number. One that is turned off is nobody's problem. Only a
+   * lost test message is told all the same: customers can still write to it, and an email spoke of it.
+   */
   async addTo(viewer: AuthenticatedUser, numbers: WhatsAppNumberDto[]): Promise<ListedNumberDto[]> {
     const ids = numbers.filter((n) => n.isActive).map((n) => n.id);
     const rows = await this.prisma.numberOutage.findMany({
       where: {
         organizationId: viewer.organizationId,
-        whatsappNumberId: { in: ids },
+        whatsappNumberId: { in: numbers.map((n) => n.id) },
         OR: [
-          { endedAt: null, AND: notExpired() },
-          { endedAt: { gt: new Date(Date.now() - GAP_SHOWN_MS) }, ...MAY_MISS },
+          { endedAt: null, AND: [notExpired(), { OR: [{ whatsappNumberId: { in: ids } }, { linkedCause: LinkedCause.TEST }] }] },
+          { whatsappNumberId: { in: ids }, endedAt: { gt: new Date(Date.now() - GAP_SHOWN_MS) }, ...MAY_MISS },
         ],
       },
       orderBy: { endedAt: 'desc' },
@@ -104,6 +109,7 @@ export class NumberOutagesService {
         })
       : [];
     const managers = rows.length ? await this.managerIds(viewer.organizationId) : new Set<string>();
+    const emails = await this.emails.about(rows.filter((r) => !r.endedAt && ids.includes(r.whatsappNumberId)));
     const failed = await this.lastFailedTests(rows.filter((r) => !r.endedAt && isDoubted(causeOf(r))));
 
     return Promise.all(
@@ -122,7 +128,7 @@ export class NumberOutagesService {
         const quietSince = quiet.find((q) => q.id === n.id)?.quietSince;
         return {
           ...n,
-          outage: out ? this.outageDto(viewer, out, latest ?? out, failed.get(n.id), hiddenAt) : null,
+          outage: out ? this.outageDto(viewer, out, latest ?? out, failed.get(n.id), emails.get(out.id), hiddenAt) : null,
           gap: showsGap ? await this.gapDto(viewer, gaps, hiddenAt, managers) : null,
           quiet:
             quietSince && !out
@@ -180,6 +186,7 @@ export class NumberOutagesService {
     o: Row,
     { askedAt, askedById, askedBy }: Asked,
     test: Test | undefined,
+    email: OutageEmail | undefined,
     hiddenAt: Map<string, Date>,
   ): NumberOutageDto {
     const hidden = hiddenAt.get(keyOf(o));
@@ -189,6 +196,7 @@ export class NumberOutagesService {
       id: o.id,
       cause: causeOf(o),
       since: o.startedAt,
+      email: email ?? null,
       until: o.until,
       test: test ? { sentAt: test.sentAt, byId: test.userId, byName: test.user?.name ?? null } : null,
       askedAt,

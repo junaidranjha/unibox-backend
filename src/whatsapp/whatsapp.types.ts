@@ -18,6 +18,17 @@ export interface MetaWebhookValue {
   disconnection_info?: { reason?: string; initiated_by?: string };
   restriction_info?: Array<{ restriction_type?: string; expiration?: number | string }>; // unix seconds
   ban_info?: { waba_ban_state?: string; waba_ban_date?: string };
+  // Events about a template. The language is written with a hyphen here, and with _ everywhere else.
+  message_template_id?: number | string;
+  message_template_name?: string;
+  message_template_category?: string;
+  reason?: string | null;
+  other_info?: { title?: string };
+  rejection_info?: { reason?: string; recommendation?: string };
+  previous_category?: string;
+  new_category?: string; // the current one, also when a change is only announced
+  correct_category?: string; // the one that comes
+  category_update_timestamp?: number; // unix seconds
 }
 
 export interface MetaWebhookChange {
@@ -159,3 +170,24 @@ export interface SendingHealth {
 
 /** What Meta copies from the WhatsApp Business app, in the order it must be asked for. */
 export type PhoneAppSync = 'smb_app_state_sync' | 'history';
+
+/** A message to be approved. Its blanks are {{1}}, {{2}} and so on, with an example for each. */
+export interface NewMetaTemplate {
+  name: string;
+  language: string;
+  category: 'UTILITY' | 'MARKETING';
+  text: string;
+  examples: string[];
+  /** With WhatsApp's own button that shares the customer's phone number. */
+  asksForNumber: boolean;
+}
+
+/** A template in Meta's list. */
+export interface MetaTemplate {
+  id: string;
+  name: string;
+  status: string;
+  category?: string;
+  correctCategory?: string;
+  rejectedReason?: string;
+}

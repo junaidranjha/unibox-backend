@@ -29,19 +29,23 @@ export const TOKEN_REFUSED = 190;
 export const ACCOUNT_BLOCKED = new Set([368, 131031]);
 /** For numbers of Meta, where renewing the access helps. The frontend adds who can reconnect it. */
 export const NEEDS_NEW_TOKEN = 'Meta no longer accepts the access token of this number.';
-/** For numbers next to the WhatsApp Business app. The frontend puts "Not sent." before it. */
-export const ANSWER_ON_PHONE =
-  'WhatsApp lets you reply here only within 24 hours after the customer writes to this connected number. Answer on the phone that uses this number.';
-export const isTooLate = (code: number | undefined, onPhoneApp: boolean): boolean =>
-  onPhoneApp && code === REPLY_WINDOW_CLOSED;
+export const isTooLate = (code: number | undefined): boolean => code === REPLY_WINDOW_CLOSED;
+/** Why nobody can answer from here, and what helps. The frontend puts "Not sent." before it. */
+export const tooLateReason = (onPhoneApp: boolean): string =>
+  onPhoneApp
+    ? 'WhatsApp lets you reply here only within 24 hours after the customer writes to this connected number. Answer on the phone that uses this number.'
+    : 'WhatsApp lets you reply only within 24 hours after the customer writes. You can answer when they write again.';
+
+/** The answer to a request that comes too late. The app reads the code, asks for the chat again and keeps a file. */
+export const replyTimeOver = (onPhoneApp: boolean) => ({
+  statusCode: 400,
+  error: 'Bad Request',
+  code: 'REPLY_TIME_OVER',
+  message: tooLateReason(onPhoneApp),
+});
 
 /** Reasons for the Cloud API error codes people actually meet. Others get a general sentence. */
 const CLOUD_REASONS: Record<number, { reason: string; canRetry: boolean }> = {
-  [REPLY_WINDOW_CLOSED]: {
-    reason:
-      'More than 24 hours have passed since the customer last wrote. WhatsApp now only allows an approved template.',
-    canRetry: false,
-  },
   131026: { reason: 'WhatsApp could not deliver this. The number may not use WhatsApp.', canRetry: true },
   131049: { reason: 'WhatsApp chose not to deliver this message to the customer.', canRetry: true },
   131050: { reason: 'The customer has stopped marketing messages from you.', canRetry: false },
@@ -67,7 +71,7 @@ export function explainCloudError(
   code: number | undefined,
   onPhoneApp = false,
 ): { reason: string; canRetry: boolean } {
-  if (isTooLate(code, onPhoneApp)) return { reason: ANSWER_ON_PHONE, canRetry: false };
+  if (isTooLate(code)) return { reason: tooLateReason(onPhoneApp), canRetry: false };
   if (code !== undefined && RATE_LIMITS.has(code)) return { reason: TOO_FAST, canRetry: true };
   return (code !== undefined && CLOUD_REASONS[code]) || { reason: REFUSED, canRetry: true };
 }

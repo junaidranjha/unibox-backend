@@ -14,6 +14,7 @@ import {
   type Contact,
   type Conversation,
   type Message,
+  WhatsAppProvider,
   type WhatsAppNumber,
 } from '@prisma/client';
 import { MediaUrlService } from 'src/media/media-url.service';
@@ -25,7 +26,7 @@ import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { copyHeldNames } from './held-names';
 import { isInGap, missingFrom, type Missed } from 'src/whatsapp-numbers/number-outages';
 import type { HistoricalMessage } from './imported-chats.service';
-import { contactsOf, locationOf, tappedText } from './message-content';
+import { contactsOf, isMetaNotice, locationOf, tappedText } from './message-content';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
 import {
   DELETED_MESSAGE,
@@ -99,16 +100,22 @@ export interface GatewayMessage {
 /** Storing hundreds of older messages at once can take longer than Prisma's usual 5 seconds. */
 export const IMPORT_TX = { maxWait: 10_000, timeout: 60_000 } as const;
 
+/** Greetings and away messages leave a phone within seconds. Nobody types that fast. */
+const AUTOMATIC_SECONDS = 5;
+/** The time we store can be this far from the time of sending (see sentAt in the webhooks processor). */
+const ARRIVAL_MS = 2 * 60_000;
+
 /** What has to be known of a message that was just copied from a phone. */
 export type AddedMessage = Pick<Message, 'conversationId' | 'direction' | 'type' | 'metadata' | 'createdAt'>;
 
-/** The newest answer that left. */
+/** The newest answer that left. What a phone sent by itself is none. */
 const lastReply = (conversationId: string) =>
   ({
     where: {
       conversationId,
       direction: MessageDirection.OUTBOUND,
       type: { not: MessageType.SYSTEM },
+      isAutomatic: false,
       status: { in: [MessageStatus.SENT, MessageStatus.DELIVERED, MessageStatus.READ] },
     },
     orderBy: { createdAt: 'desc' },
@@ -133,7 +140,7 @@ const CONVERSATION_INCLUDE = {
     },
   },
   labels: { include: { label: true }, orderBy: { label: { name: 'asc' } } },
-  whatsappNumber: { select: { onPhoneApp: true, createdAt: true, phoneImport: { select: { startedAt: true } } } },
+  whatsappNumber: { select: { provider: true, onPhoneApp: true, createdAt: true, phoneImport: { select: { startedAt: true } } } },
   notes: {
     include: { author: { select: { name: true } } },
     orderBy: { createdAt: 'desc' },
@@ -609,13 +616,15 @@ export class ConversationsService {
           data: { unreadCount: { increment: 1 }, status: ConversationStatus.OPEN },
         });
       }
-      await tx.conversation.updateMany({
-        where: {
-          id: params.conversationId,
-          OR: [{ customerWroteAt: null }, { customerWroteAt: { lt: message.createdAt } }],
-        },
-        data: { customerWroteAt: message.createdAt },
-      });
+      if (!isMetaNotice(message.metadata)) {
+        await tx.conversation.updateMany({
+          where: {
+            id: params.conversationId,
+            OR: [{ customerWroteAt: null }, { customerWroteAt: { lt: message.createdAt } }],
+          },
+          data: { customerWroteAt: message.createdAt },
+        });
+      }
       if (!inserted) {
         // The import counted everything up to a certain time as dealt with, but this is new.
         await tx.conversation.updateMany({
@@ -630,6 +639,10 @@ export class ConversationsService {
         },
         data: lastMessageData(message),
       });
+      // The phone's greeting may have come before the message that caused it.
+      const near = (ms: number): Date => new Date(message.createdAt.getTime() + ms);
+      const marked = await markAutomatic(tx, message.conversationId, near(-ARRIVAL_MS), near(ARRIVAL_MS));
+      if (marked.some((m) => m.isNew)) await recountUnread(tx, message.conversationId);
       return { message, created: true };
     });
     // Also for a repeated event: the first attempt may have failed right after storing the message.
@@ -701,7 +714,7 @@ export class ConversationsService {
               OR (w."onPhoneApp" AND m."importedAt" IS NULL AND m."createdAt" > COALESCE(c."handledUntil", '-infinity')))
             AND m."createdAt" > COALESCE((
               SELECT MAX(r."createdAt") FROM "Message" r
-              WHERE r."conversationId" = c."id" AND r."direction" = 'OUTBOUND' AND r."type" <> 'SYSTEM'
+              WHERE r."conversationId" = c."id" AND r."direction" = 'OUTBOUND' AND r."type" <> 'SYSTEM' AND NOT r."isAutomatic"
                 AND r."status" IN ('SENT', 'DELIVERED', 'READ')), '-infinity')
         )) AS "until"
         FROM "Conversation" c JOIN "WhatsAppNumber" w ON w."id" = c."whatsappNumberId"
@@ -726,6 +739,7 @@ export class ConversationsService {
     // Always in the same order, so that two imports cannot block each other.
     for (const [conversationId, messages] of [...chats].sort(([a], [b]) => (a < b ? -1 : 1))) {
       await tx.$queryRaw`SELECT "id" FROM "Conversation" WHERE "id" = ${conversationId} FOR NO KEY UPDATE`;
+      await markAutomatic(tx, conversationId, settledAt, until);
       const reply = await tx.message.findFirst(lastReply(conversationId));
       const unanswered = messages.filter(
         (m) =>
@@ -998,9 +1012,13 @@ export class ConversationsService {
 
   private async announceSentElsewhere(message: Message): Promise<{ message: Message; created: true }> {
     const { conversationId, createdAt } = message;
-    await this.prisma.conversation.updateMany({
-      where: { id: conversationId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lte: createdAt } }] },
-      data: { ...lastMessageData(message), unreadCount: 0 },
+    await this.prisma.$transaction(async (tx) => {
+      const isAutomatic = (await markAutomatic(tx, conversationId, createdAt, createdAt)).some((m) => m.id === message.id);
+      await tx.conversation.updateMany({
+        where: { id: conversationId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lte: createdAt } }] },
+        // Whoever answered on the phone has read the chat. A phone that greets by itself has not.
+        data: { ...lastMessageData(message), ...(isAutomatic ? {} : { unreadCount: 0 }) },
+      });
     });
     await this.refreshWaiting(conversationId);
     return { message, created: true };
@@ -1347,16 +1365,16 @@ export class ConversationsService {
 const CONNECTING_MS = 60 * 60_000;
 
 /**
- * Until when people can answer from here, or why not. Null when that has no limit we know of. For a number that is
- * also on a phone, only a customer who wrote since it was connected can be answered here, for 24 hours.
- * Older chats came with the import, and can be answered on the phone.
+ * Until when people can answer from here, or why not: on every official number for 24 hours after the customer
+ * wrote. Null for QR numbers, which have no such limit. For a number that is also on a phone, the customer must
+ * have written since it was connected. Older chats came with the import, and can be answered on the phone.
  */
 function replyLimit({ customerWroteAt, replyRefusedAt, whatsappNumber: number }: ConversationRow): {
   limit: Date | null;
   block: ReplyBlock | null;
 } {
-  if (!number.onPhoneApp) return { limit: null, block: null };
-  const connectedAt = number.phoneImport?.startedAt ?? new Date(0);
+  if (number.provider === WhatsAppProvider.UNOFFICIAL) return { limit: null, block: null };
+  const connectedAt = (number.onPhoneApp && number.phoneImport?.startedAt) || new Date(0);
   if (!customerWroteAt || customerWroteAt < connectedAt) {
     const isAgain = !!customerWroteAt || connectedAt.getTime() - number.createdAt.getTime() > CONNECTING_MS;
     return { limit: null, block: isAgain ? 'NOT_SINCE' : 'NOT_YET' };
@@ -1390,6 +1408,52 @@ async function reopen(
       handledUntil: new Date(message.createdAt.getTime() - 1),
     },
   });
+}
+
+/**
+ * Mark what a phone sent by itself in this time: within seconds after a customer wrote, by WhatsApp's own
+ * clock where we have it. Returns those messages, and which were not marked before. Sent from here does not count, also when its writer is gone:
+ * that has a `clientId`. Call it in the transaction that changes the chat, once the messages are stored. The
+ * lock makes the later of two events, the customer's and the phone's, see the other one.
+ */
+async function markAutomatic(tx: Prisma.TransactionClient, conversationId: string, from: Date, to: Date): Promise<{ id: string; isNew: boolean }[]> {
+  await tx.$queryRaw`SELECT "id" FROM "Conversation" WHERE "id" = ${conversationId} FOR NO KEY UPDATE`;
+  const sentAt = (m: 'i' | 'o'): Prisma.Sql => {
+    const own = `COALESCE(${m}."metadata"->>'timestamp', ${m}."metadata"->'data'->>'timestamp')`; // of Meta, of QR
+    return Prisma.raw(`(CASE WHEN ${own} ~ '^[0-9]{10}$' THEN (${own})::float ELSE EXTRACT(EPOCH FROM ${m}."createdAt") END)`);
+  };
+  return tx.$queryRaw<{ id: string; isNew: boolean }[]>`
+    UPDATE "Message" o SET "isAutomatic" = true
+    FROM "Message" before
+    WHERE before."id" = o."id" AND o."conversationId" = ${conversationId} AND o."createdAt" BETWEEN ${from}::timestamp AND ${to}::timestamp
+      AND o."direction" = 'OUTBOUND' AND o."type" <> 'SYSTEM' AND o."sentByUserId" IS NULL AND o."clientId" IS NULL
+      AND EXISTS (
+        SELECT 1 FROM "Message" i
+        WHERE i."conversationId" = o."conversationId" AND i."direction" = 'INBOUND' AND i."type" <> 'SYSTEM'
+          AND i."createdAt" BETWEEN o."createdAt" - interval '2 minutes' AND o."createdAt" + interval '2 minutes'
+          AND ${sentAt('o')} - ${sentAt('i')} BETWEEN 0 AND ${AUTOMATIC_SECONDS})
+    RETURNING o."id", NOT before."isAutomatic" AS "isNew"`;
+}
+
+/**
+ * What a phone sent by itself came before the message that caused it, so it looked like an answer and cleared
+ * the unread count. Bring back what nobody has answered.
+ */
+async function recountUnread(tx: Prisma.TransactionClient, conversationId: string): Promise<void> {
+  const [reply, conv] = [
+    await tx.message.findFirst(lastReply(conversationId)),
+    await tx.conversation.findUniqueOrThrow({ where: { id: conversationId }, select: { handledUntil: true } }),
+  ];
+  const answeredAt = new Date(Math.max(reply?.createdAt.getTime() ?? 0, conv.handledUntil?.getTime() ?? 0));
+  const unread = await tx.message.count({
+    where: {
+      conversationId,
+      direction: MessageDirection.INBOUND,
+      type: { not: MessageType.SYSTEM },
+      createdAt: { gt: answeredAt },
+    },
+  });
+  await tx.conversation.updateMany({ where: { id: conversationId, unreadCount: { lt: unread } }, data: { unreadCount: unread } });
 }
 
 /**

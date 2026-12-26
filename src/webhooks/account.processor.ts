@@ -1,5 +1,6 @@
 import { Processor } from '@nestjs/bullmq';
 import { WhatsAppProvider } from '@prisma/client';
+import { ApprovedSyncService } from 'src/approved-messages/approved-sync.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { QUEUE_NAMES, type WebhookEventData } from 'src/queues/queue.constants';
 import { NumberBlocksService } from 'src/whatsapp-numbers/number-blocks.service';
@@ -22,6 +23,7 @@ export class AccountProcessor extends SavedEventWorker {
     private readonly phoneApp: PhoneAppService,
     private readonly blocks: NumberBlocksService,
     protected readonly inbox: WebhookInboxService,
+    private readonly approved: ApprovedSyncService,
   ) {
     super();
   }
@@ -30,6 +32,7 @@ export class AccountProcessor extends SavedEventWorker {
     if (event.kind === 'unofficial' || !cloudProviders(event.source).includes(WhatsAppProvider.META)) return;
     let isSettled = true;
     for (const { field, value, entryId, time } of cloudChanges(event.payload) ?? []) {
+      await this.approved.handleEvent(field, entryId, time, value);
       if (field !== 'account_update') continue;
       await this.blocks.handleAccountEvent(entryId, time, value);
       isSettled = (await this.phoneApp.handleAccountEvent(entryId, time, value)) && isSettled;

@@ -5,10 +5,14 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { AuthLimitGuard } from './auth-limit.guard';
 import { AuthService } from './auth.service';
+import { EmailAddressService } from './email-address.service';
 import { PasswordResetService } from './password-reset.service';
 import {
   AcceptInviteDto,
   AuthResponseDto,
+  ConfirmedEmailDto,
+  EmailPreviewDto,
+  EmailTokenDto,
   ForgotPasswordDto,
   InvitePreviewDto,
   InviteTokenDto,
@@ -27,6 +31,7 @@ export class AuthController {
   constructor(
     private readonly auth: AuthService,
     private readonly resets: PasswordResetService,
+    private readonly addresses: EmailAddressService,
   ) {}
 
   @Public()
@@ -34,8 +39,10 @@ export class AuthController {
   @HttpCode(201)
   @ApiOperation({ summary: 'Create account and new organization' })
   @ApiOkResponse({ type: AuthResponseDto })
-  signup(@Body() dto: SignupDto, @Ip() ip: string): Promise<AuthResponseDto> {
-    return this.auth.signup(dto, ip);
+  async signup(@Body() dto: SignupDto, @Ip() ip: string): Promise<AuthResponseDto> {
+    const session = await this.auth.signup(dto, ip);
+    this.addresses.sendFirst(session.user);
+    return session;
   }
 
   @Public()
@@ -73,8 +80,28 @@ export class AuthController {
   @Post('accept-invite')
   @HttpCode(200)
   @ApiOkResponse({ type: AuthResponseDto })
-  acceptInvite(@Body() dto: AcceptInviteDto, @Ip() ip: string): Promise<AuthResponseDto> {
-    return this.auth.acceptInvite(dto, ip);
+  async acceptInvite(@Body() dto: AcceptInviteDto, @Ip() ip: string): Promise<AuthResponseDto> {
+    const session = await this.auth.acceptInvite(dto, ip);
+    this.addresses.sendFirst(session.user);
+    return session;
+  }
+
+  /** What the link in an email is about. Mail filters open links too, so opening it changes nothing. */
+  @Public()
+  @Post('confirm-email/preview')
+  @HttpCode(200)
+  @ApiOkResponse({ type: EmailPreviewDto })
+  previewEmail(@Body() dto: EmailTokenDto): Promise<EmailPreviewDto> {
+    return this.addresses.preview(dto.token);
+  }
+
+  /** The button on that page, which may be open on a device where nobody is signed in. */
+  @Public()
+  @Post('confirm-email')
+  @HttpCode(200)
+  @ApiOkResponse({ type: ConfirmedEmailDto })
+  confirmEmail(@Body() dto: EmailTokenDto): Promise<ConfirmedEmailDto> {
+    return this.addresses.confirm(dto.token);
   }
 
   /** Same answer whether or not the email has an account. */

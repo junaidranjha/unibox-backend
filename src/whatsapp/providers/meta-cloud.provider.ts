@@ -7,6 +7,8 @@ import type {
   DownloadedMedia,
   DownloadMediaRequest,
   MetaPhone,
+  MetaTemplate,
+  NewMetaTemplate,
   PhoneAppSync,
   SendingHealth,
   SendMediaRequest,
@@ -33,6 +35,8 @@ import {
 const LOOKUP_TIMEOUT_MS = 20_000;
 /** Accounts have far fewer numbers than this. It only stops an endless list. */
 const MAX_PAGES = 20;
+/** An account has 6,000 templates at most. */
+const MAX_TEMPLATE_PAGES = 70;
 const NO_ANSWER = 'Meta did not answer. Try again in a minute.';
 
 interface PhonePage {
@@ -45,9 +49,22 @@ interface PhonePage {
   paging?: { next?: string; cursors?: { after?: string } };
 }
 
+interface TemplatePage {
+  data?: Array<{
+    id: string;
+    name: string;
+    status: string;
+    category?: string;
+    correct_category?: string;
+    rejected_reason?: string;
+  }>;
+  paging?: PhonePage['paging'];
+}
+
 /** Meta answered, and said no. When it gave no answer, a ServiceUnavailableException is thrown instead. */
 export class MetaRefusedError extends Error {
   readonly code: number | undefined;
+  readonly subcode: number | undefined;
 
   constructor(
     what: string,
@@ -58,6 +75,7 @@ export class MetaRefusedError extends Error {
     super(`${what} refused by Meta: ${refusal.log}`);
     this.name = 'MetaRefusedError';
     this.code = refusal.code;
+    this.subcode = typeof error?.error_subcode === 'number' ? error.error_subcode : undefined;
   }
 }
 
@@ -239,6 +257,71 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       body: { messaging_product: 'whatsapp', sync_type: what },
     });
     return request_id ?? null;
+  }
+
+  /** Send a message to be approved. Meta answers at once with its id, and decides later. */
+  async createTemplate(
+    wabaId: string,
+    accessToken: string,
+    { name, language, category, text, examples, asksForNumber }: NewMetaTemplate,
+  ): Promise<{ id?: string; status?: string; category?: string }> {
+    if (this.stubMode) return { id: `stub-${randomUUID()}`, status: 'PENDING', category };
+    const { id, ...rest } = await this.graph<{ id?: string | number; status?: string; category?: string }>(
+      'POST', `${wabaId}/message_templates`, {
+        accessToken,
+        body: {
+          name,
+          language,
+          category,
+          parameter_format: 'POSITIONAL',
+          components: [
+            { type: 'BODY', text, ...(examples.length > 0 && { example: { body_text: [examples] } }) },
+            ...(asksForNumber ? [{ type: 'BUTTONS', buttons: [{ type: 'REQUEST_CONTACT_INFO' }] }] : []),
+          ],
+        },
+      },
+    );
+    return { ...rest, id: id === undefined ? undefined : String(id) };
+  }
+
+  /** Every template of a business account, also those made elsewhere. Null in stub mode. */
+  async templatesOf(
+    wabaId: string,
+    accessToken: string,
+  ): Promise<{ templates: MetaTemplate[]; isComplete: boolean } | null> {
+    if (this.stubMode) return null;
+    const templates: MetaTemplate[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < MAX_TEMPLATE_PAGES; page++) {
+      const { data, paging } = await this.graph<TemplatePage>('GET', `${wabaId}/message_templates`, {
+        accessToken,
+        query: {
+          fields: 'id,name,status,category,correct_category,rejected_reason',
+          limit: '100',
+          ...(after && { after }),
+        },
+      });
+      if (!Array.isArray(data)) throw new ServiceUnavailableException(NO_ANSWER);
+      for (const t of data) {
+        templates.push({
+          id: String(t.id),
+          name: t.name,
+          status: t.status,
+          category: t.category,
+          correctCategory: t.correct_category,
+          rejectedReason: t.rejected_reason,
+        });
+      }
+      after = paging?.next && paging.cursors?.after;
+      if (!after) return { templates, isComplete: true };
+    }
+    return { templates, isComplete: false };
+  }
+
+  /** With the id only this one is deleted, not the same name in other languages. */
+  async deleteTemplate(wabaId: string, accessToken: string, id: string, name: string): Promise<void> {
+    if (this.stubMode) return;
+    await this.graph('DELETE', `${wabaId}/message_templates`, { accessToken, query: { hsm_id: id, name } });
   }
 
   private async graph<T>(

@@ -1,5 +1,6 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
+import { ApprovedMessagesModule } from 'src/approved-messages/approved-messages.module';
 import { AssignmentsModule } from 'src/assignments/assignments.module';
 import { ConversationsModule } from 'src/conversations/conversations.module';
 import { MediaModule } from 'src/media/media.module';
@@ -27,6 +28,7 @@ import { UnofficialWebhookController } from './unofficial-webhook.controller';
     AssignmentsModule,
     RealtimeModule,
     WhatsAppNumbersModule,
+    ApprovedMessagesModule,
   ],
   controllers: [WebhooksController, UnofficialWebhookController],
   providers: [WebhookInboxService, WebhookProcessor, HistoryProcessor, AccountProcessor, MediaProcessor],
