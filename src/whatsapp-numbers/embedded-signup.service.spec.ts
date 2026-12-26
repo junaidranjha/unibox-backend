@@ -1,4 +1,6 @@
+import { BadRequestException } from '@nestjs/common';
 import type { Env } from 'src/config/env.schema';
+import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { EmbeddedSignupService } from './embedded-signup.service';
 
 const config: Partial<Env> = {
@@ -9,17 +11,16 @@ const config: Partial<Env> = {
 };
 
 describe('EmbeddedSignupService', () => {
-  afterEach(() => jest.restoreAllMocks());
-
   const setup = () => {
     const steps: string[] = [];
-    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
-      steps.push(String(url).includes('subscribed_apps') ? 'subscribe' : 'token');
-      return new Response(JSON.stringify({ access_token: 'their-token' }));
-    });
     const step = <T>(name: string, value: T) => jest.fn().mockImplementation(async () => (steps.push(name), value));
     const numbers = { assertNotConnected: step('is it new', undefined), create: step('save', { id: 'n1' }) };
-    const whatsapp = { findMetaPhone: step('check', { id: '5', displayPhone: '+1 5', verifiedName: 'Shop' }) };
+    const whatsapp = {
+      exchangeMetaCode: step('token', 'their-token'),
+      findMetaPhone: step('check', { id: '5', displayPhone: '+1 5', verifiedName: 'Shop' }),
+      worksNextToPhoneApp: step('is it on a phone', false),
+      subscribeToMeta: step('subscribe', undefined),
+    };
     const service = new EmbeddedSignupService(
       { get: (key: keyof Env) => config[key] } as never,
       numbers as never,
@@ -32,7 +33,7 @@ describe('EmbeddedSignupService', () => {
   it('receives messages only after the number is proven and free', async () => {
     const { steps, whatsapp, connect } = setup();
     await connect();
-    expect(steps).toEqual(['token', 'check', 'is it new', 'subscribe', 'save']);
+    expect(steps).toEqual(['token', 'check', 'is it on a phone', 'is it new', 'subscribe', 'save']);
     expect(whatsapp.findMetaPhone).toHaveBeenCalledWith('77', '5', 'their-token');
   });
 
@@ -47,6 +48,19 @@ describe('EmbeddedSignupService', () => {
     const { steps, numbers, connect } = setup();
     numbers.assertNotConnected.mockRejectedValue(new Error('already connected'));
     await expect(connect()).rejects.toThrow('already connected');
+    expect(steps).toEqual(['token', 'check', 'is it on a phone']);
+  });
+
+  it('refuses a number that is in the WhatsApp Business app, which has its own setting', async () => {
+    const { steps, whatsapp, connect } = setup();
+    whatsapp.worksNextToPhoneApp.mockResolvedValue(true);
+    await expect(connect()).rejects.toThrow(/WhatsApp Business app/);
     expect(steps).toEqual(['token', 'check']);
+  });
+
+  it('answers with a sentence when Meta refuses to say', async () => {
+    const { whatsapp, connect } = setup();
+    whatsapp.worksNextToPhoneApp.mockRejectedValue(new MetaRefusedError('GET <id>', 400, { code: 100, error_subcode: 33 }));
+    await expect(connect()).rejects.toThrow(BadRequestException);
   });
 });

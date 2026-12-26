@@ -1,5 +1,9 @@
+import type { PhoneAppEventKind } from '@prisma/client';
+
 export const QUEUE_NAMES = {
   WEBHOOK: 'whatsapp-webhook',
+  HISTORY: 'whatsapp-history',
+  ACCOUNT: 'whatsapp-account',
   OUTBOUND: 'whatsapp-outbound',
   MEDIA: 'whatsapp-media',
   MAIL: 'mail',
@@ -14,7 +18,7 @@ export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
  */
 export type WebhookSource = 'META' | 'THREESIXTYDIALOG' | 'UNOFFICIAL' | 'UNVERIFIED';
 
-/** One provider event, as saved in WebhookEvent. */
+/** One provider event, as saved in WebhookEvent or PhoneAppEvent. */
 export type WebhookEventData =
   | {
       kind?: 'meta';
@@ -33,11 +37,17 @@ export type WebhookEventData =
       receivedAt: string;
     };
 
+/** A saved event. With a `kind` it is in PhoneAppEvent, without one in WebhookEvent. */
+export interface SavedEvent {
+  eventId: string;
+  kind?: PhoneAppEventKind;
+}
+
 /**
  * Points at a saved event. `again` is true when it was queued before, so part of it may be done.
  * Jobs queued before events were saved hold the event itself.
  */
-export type WebhookJobData = { eventId: string; again: boolean } | WebhookEventData;
+export type WebhookJobData = (SavedEvent & { again: boolean }) | WebhookEventData;
 
 /** Fetch the file of a message a customer sent. */
 export interface MediaJobData {

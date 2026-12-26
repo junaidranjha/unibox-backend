@@ -24,6 +24,7 @@ describe('ConversationsService', () => {
     assignment: { userId: 'u1', user: { name: 'A' } },
     lastMessage: null,
     labels: [],
+    whatsappNumber: { onPhoneApp: false, phoneImport: null },
     notes: [],
   };
 
@@ -48,6 +49,7 @@ describe('ConversationsService', () => {
         deleteMany: jest.fn(),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
+      deletedMessageId: { findFirst: jest.fn().mockResolvedValue(null) },
       noteMention: { updateMany: jest.fn() },
       numberAssignment: { findFirst: jest.fn().mockResolvedValue(null) },
     };

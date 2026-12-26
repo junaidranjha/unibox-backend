@@ -5,6 +5,7 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { EmbeddedSignupService } from './embedded-signup.service';
+import { PhoneAppService } from './phone-app.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
@@ -14,6 +15,7 @@ import {
   ConnectionStatusDto,
   CreateWhatsAppNumberDto,
   EmbeddedSignupDto,
+  PhoneAppConnectDto,
   ThreeSixtyConnectDto,
   ThreeSixtyOnboardingUrlDto,
   UnofficialConnectDto,
@@ -32,6 +34,7 @@ export class WhatsAppNumbersController {
     private readonly threeSixty: ThreeSixtyDialogOnboardingService,
     private readonly unofficial: UnofficialOnboardingService,
     private readonly historySync: UnofficialHistorySyncService,
+    private readonly phoneApp: PhoneAppService,
   ) {}
 
   @Get()
@@ -64,8 +67,9 @@ export class WhatsAppNumbersController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<void> {
-    // Unlink the customer's device first; once the row is gone we no longer know its session.
+    // Unlink at the provider first; once the row is gone we no longer have its session or token.
     await this.unofficial.logoutBeforeDelete(user.organizationId, id);
+    await this.phoneApp.stopBeforeDelete(user.organizationId, id);
     await this.numbers.remove(user.organizationId, id);
   }
 
@@ -81,6 +85,16 @@ export class WhatsAppNumbersController {
       wabaId: dto.wabaId,
       phoneNumberId: dto.phoneNumberId,
     });
+  }
+
+  /** Connect a number that stays in the WhatsApp Business app on a phone, or connect it again. */
+  @Post('phone-app/connect')
+  @Roles(Role.OWNER, Role.ADMIN)
+  connectPhoneApp(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: PhoneAppConnectDto,
+  ): Promise<WhatsAppNumberDto> {
+    return this.phoneApp.connect({ organizationId: user.organizationId, ...dto });
   }
 
   @Get('360dialog/onboarding-url')
@@ -133,14 +147,19 @@ export class WhatsAppNumbersController {
 
   /**
    * Link a dropped or unfinished number again and keep its chats. Poll `GET :id/connection` after
-   * this for the QR code; it may also reconnect without one.
+   * this for the QR code; it may also reconnect without one. For a number used next to the phone app,
+   * `signup_required` means that the customer has to go through Meta's signup again.
    */
   @Post(':id/reconnect')
   @Roles(Role.OWNER, Role.ADMIN)
-  unofficialReconnect(
+  async reconnect(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<ConnectionStatusDto> {
+    if ((await this.numbers.getEntity(user.organizationId, id)).onPhoneApp) {
+      const connected = await this.phoneApp.reconnect(user.organizationId, id);
+      return { status: connected ? 'ready' : 'signup_required', connected };
+    }
     return this.unofficial.reconnect(user.organizationId, id);
   }
 
@@ -155,13 +174,16 @@ export class WhatsAppNumbersController {
     return this.unofficial.requestPairingCode(user.organizationId, id, dto.phoneNumber);
   }
 
-  /** Log the gateway session out and mark the number not connected (reconnect to restore). */
+  /** Unlink the number and mark it not connected. Its chats stay, and so does WhatsApp on the phone. */
   @Post(':id/disconnect')
   @Roles(Role.OWNER, Role.ADMIN)
-  unofficialDisconnect(
+  async disconnect(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<WhatsAppNumberDto> {
+    if ((await this.numbers.getEntity(user.organizationId, id)).onPhoneApp) {
+      return this.phoneApp.disconnect(user.organizationId, id);
+    }
     return this.unofficial.disconnect(user.organizationId, id);
   }
 

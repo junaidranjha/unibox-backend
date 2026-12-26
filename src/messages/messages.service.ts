@@ -11,7 +11,7 @@ import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
-import { OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
+import { ANSWER_ON_PHONE, isTooLate, OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
 import { ConversationsService, type ConversationRow } from 'src/conversations/conversations.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -127,6 +127,7 @@ export class MessagesService {
     if (!number.isConnected) {
       throw new BadRequestException(`${number.displayName} is not connected, so nothing was sent.`);
     }
+    if (!this.conversations.toDto(conv).canReply) throw new BadRequestException(ANSWER_ON_PHONE);
     return { conv, number };
   }
 
@@ -148,11 +149,15 @@ export class MessagesService {
       result = await this.conversations.markMessageSent(message.id, waMessageId);
     } catch (err) {
       this.logger.warn(`Message ${message.id} not sent: ${(err as Error).message}`);
+      const tooLate = err instanceof WhatsAppSendError && isTooLate(err.code, number.onPhoneApp);
+      if (tooLate) await this.conversations.closeReplyWindow(message);
       result = await this.conversations.markMessageFailed(
         message.id,
-        err instanceof WhatsAppSendError
-          ? err
-          : { reason: OUTCOME_UNKNOWN, canRetry: false },
+        tooLate
+          ? { reason: ANSWER_ON_PHONE, canRetry: false }
+          : err instanceof WhatsAppSendError
+            ? err
+            : { reason: OUTCOME_UNKNOWN, canRetry: false },
       );
     }
     const dto = this.dto(result);

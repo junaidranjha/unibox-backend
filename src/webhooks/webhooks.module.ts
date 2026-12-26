@@ -7,6 +7,8 @@ import { RealtimeModule } from 'src/realtime/realtime.module';
 import { WhatsAppNumbersModule } from 'src/whatsapp-numbers/whatsapp-numbers.module';
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { WebhooksController } from './webhooks.controller';
+import { AccountProcessor } from './account.processor';
+import { HistoryProcessor } from './history.processor';
 import { MediaProcessor } from './media.processor';
 import { WebhookInboxService } from './webhook-inbox.service';
 import { WebhookProcessor } from './webhooks.processor';
@@ -14,7 +16,12 @@ import { UnofficialWebhookController } from './unofficial-webhook.controller';
 
 @Module({
   imports: [
-    BullModule.registerQueue({ name: QUEUE_NAMES.WEBHOOK }, { name: QUEUE_NAMES.MEDIA }),
+    BullModule.registerQueue(
+      { name: QUEUE_NAMES.WEBHOOK },
+      { name: QUEUE_NAMES.HISTORY },
+      { name: QUEUE_NAMES.ACCOUNT },
+      { name: QUEUE_NAMES.MEDIA },
+    ),
     MediaModule,
     ConversationsModule,
     AssignmentsModule,
@@ -22,6 +29,6 @@ import { UnofficialWebhookController } from './unofficial-webhook.controller';
     WhatsAppNumbersModule,
   ],
   controllers: [WebhooksController, UnofficialWebhookController],
-  providers: [WebhookInboxService, WebhookProcessor, MediaProcessor],
+  providers: [WebhookInboxService, WebhookProcessor, HistoryProcessor, AccountProcessor, MediaProcessor],
 })
 export class WebhooksModule {}

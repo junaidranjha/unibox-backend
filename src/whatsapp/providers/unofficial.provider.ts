@@ -103,7 +103,7 @@ export class UnofficialProvider implements IWhatsAppProvider {
     if (!this.enabled) throw notSent('QR-linked numbers are turned off on this server');
 
     if (this.stubMode) {
-      this.logger.debug(`[STUB] ${action} to ${req.to} via session ${req.phoneNumberId}`);
+      this.logger.debug(`[STUB] ${action} via session ${req.phoneNumberId}`);
       return { waMessageId: `wamid.unofficial.stub.${randomUUID()}` };
     }
     if (!this.gatewayUrl) throw notSent('UNOFFICIAL_GATEWAY_URL is not configured');

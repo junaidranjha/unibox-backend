@@ -1,0 +1,126 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+/**
+ * A small copy of the parts of Meta's Graph API that connecting a number uses, for tests. It answers in the
+ * shapes of Meta's documentation and refuses what Meta refuses. Everything in it is made up.
+ */
+
+export interface FakePhone {
+  id: string;
+  display_phone_number: string;
+  verified_name: string;
+  is_on_biz_app: boolean;
+  platform_type: string;
+  last_onboarded_time?: string;
+}
+
+export class FakeMeta {
+  /** Every request, without the version, such as "POST /77/subscribed_apps". */
+  calls: string[] = [];
+  /** What was asked for with smb_app_data. */
+  syncs: string[] = [];
+  readonly accounts = new Map<string, { phones: FakePhone[]; subscribed: boolean }>();
+  /** The account each code or token belongs to. A code works once. */
+  readonly codes = new Map<string, string>();
+  readonly tokens = new Map<string, string>();
+  /** Requests whose path contains this get this status instead. */
+  broken: { path: string; status: number; code?: number } | null = null;
+  /** Answers to requests whose path contains this break off halfway, after status 200. */
+  cutOff: string | null = null;
+  /** Called after a message is accepted. */
+  onSend?: (phoneNumberId: string, message: Record<string, unknown>, id: string) => void;
+  private server?: Server;
+  private serial = 0;
+
+  async start(port = 0): Promise<string> {
+    this.server = createServer((req, res) => void this.answer(req, res));
+    await new Promise<void>((done) => this.server!.listen(port, '127.0.0.1', done));
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/v27.0`;
+  }
+
+  async stop(): Promise<void> {
+    await new Promise((done) => this.server?.close(done) ?? done(undefined));
+  }
+
+  /** What the popup does: the customer links a phone, and the page gets a code. */
+  onboard(wabaId: string, phone: Partial<FakePhone> & { id: string; display_phone_number: string }): string {
+    const account = this.accounts.get(wabaId) ?? { phones: [], subscribed: false };
+    this.accounts.set(wabaId, account);
+    account.phones = account.phones.filter((p) => p.id !== phone.id);
+    account.phones.push({
+      verified_name: 'Example Shop',
+      is_on_biz_app: true,
+      platform_type: 'CLOUD_API',
+      last_onboarded_time: new Date().toISOString().replace(/\.\d+Z$/, '+0000'),
+      ...phone,
+    });
+    const code = `code-${++this.serial}`;
+    this.codes.set(code, wabaId);
+    return code;
+  }
+
+  /** The customer presses "Disconnect Account" in the app: the saved access stops working. */
+  endAccess(wabaId: string): void {
+    for (const [token, account] of this.tokens) if (account === wabaId) this.tokens.delete(token);
+    this.accounts.get(wabaId)!.subscribed = false;
+  }
+
+  private async answer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://meta.test');
+    const path = url.pathname.replace(/^\/v[\d.]+/, '');
+    this.calls.push(`${req.method} ${path}`);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const send = (status: number, body: object): void => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    const refuse = (status: number, code: number, error_subcode?: number): void =>
+      send(status, { error: { message: 'Refused', type: 'OAuthException', code, error_subcode } });
+
+    if (this.broken && path.includes(this.broken.path)) return refuse(this.broken.status, this.broken.code ?? 1);
+
+    if (this.cutOff && path.includes(this.cutOff)) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 500 });
+      res.write('{"is_on_biz_app":tr', () => res.destroy());
+      return;
+    }
+
+    if (path === '/oauth/access_token') {
+      const code = url.searchParams.get('code') ?? '';
+      const account = this.codes.get(code);
+      if (!account || !url.searchParams.get('client_secret')) return refuse(400, 100, 36009);
+      this.codes.delete(code);
+      const token = `token-${++this.serial}`;
+      this.tokens.set(token, account);
+      return send(200, { access_token: token, token_type: 'bearer' });
+    }
+
+    const wabaId = this.tokens.get((req.headers.authorization ?? '').replace('Bearer ', ''));
+    if (!wabaId) return refuse(401, 190);
+    const account = this.accounts.get(wabaId)!;
+    const [, id, what] = path.split('/');
+    if (what === 'phone_numbers' || what === 'subscribed_apps') {
+      if (id !== wabaId) return refuse(400, 100, 33);
+      if (what === 'phone_numbers') return send(200, { data: account.phones, paging: { cursors: {} } });
+      account.subscribed = req.method === 'POST';
+      return send(200, { success: true });
+    }
+    const phone = account.phones.find((p) => p.id === id);
+    if (!phone) return refuse(400, 100, 33);
+    if (!what) return send(200, { id, is_on_biz_app: phone.is_on_biz_app, platform_type: phone.platform_type });
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
+    if (what === 'smb_app_data') {
+      this.syncs.push(`${id} ${String(body.sync_type)}`);
+      return send(200, { messaging_product: 'whatsapp', request_id: `request-${++this.serial}` });
+    }
+    if (what === 'messages') {
+      const messageId = `wamid.fake.${++this.serial}`;
+      send(200, { messaging_product: 'whatsapp', messages: [{ id: messageId }] });
+      this.onSend?.(id, body, messageId);
+      return;
+    }
+    refuse(400, 100);
+  }
+}

@@ -89,6 +89,14 @@ const envFields = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // Connect a number that stays in the WhatsApp Business app on a phone (Meta calls it Coexistence).
+  // Also goes through Embedded Signup, but has its own switch. Off until Meta has approved the app.
+  // Numbers already connected keep working when it is switched off again.
+  COEXISTENCE_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // ---------- 360dialog (BSP alternative to direct Meta onboarding) ----------
   THREESIXTY_API_BASE: z.string().url().default('https://waba-v2.360dialog.io'),
   THREESIXTY_HUB_BASE: z.string().url().default('https://hub.360dialog.com'),

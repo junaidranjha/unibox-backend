@@ -35,7 +35,7 @@ describe('MetaCloudProvider stub rule', () => {
 
     await expect(prod.sendText(req)).resolves.toEqual({ waMessageId: 'wamid.1' });
     expect(fetchSpy.mock.calls[0][1]!.headers).toMatchObject({ Authorization: 'Bearer number-token' });
-    await expect(prod.sendText(req)).rejects.toThrow(/Meta send failed \(401\)/);
+    await expect(prod.sendText(req)).rejects.toThrow(/Meta send failed: status 401/);
   });
 });
 

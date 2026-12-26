@@ -11,6 +11,7 @@ import type {
   DownloadedMedia,
   DownloadMediaRequest,
   MetaPhone,
+  PhoneAppSync,
   SendMediaRequest,
   SendTextRequest,
   SendTextResponse,
@@ -71,6 +72,32 @@ export class WhatsAppService {
   /** Prove with an access token that its owner may use this Meta number. See MetaCloudProvider.findPhone. */
   findMetaPhone(wabaId: string, phoneNumberId: string, accessToken: string): Promise<MetaPhone | null> {
     return this.meta.findPhone(wabaId, phoneNumberId, accessToken);
+  }
+
+  // Meta's account calls. See MetaCloudProvider for what each one does.
+
+  exchangeMetaCode(code: string): Promise<string> {
+    return this.meta.exchangeCode(code);
+  }
+
+  metaPhonesOf(wabaId: string, accessToken: string): Promise<MetaPhone[]> {
+    return this.meta.phonesOf(wabaId, accessToken);
+  }
+
+  subscribeToMeta(wabaId: string, accessToken: string): Promise<void> {
+    return this.meta.subscribe(wabaId, accessToken);
+  }
+
+  unsubscribeFromMeta(wabaId: string, accessToken: string): Promise<void> {
+    return this.meta.unsubscribe(wabaId, accessToken);
+  }
+
+  worksNextToPhoneApp(phoneNumberId: string, accessToken: string): Promise<boolean> {
+    return this.meta.worksNextToPhoneApp(phoneNumberId, accessToken);
+  }
+
+  requestPhoneAppSync(phoneNumberId: string, accessToken: string, what: PhoneAppSync): Promise<string | null> {
+    return this.meta.requestPhoneAppSync(phoneNumberId, accessToken, what);
   }
 
   /**

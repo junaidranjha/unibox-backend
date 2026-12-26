@@ -1,12 +1,13 @@
-import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
-import { Logger } from '@nestjs/common';
+import { InjectQueue, Processor } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
-import type { Job, Queue } from 'bullmq';
+import type { Queue } from 'bullmq';
 import {
+  MessageDirection,
   MessageStatus,
   MessageType,
   Prisma,
   WhatsAppProvider,
+  type Message,
   type WhatsAppNumber,
 } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
@@ -22,11 +23,15 @@ import {
   type MediaJobData,
   type WebhookEventData,
   type WebhookJobData,
-  type WebhookSource,
 } from 'src/queues/queue.constants';
+import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
-import { explainCloudError } from 'src/whatsapp/send-error';
-import type { MetaInboundMessage, MetaWebhookPayload } from 'src/whatsapp/whatsapp.types';
+import { isDeleted } from 'src/conversations/message-label';
+import { explainCloudError, isTooLate } from 'src/whatsapp/send-error';
+import type { MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
+import { cloudChanges, digitsOf, extractContent, listOf } from './cloud-events';
+import { forgetSetAside, setAside } from './messages-without-number';
+import { SavedEventWorker, type Attempt, type Rest } from './saved-event.worker';
 import { WebhookInboxService } from './webhook-inbox.service';
 
 /** A message from a provider, before we store it. */
@@ -44,12 +49,12 @@ interface IncomingContent {
   remoteFile?: Omit<MediaJobData, 'messageId'>;
 }
 
-@Processor(QUEUE_NAMES.WEBHOOK)
-export class WebhookProcessor extends WorkerHost {
-  private readonly logger = new Logger(WebhookProcessor.name);
+const wasDeleted = (message: Message): boolean => isDeleted(message.type, message.metadata);
 
+@Processor(QUEUE_NAMES.WEBHOOK)
+export class WebhookProcessor extends SavedEventWorker {
   constructor(
-    private readonly prisma: PrismaService,
+    protected readonly prisma: PrismaService,
     private readonly conversations: ConversationsService,
     private readonly assignments: AssignmentsService,
     private readonly realtime: RealtimeGateway,
@@ -58,104 +63,147 @@ export class WebhookProcessor extends WorkerHost {
     private readonly storage: MediaStorageService,
     private readonly credentials: CredentialsService,
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
-    private readonly inbox: WebhookInboxService,
+    private readonly phoneApp: PhoneAppService,
+    protected readonly inbox: WebhookInboxService,
   ) {
     super();
   }
 
-  async process(job: Job<WebhookJobData>): Promise<void> {
-    if (!('eventId' in job.data)) return this.handle(job.data, job.attemptsMade > 0);
-
-    const { eventId, again } = job.data;
-    const event = await this.inbox.load(eventId);
-    if (!event) return;
-    try {
-      await this.handle(event.data, again || job.attemptsMade > 0);
-    } catch (err) {
-      if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
-        // If this fails too, the event is still due, so the next sweep queues it.
-        await this.inbox.failed(eventId, event.failures).catch(() => undefined);
-      }
-      throw err;
-    }
-    await this.inbox.done(eventId);
-  }
-
-  /** An earlier attempt may have stored a message and then failed, so a retry finishes its work. */
-  private async handle(event: WebhookEventData, isRetry: boolean): Promise<void> {
+  protected async handle(event: WebhookEventData, attempt: Attempt): Promise<Rest | void> {
     if (event.kind === 'unofficial') {
-      await this.processUnofficial(event, isRetry);
+      await this.processUnofficial(event, attempt.isRetry);
       return;
     }
 
-    const payload = event.payload as MetaWebhookPayload;
-    if (payload.object !== 'whatsapp_business_account') {
-      this.logger.warn(`Unknown webhook object: ${(payload as { object?: string }).object}`);
+    const changes = cloudChanges(event.payload);
+    if (!changes) {
+      this.logger.warn(`Unknown webhook object: ${(event.payload as { object?: string } | null)?.object}`);
       return;
     }
+    const { numbers, unknown } = await this.numbersOf(changes, event.source);
+    const receivedAt = new Date(Date.parse(event.receivedAt) || Date.now());
+    for (const { value } of changes) {
+      const number = numbers.get(value.metadata?.phone_number_id ?? '');
+      if (number) await this.handleCloud(number, value, attempt.isRetry, receivedAt);
+    }
+    return { unknownNumbers: unknown };
+  }
 
-    for (const entry of payload.entry ?? []) {
-      for (const change of entry.changes ?? []) {
-        const { value } = change;
-        const phoneNumberId = value.metadata?.phone_number_id;
-        if (!phoneNumberId) continue;
-
-        const number = await this.findNumber(phoneNumberId, cloudProviders(event.source));
-        if (!number) continue;
-
-        for (const msg of value.messages ?? []) {
-          await this.ingestInbound(number, isRetry, {
-            waId: msg.from,
-            profileName: value.contacts?.find((c) => c.wa_id === msg.from)?.profile.name,
-            waMessageId: msg.id,
-            ...extractContent(msg),
-            timestamp: sentAt(Number(msg.timestamp)),
-            metadata: msg as unknown as Prisma.InputJsonValue,
-          });
-        }
-        for (const status of value.statuses ?? []) {
-          const mapped = statusMap[status.status];
-          if (!mapped) continue;
-          const updated = await this.conversations.updateMessageStatus(
-            number.id,
-            status.id,
-            mapped,
-            mapped === MessageStatus.FAILED
-              ? explainCloudError(status.errors?.[0]?.code)
-              : undefined,
-          );
-          if (mapped === MessageStatus.FAILED) {
-            const [error] = status.errors ?? [];
-            this.logger.warn(`Delivery failed on number ${number.id}: ${error?.code} ${error?.title}`);
-          }
-          if (updated) {
-            this.realtime.emitMessageUpdated(number.organizationId, number.id, {
-              conversationId: updated.conversationId,
-              message: this.conversations.messageToDto(updated),
-            });
-          }
-        }
+  private async handleCloud(
+    number: WhatsAppNumber,
+    value: MetaWebhookValue,
+    isRetry: boolean,
+    receivedAt: Date,
+  ): Promise<void> {
+    const keepForLater = async (field: 'messages' | 'message_echoes', msg: MetaMessage): Promise<void> => {
+      if (await setAside(this.prisma, number, value, field, msg, receivedAt)) {
+        this.logger.warn(`Set aside a message on number ${number.id}: Meta sent no phone number for the customer`);
       }
+    };
+    // Without an id a message could not be stored once, and a status could match any message.
+    const withId = <T extends { id: string }>(list: T[] | undefined): T[] => listOf(list).filter((m) => m?.id);
+    for (const msg of withId(value.messages)) {
+      // A notice, not a message. Chats are found by phone number, so there is nothing to change here.
+      if (msg.type === 'system' && msg.system?.type === 'user_changed_user_id') continue;
+      if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
+      const change = await this.changeEarlier(number, msg, isRetry, false);
+      if (change === 'done') continue;
+      if (change === 'no number' || !msg.from) {
+        await keepForLater('messages', msg);
+        continue;
+      }
+      const profileName = value.contacts?.find((c) => c?.wa_id === msg.from)?.profile?.name;
+      await this.ingestInbound(number, isRetry, { waId: msg.from, profileName, ...cloudContent(msg) });
+    }
+    // Only for numbers that people also use in the WhatsApp Business app on their phone.
+    for (const msg of number.onPhoneApp ? withId(value.message_echoes) : []) {
+      if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
+      const change = await this.changeEarlier(number, msg, isRetry, true);
+      if (change === 'done') continue;
+      const waId = digitsOf(msg.to);
+      if (change === 'no number' || !waId) {
+        await keepForLater('message_echoes', msg);
+      } else if (waId !== digitsOf(number.displayPhone)) {
+        await this.ingestSentElsewhere(number, isRetry, { waId, ...cloudContent(msg) });
+      }
+    }
+    // Found by message id, so it does not matter whether Meta sends the customer's number.
+    for (const status of withId(value.statuses)) {
+      const mapped = statusMap[status.status];
+      if (!mapped) continue;
+      const code = status.errors?.[0]?.code;
+      const updated = await this.conversations.updateMessageStatus(
+        number.id,
+        status.id,
+        mapped,
+        mapped === MessageStatus.FAILED ? explainCloudError(code, number.onPhoneApp) : undefined,
+      );
+      if (updated && isTooLate(code, number.onPhoneApp)) {
+        await this.conversations.closeReplyWindow(updated);
+        await this.conversations.publish(updated.conversationId);
+      }
+      if (mapped === MessageStatus.FAILED) {
+        const [error] = status.errors ?? [];
+        this.logger.warn(`Delivery failed on number ${number.id}: code ${error?.code}`);
+      }
+      if (updated) this.announceChange(number, updated);
     }
   }
 
-  /** Find the number an event is for, ignoring numbers the event's source has no authority over. */
-  private async findNumber(
-    phoneNumberId: string,
-    providers: WhatsAppProvider[],
-  ): Promise<WhatsAppNumber | null> {
-    const number = await this.prisma.whatsAppNumber.findUnique({ where: { phoneNumberId } });
-    if (!number) {
-      this.logger.warn(`Webhook for unknown phoneNumberId=${phoneNumberId}`);
-      return null;
+  /**
+   * WhatsApp reports an edited or deleted message as a new one that points at the original, which is
+   * found by its id. Returns null for any other message, and 'no number' for an edit of a message we do
+   * not have, from a customer without a phone number. The change can arrive before its original. An edit then takes the place
+   * of the original, which is later skipped as a duplicate. Of a deleted message only the id is kept,
+   * and its content is removed as soon as it is stored (see ConversationsService.applyDeletions).
+   */
+  private async changeEarlier(
+    number: WhatsAppNumber,
+    msg: MetaMessage,
+    isRetry: boolean,
+    isSent: boolean,
+  ): Promise<'done' | 'no number' | null> {
+    if (msg.type !== 'edit' && msg.type !== 'revoke') return null;
+    const originalId = (msg.edit ?? msg.revoke)?.original_message_id;
+    const waId = digitsOf(isSent ? msg.to : msg.from);
+    if (!originalId) return 'done';
+
+    if (msg.type === 'revoke') {
+      let deleted = await this.conversations.deleteMessage(number.id, originalId);
+      if (deleted === 'unknown') {
+        await this.conversations.rememberDeleted(number.id, originalId);
+        await forgetSetAside(this.prisma, number.id, originalId);
+        deleted = await this.conversations.deleteMessage(number.id, originalId); // it may have come meanwhile
+      }
+      if (!deleted || deleted === 'unknown') return 'done';
+      if (deleted.mediaUrl) await this.storage.remove(deleted.mediaUrl);
+      this.announceChange(number, deleted.message);
+      await this.conversations.publish(deleted.message.conversationId);
+      return 'done';
     }
-    if (!providers.includes(number.provider)) {
-      this.logger.warn(
-        `Dropped webhook for ${number.provider} number ${number.id}: source may only act for ${providers.join(', ')}`,
-      );
-      return null;
+
+    const content = msg.edit?.message;
+    if (!content) return 'done';
+    const edit = { text: extractContent(content).text, editedAt: new Date(Number(msg.timestamp) * 1000) };
+    let edited = await this.conversations.editMessage(number.id, originalId, edit);
+    if (edited === 'unknown' && !waId) return 'no number';
+    if (edited === 'unknown') {
+      const original = cloudContent({ ...content, from: msg.from, id: originalId, timestamp: msg.timestamp });
+      if (isSent) await this.ingestSentElsewhere(number, isRetry, { waId, ...original });
+      else await this.ingestInbound(number, isRetry, { waId, ...original });
+      edited = await this.conversations.editMessage(number.id, originalId, edit);
     }
-    return number;
+    if (!edited || edited === 'unknown') return 'done';
+    this.announceChange(number, edited);
+    await this.conversations.publish(edited.conversationId);
+    return 'done';
+  }
+
+  private announceChange(number: WhatsAppNumber, message: Message): void {
+    this.realtime.emitMessageUpdated(number.organizationId, number.id, {
+      conversationId: message.conversationId,
+      message: this.conversations.messageToDto(message),
+    });
   }
 
   /**
@@ -176,13 +224,14 @@ export class WebhookProcessor extends WorkerHost {
       waId,
       profileName,
     });
-    const { message, created: messageCreated } = await this.conversations.recordInboundMessage({
+    const { message: stored, created: messageCreated } = await this.conversations.recordInboundMessage({
       conversationId: conversation.id,
       organizationId,
       mediaUrl: await this.saveFile(conversation.id, content.waMessageId, file),
       ...content,
     });
-    if (remoteFile && !message.mediaUrl) await this.fetchLater(message.id, remoteFile);
+    const message = await this.withoutDeleted(number, stored);
+    if (remoteFile && !message.mediaUrl && !wasDeleted(message)) await this.fetchLater(message.id, remoteFile);
     if (!messageCreated && !isRetry) return; // the provider sent the event twice
 
     // A retry can find the conversation already created by a failed attempt, so also treat a
@@ -190,13 +239,29 @@ export class WebhookProcessor extends WorkerHost {
     const isNew =
       created ||
       (await this.prisma.message.count({ where: { conversationId: conversation.id }, take: 2 })) === 1;
-    if (isNew) await this.autoAssign(number, conversation.id);
+    if (isNew || (await this.isFirstHere(number, conversation.id))) {
+      await this.autoAssign(number, conversation.id);
+    }
 
     await this.conversations.publish(conversation.id, isNew ? 'created' : 'updated');
     this.realtime.emitMessageCreated(organizationId, whatsappNumberId, {
       conversationId: conversation.id,
       message: this.conversations.messageToDto(message),
     });
+  }
+
+  /**
+   * A number used next to the phone app starts with all its older chats, so hardly any chat is ever new.
+   * There, a customer's first message since the number was added counts as the start. Not one that was
+   * only copied from the phone.
+   */
+  private async isFirstHere(number: WhatsAppNumber, conversationId: string): Promise<boolean> {
+    if (!number.onPhoneApp) return false;
+    const received = await this.prisma.message.count({
+      where: { conversationId, direction: MessageDirection.INBOUND, importedAt: null, createdAt: { gte: number.createdAt } },
+      take: 2,
+    });
+    return received === 1;
   }
 
   /** Store a message this number sent from the phone or another linked device. */
@@ -216,6 +281,7 @@ export class WebhookProcessor extends WorkerHost {
       conversationId: conversation.id,
       organizationId,
       ...content,
+      mayBeOurs: number.provider !== WhatsAppProvider.META,
     });
     if (!result && isRetry) {
       const stored = await this.prisma.message.findFirst({
@@ -224,10 +290,11 @@ export class WebhookProcessor extends WorkerHost {
       if (stored && !stored.sentByUserId) result = { message: stored, created: true };
     }
     if (!result) return;
+    result.message = await this.withoutDeleted(number, result.message);
     if (result.created) {
       const mediaUrl = await this.saveFile(conversation.id, content.waMessageId, file);
       if (mediaUrl) await this.conversations.attachMedia(result.message.id, mediaUrl);
-      else if (remoteFile) await this.fetchLater(result.message.id, remoteFile);
+      else if (remoteFile && !wasDeleted(result.message)) await this.fetchLater(result.message.id, remoteFile);
       result.message.mediaUrl = mediaUrl ?? null;
     }
     await this.conversations.publish(conversation.id, created ? 'created' : 'updated');
@@ -237,6 +304,13 @@ export class WebhookProcessor extends WorkerHost {
     };
     if (result.created) this.realtime.emitMessageCreated(organizationId, whatsappNumberId, payload);
     else this.realtime.emitMessageUpdated(organizationId, whatsappNumberId, payload);
+  }
+
+  /** The message as it is now, if its writer deleted it before it came. Only Meta reports deletions. */
+  private async withoutDeleted(number: WhatsAppNumber, message: Message): Promise<Message> {
+    if (number.provider === WhatsAppProvider.UNOFFICIAL || !message.waMessageId) return message;
+    await this.conversations.applyDeletions(number.id, [message.waMessageId]);
+    return this.prisma.message.findUniqueOrThrow({ where: { id: message.id } });
   }
 
   /** A file problem must not lose the message, so it is logged and the message goes on without. */
@@ -292,8 +366,12 @@ export class WebhookProcessor extends WorkerHost {
       return;
     }
 
-    const number = await this.findNumber(sessionId, [WhatsAppProvider.UNOFFICIAL]);
-    if (!number) return;
+    const number = await this.prisma.whatsAppNumber.findUnique({ where: { phoneNumberId: sessionId } });
+    if (!number) {
+      this.logger.warn(`Webhook for unknown phoneNumberId=${sessionId}`);
+      return;
+    }
+    if (!this.mayActFor(number, [WhatsAppProvider.UNOFFICIAL])) return;
 
     const data = extractUnofficialData(payload);
     if (!data) {
@@ -321,12 +399,7 @@ export class WebhookProcessor extends WorkerHost {
         mapped,
         mapped === MessageStatus.FAILED ? { reason: NOT_DELIVERED, canRetry: false } : undefined,
       );
-      if (updated) {
-        this.realtime.emitMessageUpdated(number.organizationId, number.id, {
-          conversationId: updated.conversationId,
-          message: this.conversations.messageToDto(updated),
-        });
-      }
+      if (updated) this.announceChange(number, updated);
       return;
     }
 
@@ -421,14 +494,14 @@ export class WebhookProcessor extends WorkerHost {
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
-        this.logger.warn(`LID resolve ${lid} failed: ${res.status}`);
+        this.logger.warn(`A hidden phone number was not found: status ${res.status}`);
         return undefined;
       }
       const data = (await res.json()) as { phone?: string | null };
       const phone = data.phone ? data.phone.replace(/\D/g, '') : '';
       return phone || undefined;
     } catch (err) {
-      this.logger.warn(`LID resolve ${lid} errored: ${(err as Error).message}`);
+      this.logger.warn(`A hidden phone number was not found: ${(err as Error).name}`);
       return undefined;
     }
   }
@@ -448,17 +521,13 @@ function sentAt(unixSeconds: number | undefined): Date {
   return new Date(now - sent < 60_000 ? now : sent);
 }
 
-/** Providers a request authenticated on the shared Meta / 360dialog route may act for. */
-function cloudProviders(source: WebhookSource | undefined): WhatsAppProvider[] {
-  switch (source) {
-    case 'META':
-      return [WhatsAppProvider.META];
-    case 'THREESIXTYDIALOG':
-      return [WhatsAppProvider.THREESIXTYDIALOG];
-    default:
-      return [WhatsAppProvider.META, WhatsAppProvider.THREESIXTYDIALOG];
-  }
-}
+/** A message in Meta's format, as we store it. */
+const cloudContent = (msg: MetaMessage): IncomingContent => ({
+  waMessageId: msg.id,
+  ...extractContent(msg),
+  timestamp: sentAt(Number(msg.timestamp)),
+  metadata: msg as unknown as Prisma.InputJsonValue,
+});
 
 interface UnofficialMessageData {
   id?: string;
@@ -587,31 +656,3 @@ const statusMap: Record<string, MessageStatus> = {
   read: MessageStatus.READ,
   failed: MessageStatus.FAILED,
 };
-
-function extractContent(
-  msg: MetaInboundMessage,
-): Pick<IncomingContent, 'type' | 'text' | 'fileName' | 'remoteFile'> {
-  const from = (media: { id: string } | undefined): Pick<IncomingContent, 'remoteFile'> =>
-    media?.id ? { remoteFile: { mediaId: media.id } } : {};
-  switch (msg.type) {
-    case 'text':
-      return { type: MessageType.TEXT, text: msg.text?.body };
-    case 'image':
-      return { type: MessageType.IMAGE, text: msg.image?.caption, ...from(msg.image) };
-    case 'video':
-      return { type: MessageType.VIDEO, text: msg.video?.caption, ...from(msg.video) };
-    case 'audio':
-      return { type: MessageType.AUDIO, ...from(msg.audio) };
-    case 'document':
-      return {
-        type: MessageType.DOCUMENT,
-        text: msg.document?.caption,
-        fileName: cleanFileName(msg.document?.filename),
-        ...from(msg.document),
-      };
-    case 'location':
-      return { type: MessageType.LOCATION, text: msg.location?.name ?? msg.location?.address };
-    default:
-      return { type: MessageType.SYSTEM };
-  }
-}

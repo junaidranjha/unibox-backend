@@ -2,25 +2,17 @@ import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
-  Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from 'src/config/env.schema';
+import { MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
 
-interface TokenExchangeResponse {
-  access_token: string;
-  token_type: string;
-  expires_in?: number;
-}
-
 @Injectable()
 export class EmbeddedSignupService {
-  private readonly logger = new Logger(EmbeddedSignupService.name);
-
   constructor(
     private readonly config: ConfigService<Env, true>,
     private readonly numbers: WhatsAppNumbersService,
@@ -47,6 +39,7 @@ export class EmbeddedSignupService {
     const phone = await this.whatsapp.findMetaPhone(params.wabaId, params.phoneNumberId, accessToken);
     // Only without META_APP_SECRET, and assertEnabled refuses that.
     if (!phone) throw new InternalServerErrorException('The phone number was not checked with Meta');
+    await this.assertNotOnPhoneApp(phone.id, accessToken);
     await this.numbers.assertNotConnected(phone.id);
     await this.subscribeWaba(params.wabaId, accessToken);
 
@@ -73,34 +66,35 @@ export class EmbeddedSignupService {
   }
 
   private async exchangeCode(code: string): Promise<string> {
-    const graphUrl = this.config.get('META_GRAPH_API_URL', { infer: true });
-    const appId = this.config.get('META_APP_ID', { infer: true });
-    const appSecret = this.config.get('META_APP_SECRET', { infer: true });
-
-    const url = new URL(`${graphUrl}/oauth/access_token`);
-    url.searchParams.set('client_id', appId);
-    url.searchParams.set('client_secret', appSecret);
-    url.searchParams.set('code', code);
-
-    const res = await fetch(url.toString());
-    if (!res.ok) {
-      const body = await res.text();
-      this.logger.error(`Token exchange failed: ${res.status} ${body}`);
+    try {
+      return await this.whatsapp.exchangeMetaCode(code);
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) throw err;
       throw new BadRequestException('Could not complete sign-in with Meta');
     }
-    const data = (await res.json()) as TokenExchangeResponse;
-    return data.access_token;
+  }
+
+  /** Such a number has its own way in, with its own setting: see PhoneAppService. */
+  private async assertNotOnPhoneApp(phoneNumberId: string, accessToken: string): Promise<void> {
+    let isOnPhone: boolean;
+    try {
+      isOnPhone = await this.whatsapp.worksNextToPhoneApp(phoneNumberId, accessToken);
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) throw err;
+      throw new BadRequestException('Meta did not confirm that this number is yours. Nothing was connected.');
+    }
+    if (isOnPhone) {
+      throw new BadRequestException(
+        'This number is used in the WhatsApp Business app on a phone, so it cannot be connected this way. Nothing was connected.',
+      );
+    }
   }
 
   private async subscribeWaba(wabaId: string, accessToken: string): Promise<void> {
-    const graphUrl = this.config.get('META_GRAPH_API_URL', { infer: true });
-    const res = await fetch(`${graphUrl}/${wabaId}/subscribed_apps`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      this.logger.error(`WABA subscribe failed: ${res.status} ${body}`);
+    try {
+      await this.whatsapp.subscribeToMeta(wabaId, accessToken);
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) throw err;
       throw new BadRequestException('Could not subscribe to WhatsApp webhooks');
     }
   }

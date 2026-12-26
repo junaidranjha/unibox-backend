@@ -72,6 +72,36 @@ enum NumberColor {
   SLATE
 }
 
+/// Why a number used next to the WhatsApp Business app is no longer linked.
+enum UnlinkReason {
+  HERE // someone pressed Disconnect in ingeniousTrio
+  PHONE_APP // disconnected in the WhatsApp Business app
+  PHONE_UNUSED // the phone was not used for about 14 days
+  LINK_UNUSED // the link itself was not used for about 30 days
+  NUMBER_CHANGED // the phone app moved to another number
+  PERSONAL_APP // the number moved to the personal WhatsApp app
+  REREGISTERED // the app was set up again, for example on a new phone
+  META // removed by Meta, or no reason given
+}
+
+/// One thing we ask Meta to copy from the phone: the saved names, or the older chats.
+enum ImportState {
+  WAITING // not asked yet
+  REQUESTED // asked, nothing arrived yet
+  RUNNING
+  DONE
+  DECLINED // the customer chose not to share older chats
+  STALLED // Meta stopped sending before the end
+  FAILED // Meta refused, or its 24 hours are over
+}
+
+/// Events about numbers used next to the WhatsApp Business app that must not hold up live messages.
+enum PhoneAppEventKind {
+  HISTORY // older messages
+  CONTACTS // the phone's contact list
+  ACCOUNT // the link changed, so Meta has to be asked
+}
+
 model Organization {
   id        String   @id @default(cuid())
   name      String
@@ -90,6 +120,9 @@ model Organization {
   notes                   ConversationNote[]
   labels                  Label[]
   savedReplies            SavedReply[]
+  phoneImports            PhoneImport[]
+  heldPhoneNames          HeldPhoneName[]
+  messagesWithoutNumber   MessageWithoutNumber[]
 }
 
 model User {
@@ -172,14 +205,83 @@ model WhatsAppNumber {
   // The link to WhatsApp itself. False while a QR number is not linked yet, or its session dropped.
   // Sending needs both isActive and isConnected.
   isConnected    Boolean          @default(true)
+  // META only: also used in the WhatsApp Business app on a phone (Meta calls this Coexistence). Such a
+  // number must never be registered or deregistered through the API, because that would break the app.
+  onPhoneApp     Boolean          @default(false)
+  // onPhoneApp only: when the link last changed. Events from before it are out of date.
+  linkChangedAt  DateTime?
+  unlinkReason   UnlinkReason?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
-  organization  Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization  Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   assignments   NumberAssignment[]
   conversations Conversation[]
+  phoneImport   PhoneImport?
+  heldNames     HeldPhoneName[]
+  deletedIds    DeletedMessageId[]
+  withoutNumber MessageWithoutNumber[]
 
   @@index([organizationId])
+  @@index([wabaId])
+}
+
+/// What Meta copies from the phone after a number is connected next to the WhatsApp Business app. Each
+/// part can be asked for once per connection, within 24 hours of `startedAt`.
+model PhoneImport {
+  whatsappNumberId  String      @id
+  organizationId    String
+  startedAt         DateTime
+  contactsState     ImportState @default(WAITING)
+  contactsRequestId String? // Meta's support asks for it
+  historyState      ImportState @default(WAITING)
+  historyRequestId  String?
+  attempts          Int         @default(0)
+  nextTryAt         DateTime? // when to ask again; null when there is nothing left to ask
+  progress          Int         @default(0) // 0 to 100, as reported by Meta
+  messages          Int         @default(0) // older messages stored
+  skippedMessages   Int         @default(0) // in chats without a phone number, so we cannot show them
+  pieces            Json        @default("{}") // skipped messages of each piece, so a repeat counts once
+  holdUntil         DateTime? // until when HeldPhoneName takes names; null when it is closed
+  lastEventAt       DateTime?
+  finishedAt        DateTime?
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([nextTryAt])
+}
+
+/// Names from a phone's contact list, kept for a short time only: they can arrive before the older
+/// chats they belong to. Names of people with a chat live in Conversation.phoneBookName; all others are
+/// deleted when the import ends, and at most 48 hours after connecting. Ignore rows past `expiresAt`.
+model HeldPhoneName {
+  whatsappNumberId String
+  waId             String
+  organizationId   String
+  name             String? // null: removed from the phone, so an older event cannot bring it back
+  changedAt        DateTime // when it changed on the phone
+  expiresAt        DateTime // set once. May become earlier, never later
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([whatsappNumberId, waId])
+  @@index([organizationId])
+  @@index([expiresAt])
+}
+
+/// A message its writer deleted before we had it. Only the id, so that its text is not shown when it comes.
+model DeletedMessageId {
+  whatsappNumberId String
+  waMessageId      String
+  expiresAt        DateTime
+
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([whatsappNumberId, waMessageId])
+  @@index([expiresAt])
 }
 
 model NumberAssignment {
@@ -230,6 +332,13 @@ model Conversation {
   waitingSince       DateTime?
   // Customer messages up to here count as dealt with (resolved, or old imported history).
   handledUntil       DateTime?
+  // The customer's name in the phone's contact list, and when it changed there. A removed name leaves the
+  // time behind, so an older event cannot bring it back.
+  phoneBookName      String?
+  phoneBookNameAt    DateTime?
+  // The customer's newest message that arrived live, not with an import. WhatsApp allows replies for 24
+  // hours after it. Only read for numbers with onPhoneApp.
+  customerWroteAt    DateTime?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
@@ -288,6 +397,8 @@ model Message {
   clientId       String? // chosen by the sender's app, so a repeated request cannot send twice
   sentByUserId   String? // null for inbound
   metadata       Json?
+  editedAt       DateTime? // when its writer last changed the text in WhatsApp
+  importedAt     DateTime? // when it was copied from the phone; null once its live event was handled
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -392,4 +503,38 @@ model WebhookEvent {
 
   @@index([nextTryAt])
   @@index([receivedAt])
+}
+
+/// A live message whose customer Meta names only by a business-scoped user id, without a phone number. It
+/// cannot be shown yet, so it is kept apart, for as long as a WebhookEvent. Edits of it too.
+model MessageWithoutNumber {
+  id               String   @id @default(cuid())
+  organizationId   String
+  whatsappNumberId String
+  waMessageId      String
+  aboutId          String // the message itself, or for an edit the message it changes
+  data             Json // MetaWebhookValue with only this message
+  receivedAt       DateTime
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@unique([whatsappNumberId, waMessageId])
+  @@index([organizationId])
+  @@index([receivedAt])
+}
+
+/// Like WebhookEvent, for the events in PhoneAppEventKind. A table of its own, because backends from before
+/// it would take such rows for live events, and throw them away.
+model PhoneAppEvent {
+  id         String            @id @default(cuid())
+  kind       PhoneAppEventKind
+  data       Json
+  failures   Int               @default(0)
+  receivedAt DateTime          @default(now())
+  nextTryAt  DateTime
+  expiresAt  DateTime // deleted then, handled or not
+
+  @@index([nextTryAt])
+  @@index([expiresAt])
 }

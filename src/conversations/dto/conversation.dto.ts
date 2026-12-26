@@ -20,8 +20,10 @@ import { APP_NAME } from 'src/common/brand';
 export class ConversationContactDto {
   @ApiProperty() id!: string;
   @ApiProperty() waId!: string;
-  @ApiPropertyOptional() name?: string | null;
-  @ApiPropertyOptional() profileName?: string | null;
+  @ApiPropertyOptional({ description: 'Set by the team' }) name?: string | null;
+  @ApiPropertyOptional({ description: 'Saved in the contact list of the phone behind this number' })
+  phoneBookName?: string | null;
+  @ApiPropertyOptional({ description: 'Chosen by the customer in WhatsApp' }) profileName?: string | null;
 }
 
 export class ConversationAssignmentDto {
@@ -77,6 +79,13 @@ export class ConversationDto {
   @ApiProperty() unreadCount!: number;
   @ApiPropertyOptional({ description: 'Since when the customer has been waiting for a reply' })
   waitingSince?: Date | null;
+  @ApiProperty({
+    description:
+      'False when WhatsApp would refuse a reply from here, because the customer has not written to this connected number in the last 24 hours. Only for numbers that are also used in the WhatsApp Business app; notes always work',
+  })
+  canReply!: boolean;
+  @ApiPropertyOptional({ description: 'When canReply ends, unless the customer writes again' })
+  canReplyUntil?: Date | null;
   @ApiProperty({ type: [LabelDto] }) labels!: LabelDto[];
   @ApiProperty({ type: ConversationContactDto }) contact!: ConversationContactDto;
   @ApiPropertyOptional({ type: ConversationAssignmentDto })
@@ -138,6 +147,7 @@ export class MessageDto {
   @ApiPropertyOptional() sentByUserId?: string | null;
   @ApiPropertyOptional({ description: `Null when it was sent outside ${APP_NAME}, e.g. from the phone` })
   senderName?: string | null;
+  @ApiPropertyOptional({ description: 'When the text was last changed in WhatsApp' }) editedAt?: Date | null;
   @ApiProperty() createdAt!: Date;
 }
 

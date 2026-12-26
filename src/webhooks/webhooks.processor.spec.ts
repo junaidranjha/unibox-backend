@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { MessageStatus, WhatsAppProvider } from '@prisma/client';
 import type { Job } from 'bullmq';
 import type { WebhookEventData, WebhookJobData, WebhookSource } from 'src/queues/queue.constants';
@@ -6,7 +7,10 @@ import { WebhookProcessor } from './webhooks.processor';
 function setup(provider: WhatsAppProvider, isActive = true) {
   const number = { id: 'n1', organizationId: 'org1', provider, isActive, phoneNumberId: 'p1' };
   const prisma = {
-    whatsAppNumber: { findUnique: jest.fn().mockResolvedValue(number) },
+    whatsAppNumber: {
+      findUnique: jest.fn().mockResolvedValue(number),
+      findMany: jest.fn().mockResolvedValue([number]),
+    },
     message: {
       count: jest.fn().mockResolvedValue(2),
       findFirst: jest.fn().mockResolvedValue(null),
@@ -38,6 +42,7 @@ function setup(provider: WhatsAppProvider, isActive = true) {
   const mediaQueue = { add: jest.fn() };
   const inbox = { load: jest.fn(), done: jest.fn(), failed: jest.fn().mockResolvedValue(undefined) };
   const config = { get: jest.fn().mockReturnValue('') };
+  const phoneApp = { handleAccountEvent: jest.fn(), isUnwanted: jest.fn().mockReturnValue(false) };
   const credentials = { decrypt: jest.fn((token: string) => token) };
   const processor = new WebhookProcessor(
     prisma as never,
@@ -49,11 +54,12 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     storage as never,
     credentials as never,
     mediaQueue as never,
+    phoneApp as never,
     inbox as never,
   );
   const run = (data: object, attemptsMade = 0) =>
     processor.process({ data, attemptsMade, opts: { attempts: 5 } } as Job<WebhookJobData>);
-  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, inbox, run };
+  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, phoneApp, inbox, run };
 }
 
 const cloudJob = (source?: WebhookSource, value: object = {}) =>
@@ -100,7 +106,7 @@ describe('WebhookProcessor', () => {
         expect(conversations.recordInboundMessage).toHaveBeenCalled(),
       );
       await run(job);
-      expect(inbox.done).toHaveBeenCalledWith('e1');
+      expect(inbox.done).toHaveBeenCalledWith({ eventId: 'e1' });
     });
 
     it('does nothing for an event that was already handled', async () => {
@@ -117,7 +123,7 @@ describe('WebhookProcessor', () => {
       await expect(run(job, 3)).rejects.toThrow('database is down');
       expect(inbox.failed).not.toHaveBeenCalled();
       await expect(run(job, 4)).rejects.toThrow('database is down');
-      expect(inbox.failed).toHaveBeenCalledWith('e1', 2);
+      expect(inbox.failed).toHaveBeenCalledWith({ eventId: 'e1' }, 2);
       expect(inbox.done).not.toHaveBeenCalled();
     });
 
@@ -138,8 +144,11 @@ describe('WebhookProcessor', () => {
     credentials.decrypt.mockImplementation(() => {
       throw new Error('wrong key');
     });
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
     await run(gatewayJob('message.received', { ...inbound, from: '555@lid' }));
     expect(credentials.decrypt).toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([['A hidden phone number was not found: Error']]);
+    warn.mockRestore();
     expect(conversations.upsertFromInbound).toHaveBeenCalledWith(expect.objectContaining({ waId: '555' }));
   });
 

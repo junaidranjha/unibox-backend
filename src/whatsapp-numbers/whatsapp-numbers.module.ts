@@ -3,6 +3,8 @@ import { ConversationsModule } from 'src/conversations/conversations.module';
 import { MediaModule } from 'src/media/media.module';
 import { RealtimeModule } from 'src/realtime/realtime.module';
 import { EmbeddedSignupService } from './embedded-signup.service';
+import { PhoneAppService } from './phone-app.service';
+import { PhoneImportService } from './phone-import.service';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 import { UnofficialOnboardingService } from './unofficial-onboarding.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
@@ -14,11 +16,13 @@ import { WhatsAppNumbersService } from './whatsapp-numbers.service';
   providers: [
     WhatsAppNumbersService,
     EmbeddedSignupService,
+    PhoneAppService,
+    PhoneImportService,
     ThreeSixtyDialogOnboardingService,
     UnofficialOnboardingService,
     UnofficialHistorySyncService,
   ],
   controllers: [WhatsAppNumbersController],
-  exports: [WhatsAppNumbersService, UnofficialOnboardingService],
+  exports: [WhatsAppNumbersService, UnofficialOnboardingService, PhoneAppService, PhoneImportService],
 })
 export class WhatsAppNumbersModule {}

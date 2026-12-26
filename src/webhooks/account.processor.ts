@@ -1,0 +1,36 @@
+import { Processor } from '@nestjs/bullmq';
+import { WhatsAppProvider } from '@prisma/client';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { QUEUE_NAMES, type WebhookEventData } from 'src/queues/queue.constants';
+import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
+import { cloudChanges, cloudProviders } from './cloud-events';
+import { SavedEventWorker, type Rest } from './saved-event.worker';
+import { WebhookInboxService } from './webhook-inbox.service';
+
+/** Long enough for Meta to have finished what its event announced. */
+const ASK_AGAIN_MS = 10 * 60_000;
+
+/**
+ * Events that say the link to a phone app changed. Meta has to be asked about each, which can take 20
+ * seconds, so they never share a queue with messages.
+ */
+@Processor(QUEUE_NAMES.ACCOUNT)
+export class AccountProcessor extends SavedEventWorker {
+  constructor(
+    protected readonly prisma: PrismaService,
+    private readonly phoneApp: PhoneAppService,
+    protected readonly inbox: WebhookInboxService,
+  ) {
+    super();
+  }
+
+  protected async handle(event: WebhookEventData): Promise<Rest | void> {
+    if (event.kind === 'unofficial' || !cloudProviders(event.source).includes(WhatsAppProvider.META)) return;
+    let isSettled = true;
+    for (const { field, value, entryId, time } of cloudChanges(event.payload) ?? []) {
+      if (field !== 'account_update') continue;
+      isSettled = (await this.phoneApp.handleAccountEvent(entryId, time, value)) && isSettled;
+    }
+    return isSettled ? {} : { onceMoreInMs: ASK_AGAIN_MS };
+  }
+}

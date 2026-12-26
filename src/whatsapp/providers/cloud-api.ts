@@ -5,7 +5,7 @@ import type {
   SendTextRequest,
   SendTextResponse,
 } from '../whatsapp.types';
-import { failedRequest, refusedSend, WhatsAppSendError } from '../send-error';
+import { describeRefusal, failedRequest, refusedSend, WhatsAppSendError } from '../send-error';
 
 /** Calls that Meta and 360dialog share: 360dialog passes Meta's own Cloud API through. */
 
@@ -70,7 +70,7 @@ async function upload(endpoint: CloudEndpoint, req: SendMediaRequest): Promise<s
     throw failed((err as Error).message);
   }
   const body = await res.text();
-  if (!res.ok) throw failed(`${res.status} ${body.slice(0, 300)}`);
+  if (!res.ok) throw failed(describeRefusal(res.status, body).log);
   try {
     const { id } = JSON.parse(body) as { id?: string };
     if (id) return id;

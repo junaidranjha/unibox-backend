@@ -1,19 +1,31 @@
 // Shape of relevant Meta WhatsApp Cloud API payloads.
 // Narrow to what ingeniousTrio consumes; extend as more types are supported.
 
+export interface MetaWebhookValue {
+  messaging_product?: 'whatsapp';
+  metadata?: { display_phone_number: string; phone_number_id: string }; // absent in account events
+  /** Meta leaves out `wa_id` where it leaves out the phone number of a message. */
+  contacts?: Array<{ wa_id?: string; user_id?: string; profile?: { name?: string; username?: string } }>;
+  messages?: MetaMessage[];
+  statuses?: MetaMessageStatus[];
+  // The rest is only for numbers that are also used in the WhatsApp Business app.
+  message_echoes?: MetaMessage[]; // sent from the phone or a device linked to it
+  history?: MetaHistoryChunk[];
+  state_sync?: MetaContactChange[];
+  // Account events
+  event?: string;
+  waba_info?: { waba_id?: string; partner_app_id?: string };
+  disconnection_info?: { reason?: string; initiated_by?: string };
+}
+
 export interface MetaWebhookChange {
-  value: {
-    messaging_product: 'whatsapp';
-    metadata: { display_phone_number: string; phone_number_id: string };
-    contacts?: Array<{ wa_id: string; profile: { name: string } }>;
-    messages?: MetaInboundMessage[];
-    statuses?: MetaMessageStatus[];
-  };
+  value: MetaWebhookValue;
   field: string;
 }
 
 export interface MetaWebhookEntry {
-  id: string;
+  id: string; // the WhatsApp Business account, or our own business in some account events
+  time?: number; // unix seconds
   changes: MetaWebhookChange[];
 }
 
@@ -22,11 +34,43 @@ export interface MetaWebhookPayload {
   entry: MetaWebhookEntry[];
 }
 
-export interface MetaInboundMessage {
-  from: string;
+export interface MetaMessage extends MetaMessageContent {
+  /** Left out when Meta may not share the customer's phone number. `from_user_id` is always there. */
+  from?: string;
+  from_user_id?: string;
+  /** Only on messages sent from the phone, and left out in the same way. */
+  to?: string;
+  to_user_id?: string;
   id: string;
   timestamp: string;
-  type: 'text' | 'image' | 'video' | 'audio' | 'document' | 'location';
+  /** Text, image, and so on. Any other value is stored as an unsupported message. */
+  type: string;
+  errors?: Array<{ code: number }>;
+  /** A notice about the customer: `user_changed_number` or `user_changed_user_id`. */
+  system?: { type?: string };
+  revoke?: { original_message_id?: string };
+  edit?: { original_message_id?: string; message?: MetaMessageContent & { type: string } };
+  /** Imported messages only. Meta's pages disagree on upper or lower case. */
+  history_context?: { status?: string };
+}
+
+/** Older messages. Pieces arrive in any order, and one piece can hold thousands of messages. */
+export interface MetaHistoryChunk {
+  metadata?: { phase?: number; chunk_order?: number; progress?: number };
+  /** `id` is the customer's phone number, left out when Meta may not share it. */
+  threads?: Array<{ id?: string; context?: { wa_id?: string }; messages?: MetaMessage[] }>;
+  errors?: Array<{ code: number }>;
+}
+
+/** `add` is also sent when a name changes. A removed contact comes without its names. */
+export interface MetaContactChange {
+  type: string;
+  action: 'add' | 'remove';
+  contact?: { full_name?: string; first_name?: string; phone_number?: string };
+  metadata?: { timestamp?: string }; // unix seconds
+}
+
+export interface MetaMessageContent {
   text?: { body: string };
   image?: { id: string; mime_type: string; caption?: string };
   video?: { id: string; mime_type: string; caption?: string };
@@ -39,7 +83,7 @@ export interface MetaMessageStatus {
   id: string;
   status: 'sent' | 'delivered' | 'read' | 'failed';
   timestamp: string;
-  recipient_id: string;
+  recipient_id?: string; // left out when Meta may not share the phone number
   errors?: Array<{ code: number; title: string; message: string }>;
 }
 
@@ -88,4 +132,9 @@ export interface MetaPhone {
   id: string;
   displayPhone: string;
   verifiedName?: string;
+  /** When someone last connected it through Embedded Signup. */
+  lastOnboardedAt?: Date;
 }
+
+/** What Meta copies from the WhatsApp Business app, in the order it must be asked for. */
+export type PhoneAppSync = 'smb_app_state_sync' | 'history';

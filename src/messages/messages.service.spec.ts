@@ -1,7 +1,7 @@
 import { CredentialsService } from 'src/common/credentials/credentials.service';
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
-import { OUTCOME_UNKNOWN, WhatsAppSendError } from 'src/whatsapp/send-error';
+import { OUTCOME_UNKNOWN, refusedSend, WhatsAppSendError } from 'src/whatsapp/send-error';
 import { MessagesService } from './messages.service';
 
 const user = { userId: 'u1', organizationId: 'org1' } as AuthenticatedUser;
@@ -32,6 +32,7 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     claimForRetry: jest.fn().mockResolvedValue(stored),
     markMessageSent: jest.fn(async (id: string, waMessageId: string) => ({ id, status: 'SENT', waMessageId })),
     markMessageFailed: jest.fn(async (id: string, failure: object) => ({ id, status: 'FAILED', ...failure })),
+    toDto: jest.fn(() => ({ canReply: true })),
     messageToDto: jest.fn((m) => m),
     publish: jest.fn(),
   };
@@ -86,6 +87,16 @@ describe('MessagesService', () => {
       canRetry: true,
     });
     expect(conversations.markMessageSent).not.toHaveBeenCalled();
+  });
+
+  it('logs a refusal with our message id and the code, not with the customer or the text', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const { svc, whatsapp } = setup();
+    const answer = { error: { code: 131026, message: 'Not delivered to 15550002001: hi' } };
+    whatsapp.sendText.mockRejectedValue(refusedSend('Meta', 400, JSON.stringify(answer)));
+    await svc.send(user, 'c1', { text: 'hi' });
+    expect(warn.mock.calls).toEqual([['Message m1 not sent: Meta send failed: status 400, code 131026/-']]);
+    warn.mockRestore();
   });
 
   it('does not offer another try when it is unknown whether the message was sent', async () => {

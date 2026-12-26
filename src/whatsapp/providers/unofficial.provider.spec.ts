@@ -93,7 +93,7 @@ describe('UnofficialProvider', () => {
       jest
         .spyOn(globalThis, 'fetch')
         .mockResolvedValue(new Response('not registered', { status: 400 }));
-      await expect(provider().sendText(baseReq)).rejects.toThrow(/Unofficial send failed \(400\)/);
+      await expect(provider().sendText(baseReq)).rejects.toThrow(/Unofficial send failed: status 400/);
     });
 
     it('throws on a 2xx with no messageId (never marks a row sent without an id)', async () => {

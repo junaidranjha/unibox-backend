@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import type { Env } from 'src/config/env.schema';
 import { ThreeSixtyDialogOnboardingService } from './threesixty-dialog-onboarding.service';
 
@@ -87,5 +88,23 @@ describe('ThreeSixtyDialogOnboardingService', () => {
     const { connect, madeKey } = setup(undefined, [{ ...channel, meta_phone_number_id: undefined }]);
     await expect(connect()).rejects.toMatchObject({ status: 400 });
     expect(madeKey()).toBe(false);
+  });
+
+  it('never logs what 360dialog wrote', async () => {
+    const { fetchSpy, connect } = setup();
+    const lines = [
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(),
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(),
+    ];
+    const answer = fetchSpy.getMockImplementation()!;
+    for (const path of ['/token', '/channels?', '/api_keys', '/webhook']) {
+      fetchSpy.mockImplementation(async (url) =>
+        String(url).includes(path) ? new Response('no access for 15550002001', { status: 403 }) : answer(url),
+      );
+      await connect().catch(() => undefined);
+    }
+    const logged = lines.flatMap((spy) => spy.mock.calls.map(([line]) => line));
+    expect(logged).toHaveLength(4);
+    for (const line of logged) expect(line).toMatch(/ failed: status 403, code -\/-$/);
   });
 });

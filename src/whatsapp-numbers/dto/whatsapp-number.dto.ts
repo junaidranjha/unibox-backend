@@ -1,6 +1,6 @@
 import { applyDecorators } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { NumberColor, WhatsAppProvider } from '@prisma/client';
+import { ImportState, NumberColor, UnlinkReason, WhatsAppProvider } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -14,6 +14,22 @@ import {
 } from 'class-validator';
 import { Trim } from 'src/common/trim.decorator';
 
+/** For a number that is also used in the WhatsApp Business app on a phone. */
+export class PhoneAppDto {
+  @ApiProperty({ enum: UnlinkReason, nullable: true, description: 'Why it is no longer linked' })
+  unlinkReason!: UnlinkReason | null;
+  @ApiProperty({ enum: ImportState, description: 'How far copying the older chats is' })
+  historyState!: ImportState;
+  @ApiProperty({ description: 'Of the older chats, 0 to 100, as Meta reports it' }) progress!: number;
+  @ApiProperty({ description: 'Older messages stored' }) messages!: number;
+  @ApiProperty({ description: 'Older messages left out, because Meta hides the phone number' })
+  skippedMessages!: number;
+  @ApiProperty({ nullable: true, type: Date, description: 'When copying the older chats ended, in whatever way' })
+  finishedAt!: Date | null;
+  @ApiProperty({ enum: ImportState }) namesState!: ImportState;
+  @ApiProperty({ description: "Names from the phone's contact list" }) names!: number;
+}
+
 export class WhatsAppNumberDto {
   @ApiProperty() id!: string;
   @ApiProperty({ enum: WhatsAppProvider }) provider!: WhatsAppProvider;
@@ -25,6 +41,7 @@ export class WhatsAppNumberDto {
   @ApiProperty({ description: 'Switched on by an admin' }) isActive!: boolean;
   @ApiProperty({ description: 'Linked to WhatsApp. Sending needs isActive and isConnected' })
   isConnected!: boolean;
+  @ApiProperty({ type: PhoneAppDto, nullable: true }) phoneApp!: PhoneAppDto | null;
   @ApiProperty() createdAt!: Date;
   @ApiProperty({ type: [String] }) assignedUserIds!: string[];
 }
@@ -156,4 +173,22 @@ export class EmbeddedSignupDto {
   @ApiProperty({ description: 'Phone number id Meta returned in the signup message event' })
   @MetaId()
   phoneNumberId!: string;
+}
+
+/** Connect a number that stays in the WhatsApp Business app. The ids only say where to look. */
+export class PhoneAppConnectDto {
+  @ApiProperty({ description: 'Short-lived auth code from FB.login response' })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(2000)
+  code!: string;
+
+  @ApiProperty({ description: 'WhatsApp Business account id from the signup message event' })
+  @MetaId()
+  wabaId!: string;
+
+  @ApiPropertyOptional({ description: 'Phone number id, which only newer signup versions return' })
+  @IsOptional()
+  @MetaId()
+  phoneNumberId?: string;
 }

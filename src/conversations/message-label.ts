@@ -7,6 +7,20 @@ import { MessageType } from '@prisma/client';
 
 const PREVIEW_LENGTH = 160;
 
+/** WhatsApp gives some messages to the phone only, such as the first one from a new customer. */
+const ONLY_ON_PHONE = 'Open WhatsApp Business on the phone to see this message';
+const ONLY_ON_PHONE_ERROR = 131060;
+
+/** What a deleted message is stored as, so its content is really gone. */
+export const DELETED_MESSAGE = { type: 'revoked' };
+
+export const isDeleted = (type: MessageType, metadata: unknown): boolean =>
+  type === MessageType.SYSTEM && providerMessage(metadata).type === DELETED_MESSAGE.type;
+
+/** An older photo or file. Meta sends the newer ones separately (see HistoryProcessor). */
+export const isMediaPlaceholder = (metadata: unknown): boolean =>
+  providerMessage(metadata).type === 'media_placeholder';
+
 /** The provider's own message object: the payload itself, or nested in a gateway event envelope. */
 function providerMessage(metadata: unknown): Record<string, unknown> {
   const root = asRecord(metadata);
@@ -19,6 +33,9 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     ? (value as Record<string, unknown>)
     : undefined;
 }
+
+const hasError = (raw: Record<string, unknown>, code: number): boolean =>
+  Array.isArray(raw.errors) && raw.errors.some((e) => asRecord(e)?.code === code);
 
 function callLabel(call: Record<string, unknown> | undefined): string {
   const kind = call?.video === true ? 'video call' : 'voice call';
@@ -54,8 +71,10 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
       return 'This message was deleted';
     case 'masked': // withheld from linked devices, e.g. one-time passcodes
       return 'Open WhatsApp on your phone to see this message';
+    case 'media_placeholder':
+      return 'Photo or file. Open WhatsApp Business on the phone to see it';
     default:
-      return 'Unsupported message';
+      return hasError(raw, ONLY_ON_PHONE_ERROR) ? ONLY_ON_PHONE : 'Unsupported message';
   }
 }
 
@@ -63,7 +82,7 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
 export function expectsReply(type: MessageType, metadata: unknown): boolean {
   if (type !== MessageType.SYSTEM) return true;
   const label = messageLabel(type, metadata) ?? '';
-  return label.startsWith('Missed') || label === 'Sticker' || label === 'Contact card';
+  return label.startsWith('Missed') || ['Sticker', 'Contact card', ONLY_ON_PHONE].includes(label);
 }
 
 /** The text a person should see. Gateways also put contact files and thumbnails in the body. */

@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import { Public } from 'src/common/decorators/public.decorator';
 import { mailWorks } from 'src/mail/mail.service';
+import { coexistenceWorks } from 'src/whatsapp-numbers/phone-app.service';
 import type { Env } from './env.schema';
 
 export interface PublicConfigDto {
@@ -11,6 +12,10 @@ export interface PublicConfigDto {
     enabled: boolean;
     metaAppId: string;
     graphApiVersion: string;
+  };
+  /** Numbers that stay in the WhatsApp Business app on the phone. */
+  coexistence: {
+    enabled: boolean;
   };
   threeSixtyDialog: {
     enabled: boolean;
@@ -40,6 +45,7 @@ export class ConfigController {
         metaAppId: this.config.get('META_APP_ID', { infer: true }),
         graphApiVersion: version,
       },
+      coexistence: { enabled: coexistenceWorks(this.config) },
       threeSixtyDialog: {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),
       },

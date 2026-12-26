@@ -7,6 +7,7 @@ import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { closeAccount } from 'src/users/close-account';
+import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
 import type { OrganizationDto, UpdateOrganizationDto } from './dto/organization.dto';
 
@@ -20,6 +21,7 @@ export class OrganizationsService {
     private readonly unofficial: UnofficialOnboardingService,
     private readonly files: FileCleanupService,
     private readonly sessionEvents: SessionEventsService,
+    private readonly phoneApp: PhoneAppService,
   ) {}
 
   async getById(organizationId: string): Promise<OrganizationDto> {
@@ -44,14 +46,15 @@ export class OrganizationsService {
     await this.auth.confirmPassword(owner, password, ip);
     const { organizationId } = owner;
 
-    // Unlink the phones first; once the rows are gone we no longer know their sessions.
+    // Unlink the phones first; once the rows are gone we no longer know their sessions and tokens.
     const numbers = await this.prisma.whatsAppNumber.findMany({
       where: { organizationId },
       select: { id: true },
     });
-    await Promise.allSettled(
-      numbers.map((n) => this.unofficial.logoutBeforeDelete(organizationId, n.id)),
-    );
+    await Promise.all([
+      Promise.allSettled(numbers.map((n) => this.unofficial.logoutBeforeDelete(organizationId, n.id))),
+      this.phoneApp.stopAllBeforeDelete(organizationId), // only fails when our own database does
+    ]);
 
     const members = await retryDeadlock(() =>
       this.prisma.$transaction(async (tx) => {

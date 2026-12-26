@@ -10,6 +10,7 @@ import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
+import { describeRefusal } from 'src/whatsapp/send-error';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 /** A chat as returned by GET /api/sessions/{sid}/chats (ChatSummaryDto). */
@@ -248,7 +249,7 @@ export class UnofficialHistorySyncService {
       const phone = data.phone ? data.phone.replace(/\D/g, '') : '';
       return phone || undefined;
     } catch (err) {
-      this.logger.warn(`LID resolve ${lid} failed: ${(err as Error).message}`);
+      this.logger.warn(`A hidden phone number was not found: ${(err as Error).message}`);
       return undefined;
     }
   }
@@ -273,7 +274,7 @@ export class UnofficialHistorySyncService {
         if (r.id && r.media?.data) map.set(r.id, r.media);
       }
     } catch (err) {
-      this.logger.debug(`Media fetch for chat ${chatId} failed: ${(err as Error).message}`);
+      this.logger.debug(`Files of a chat not fetched: ${(err as Error).message}`);
     }
     return map;
   }
@@ -294,6 +295,7 @@ export class UnofficialHistorySyncService {
     }
   }
 
+  /** Its errors are logged, so they never hold the path or the answer: both can hold a phone number. */
   private async gatewayGet<T>(path: string, apiKey: string, timeoutMs = 120_000): Promise<T> {
     const base = this.config.get('UNOFFICIAL_GATEWAY_URL', { infer: true }).replace(/\/+$/, '');
     const url = `${base}${path}`;
@@ -303,12 +305,15 @@ export class UnofficialHistorySyncService {
         headers: { 'X-API-Key': apiKey },
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (res.ok) return (await res.json()) as T;
+      if (res.ok) {
+        // The parser's own message quotes the answer.
+        return (await res.json().catch(() => Promise.reject(new Error('Gateway answer could not be read')))) as T;
+      }
       if (res.status === 429 && attempt < 5) {
         await sleep(Math.min(1000 * 2 ** attempt, 15_000));
         continue;
       }
-      throw new Error(`Gateway GET ${path} failed: ${res.status} ${await res.text()}`);
+      throw new Error(`Gateway refused: ${describeRefusal(res.status, await res.text()).log}`);
     }
   }
 }

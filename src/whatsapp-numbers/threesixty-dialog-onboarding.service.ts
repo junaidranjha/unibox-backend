@@ -9,6 +9,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { WhatsAppProvider } from '@prisma/client';
 import { parseSecretList, type Env } from 'src/config/env.schema';
+import { describeRefusal } from 'src/whatsapp/send-error';
 import { THREESIXTY_WEBHOOK_SECRET_HEADER } from 'src/whatsapp/whatsapp.service';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import type { WhatsAppNumberDto } from './dto/whatsapp-number.dto';
@@ -141,7 +142,7 @@ export class ThreeSixtyDialogOnboardingService {
       }),
     });
     if (!res.ok) {
-      this.logger.error(`Partner token failed: ${res.status} ${await res.text()}`);
+      this.logger.error(`Partner token failed: ${describeRefusal(res.status, await res.text()).log}`);
       throw new BadRequestException('Could not authenticate with 360dialog');
     }
     const data = (await res.json()) as PartnerTokenResponse;
@@ -162,7 +163,7 @@ export class ThreeSixtyDialogOnboardingService {
       },
     );
     if (!res.ok) {
-      this.logger.error(`API key generation failed: ${res.status} ${await res.text()}`);
+      this.logger.error(`API key generation failed: ${describeRefusal(res.status, await res.text()).log}`);
       throw new BadRequestException('Could not generate 360dialog API key');
     }
     return (await res.json()) as GenerateApiKeyResponse;
@@ -175,7 +176,7 @@ export class ThreeSixtyDialogOnboardingService {
     url.searchParams.set('filters', JSON.stringify({ id: channelId }));
     const res = await fetch(url, { headers: { Authorization: `Bearer ${partnerToken}` } });
     if (!res.ok) {
-      this.logger.error(`Channel lookup failed: ${res.status} ${await res.text()}`);
+      this.logger.error(`Channel lookup failed: ${describeRefusal(res.status, await res.text()).log}`);
       throw new BadRequestException('Could not read this number from 360dialog. Try again.');
     }
     const { partner_channels } = (await res.json()) as { partner_channels?: Channel[] };
@@ -200,7 +201,7 @@ export class ThreeSixtyDialogOnboardingService {
     });
     if (!res.ok) {
       // Non-fatal: the number still connects; webhook can be set later in the hub.
-      this.logger.warn(`Webhook set failed: ${res.status} ${await res.text()}`);
+      this.logger.warn(`Webhook set failed: ${describeRefusal(res.status, await res.text()).log}`);
     }
   }
 }

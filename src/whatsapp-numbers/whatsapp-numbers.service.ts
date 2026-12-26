@@ -5,9 +5,18 @@ import {
   NotFoundException,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
-import { NumberColor, Prisma, WhatsAppProvider, type Role, type WhatsAppNumber } from '@prisma/client';
+import {
+  ImportState,
+  NumberColor,
+  Prisma,
+  WhatsAppProvider,
+  type Role,
+  type UnlinkReason,
+  type WhatsAppNumber,
+} from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
+import { emptyHold, HOLD_MS } from 'src/conversations/held-names';
 import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -27,7 +36,34 @@ export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId
   wabaId?: string | null; // optional: UNOFFICIAL numbers have no WABA
   engine?: string | null; // UNOFFICIAL gateway engine hint (BAILEYS | WWEBJS)
   isConnected?: boolean; // UNOFFICIAL numbers are not connected until the session reaches ready
+  /** Used next to the WhatsApp Business app. */
+  onPhoneApp?: boolean;
 }
+
+const NUMBER_INCLUDE = {
+  assignments: true,
+  phoneImport: true,
+  _count: { select: { conversations: { where: { phoneBookName: { not: null } } } } },
+} satisfies Prisma.WhatsAppNumberInclude;
+type NumberRow = Prisma.WhatsAppNumberGetPayload<{ include: typeof NUMBER_INCLUDE }>;
+
+/** What a fresh import of a phone's names and older chats starts with. */
+const newImport = (startedAt: Date) => ({
+  startedAt,
+  contactsState: ImportState.WAITING,
+  contactsRequestId: null,
+  historyState: ImportState.WAITING,
+  historyRequestId: null,
+  attempts: 0,
+  nextTryAt: startedAt,
+  progress: 0,
+  messages: 0,
+  skippedMessages: 0,
+  pieces: {},
+  holdUntil: new Date(startedAt.getTime() + HOLD_MS),
+  lastEventAt: null,
+  finishedAt: null,
+});
 
 @Injectable()
 export class WhatsAppNumbersService implements OnApplicationBootstrap {
@@ -73,7 +109,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   }): Promise<WhatsAppNumberDto[]> {
     const numbers = await this.prisma.whatsAppNumber.findMany({
       where: visibleNumbersWhere(viewer),
-      include: { assignments: true },
+      include: NUMBER_INCLUDE,
       orderBy: { createdAt: 'asc' },
     });
     return numbers.map((n) =>
@@ -110,6 +146,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
           color: await this.leastUsedColor(organizationId),
           ...rest,
         },
+        include: NUMBER_INCLUDE,
       })
       .catch((err: unknown) => {
         // Two people connected it at the same moment.
@@ -118,6 +155,65 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       });
     this.realtime.emitNumberUpdated(organizationId, number.id);
     return this.toDto(number, []);
+  }
+
+  /** Numbers for this phone in any workspace. Only to decide who may connect it, never to show. */
+  async findByPhone(phoneNumberId: string, displayPhone: string): Promise<WhatsAppNumber[]> {
+    const digits = displayPhone.replace(/\D/g, '');
+    const found = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "WhatsAppNumber"
+      WHERE "phoneNumberId" = ${phoneNumberId}
+        OR regexp_replace("displayPhone", '[^0-9]', '', 'g') = ${digits}`;
+    return this.prisma.whatsAppNumber.findMany({ where: { id: { in: found.map((n) => n.id) } } });
+  }
+
+  /**
+   * A number used next to the phone app goes through three steps, so that we never receive messages for
+   * a number we do not know: save it, let Meta send its events, then `finishLink`. Until then it is not
+   * connected and has no unlinkReason. This is the first step for a number that was connected before. The
+   * row stays, and so do its chats, staff and colour. Meta may have given the number new ids.
+   */
+  startLinkAgain(
+    organizationId: string,
+    id: string,
+    ids: Pick<WhatsAppNumber, 'phoneNumberId' | 'wabaId' | 'displayPhone' | 'accessToken'>,
+  ): Promise<WhatsAppNumberDto> {
+    return this.write(organizationId, id, { ...ids, unlinkReason: null });
+  }
+
+  /** Meta sends events now, so the number is connected and its import can start. */
+  finishLink(organizationId: string, id: string, since: Date): Promise<WhatsAppNumberDto> {
+    const fresh = newImport(since);
+    return this.write(organizationId, id, {
+      isConnected: true,
+      linkChangedAt: since,
+      unlinkReason: null,
+      heldNames: { deleteMany: {} },
+      phoneImport: { upsert: { create: { organizationId, ...fresh }, update: fresh } },
+    });
+  }
+
+  /** Meta did not agree. Put the number back as it was, or remove it when it was new. */
+  async cancelLink(organizationId: string, id: string, before: WhatsAppNumber | null): Promise<void> {
+    if (!before) return this.remove(organizationId, id);
+    const { phoneNumberId, wabaId, displayPhone, accessToken, unlinkReason } = before;
+    await this.prisma.whatsAppNumber.updateMany({
+      where: { id, organizationId },
+      data: { phoneNumberId, wabaId, displayPhone, accessToken, unlinkReason }, // the token is still encrypted
+    });
+    this.realtime.emitNumberUpdated(organizationId, id);
+  }
+
+  /** Record that the link between a number and its phone app ended, or works again. */
+  async setLink(
+    number: WhatsAppNumber,
+    isConnected: boolean,
+    linkChangedAt: Date,
+    unlinkReason: UnlinkReason | null = null,
+  ): Promise<WhatsAppNumberDto> {
+    // Names of people without a chat are kept only while an import runs.
+    if (!isConnected) await emptyHold(this.prisma, number.id);
+    return this.write(number.organizationId, number.id, { isConnected, linkChangedAt, unlinkReason });
   }
 
   /** One phone twice would split its chats over two numbers. */
@@ -188,8 +284,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   private async write(
     organizationId: string,
     id: string,
-    data: UpdateWhatsAppNumberDto &
-      Partial<Pick<WhatsAppNumber, 'phoneNumberId' | 'externalId' | 'isConnected'>>,
+    data: Omit<Prisma.WhatsAppNumberUncheckedUpdateInput, 'accessToken'> & { accessToken?: string },
   ): Promise<WhatsAppNumberDto> {
     const number = await this.getOrThrow(organizationId, id);
     const updated = await this.prisma.whatsAppNumber.update({
@@ -200,7 +295,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
           ? { accessToken: this.credentials.encrypt(data.accessToken) }
           : {}),
       },
-      include: { assignments: true },
+      include: NUMBER_INCLUDE,
     });
     this.realtime.emitNumberUpdated(organizationId, id);
     return this.toDto(updated, updated.assignments.map((a) => a.userId));
@@ -255,7 +350,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
 
     const number = await this.prisma.whatsAppNumber.findUniqueOrThrow({
       where: { id },
-      include: { assignments: true },
+      include: NUMBER_INCLUDE,
     });
     this.realtime.emitNumberUpdated(organizationId, id, before); // also to people who lost it
     return this.toDto(number, number.assignments.map((a) => a.userId));
@@ -282,7 +377,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
     return number;
   }
 
-  private toDto(n: WhatsAppNumber, assignedUserIds: string[]): WhatsAppNumberDto {
+  private toDto(n: NumberRow, assignedUserIds: string[]): WhatsAppNumberDto {
     return {
       id: n.id,
       provider: n.provider,
@@ -293,6 +388,18 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       color: n.color,
       isActive: n.isActive,
       isConnected: n.isConnected,
+      phoneApp: n.onPhoneApp
+        ? {
+            unlinkReason: n.unlinkReason,
+            historyState: n.phoneImport?.historyState ?? ImportState.WAITING,
+            progress: n.phoneImport?.progress ?? 0,
+            messages: n.phoneImport?.messages ?? 0,
+            skippedMessages: n.phoneImport?.skippedMessages ?? 0,
+            finishedAt: n.phoneImport?.finishedAt ?? null,
+            namesState: n.phoneImport?.contactsState ?? ImportState.WAITING,
+            names: n._count.conversations,
+          }
+        : null,
       createdAt: n.createdAt,
       assignedUserIds,
     };

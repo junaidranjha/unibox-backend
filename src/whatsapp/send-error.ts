@@ -8,6 +8,8 @@ export class WhatsAppSendError extends Error {
     message: string,
     readonly reason: string,
     readonly canRetry: boolean,
+    /** Of the Cloud API. */
+    readonly code?: number,
   ) {
     super(message);
     this.name = 'WhatsAppSendError';
@@ -19,9 +21,17 @@ export const OUTCOME_UNKNOWN =
 const REFUSED = 'WhatsApp did not accept this message.';
 const UNREACHABLE = 'WhatsApp could not be reached.';
 
+/** The Cloud API's code for a customer who has not written in the last 24 hours. */
+const REPLY_WINDOW_CLOSED = 131047;
+/** For numbers next to the WhatsApp Business app. The frontend puts "Not sent." before it. */
+export const ANSWER_ON_PHONE =
+  'WhatsApp lets you reply here only within 24 hours after the customer writes to this connected number. Answer on the phone that uses this number.';
+export const isTooLate = (code: number | undefined, onPhoneApp: boolean): boolean =>
+  onPhoneApp && code === REPLY_WINDOW_CLOSED;
+
 /** Reasons for the Cloud API error codes people actually meet. Others get a general sentence. */
 const CLOUD_REASONS: Record<number, { reason: string; canRetry: boolean }> = {
-  131047: {
+  [REPLY_WINDOW_CLOSED]: {
     reason:
       'More than 24 hours have passed since the customer last wrote. WhatsApp now only allows an approved template.',
     canRetry: false,
@@ -32,33 +42,67 @@ const CLOUD_REASONS: Record<number, { reason: string; canRetry: boolean }> = {
   131051: { reason: 'WhatsApp does not support this kind of message.', canRetry: false },
   131052: { reason: 'WhatsApp could not read this file.', canRetry: true },
   131053: { reason: 'WhatsApp could not accept this file.', canRetry: true },
+  131042: {
+    reason: 'Meta needs a payment method for this number. An admin can add one in WhatsApp Manager.',
+    canRetry: true,
+  },
   131031: { reason: 'WhatsApp has locked this business account.', canRetry: true },
   368: { reason: 'WhatsApp has temporarily restricted this number.', canRetry: true },
   190: { reason: 'The connection to this number has expired. An admin needs to renew it.', canRetry: true },
 };
-const RATE_LIMITS = new Set([4, 80007, 130429, 131048, 131056]);
+/** Meta sends some of these with status 400. */
+export const RATE_LIMITS = new Set([4, 80007, 130429, 131048, 131056]);
 const TOO_FAST = 'Too many messages were sent in a short time. Wait a minute, then try again.';
 
 /** Explain a Cloud API error, from a refused request or a later "failed" status event. */
-export function explainCloudError(code: number | undefined): { reason: string; canRetry: boolean } {
+export function explainCloudError(
+  code: number | undefined,
+  onPhoneApp = false,
+): { reason: string; canRetry: boolean } {
+  if (isTooLate(code, onPhoneApp)) return { reason: ANSWER_ON_PHONE, canRetry: false };
   if (code !== undefined && RATE_LIMITS.has(code)) return { reason: TOO_FAST, canRetry: true };
   return (code !== undefined && CLOUD_REASONS[code]) || { reason: REFUSED, canRetry: true };
 }
 
+/** What we read of an error from Meta. `fbtrace_id` lets Meta's support find the request. */
+export interface CloudError {
+  code?: unknown;
+  error_subcode?: unknown;
+  fbtrace_id?: unknown;
+}
+
+/**
+ * A refused request for the logs: the status, the provider's error codes and Meta's trace id. Never the
+ * provider's own text, which can repeat a phone number or a message.
+ */
+export function describeError(status: number, error: CloudError | null | undefined): { log: string; code?: number } {
+  const [code, subcode] = [error?.code, error?.error_subcode].map((c) => (typeof c === 'number' ? c : undefined));
+  const trace = error?.fbtrace_id;
+  // Meta's are letters, digits, - and _. All digits could be a phone number.
+  const isTrace = typeof trace === 'string' && /^(?!\d+$)[\w-]{1,64}$/.test(trace);
+  return { log: `status ${status}, code ${code ?? '-'}/${subcode ?? '-'}${isTrace ? `, trace ${trace}` : ''}`, code };
+}
+
+/** The same for an answer that was not read yet. */
+export function describeRefusal(status: number, body: string): { log: string; code?: number } {
+  let error: CloudError | undefined;
+  try {
+    error = (JSON.parse(body) as { error?: typeof error } | null)?.error;
+  } catch {
+    /* not JSON: the status has to do */
+  }
+  return describeError(status, error);
+}
+
 /** Turn a non-2xx answer to a send into an error. 5xx answers do not say whether it was sent. */
 export function refusedSend(provider: string, status: number, body: string): WhatsAppSendError {
-  const log = `${provider} send failed (${status}): ${body.slice(0, 500)}`;
+  const refusal = describeRefusal(status, body);
+  const log = `${provider} send failed: ${refusal.log}`;
   if (status >= 500 || status === 408) return new WhatsAppSendError(log, OUTCOME_UNKNOWN, false);
   if (status === 429) return new WhatsAppSendError(log, TOO_FAST, true);
-  let code: number | undefined;
-  try {
-    code = (JSON.parse(body) as { error?: { code?: number } }).error?.code;
-  } catch {
-    /* not JSON: use the general reason */
-  }
-  if (code === undefined && (status === 401 || status === 403)) code = 190;
+  const code = refusal.code ?? (status === 401 || status === 403 ? 190 : undefined);
   const { reason, canRetry } = explainCloudError(code);
-  return new WhatsAppSendError(log, reason, canRetry);
+  return new WhatsAppSendError(log, reason, canRetry, code);
 }
 
 /** Errors that happen before a request leaves this machine, so nothing was sent. */

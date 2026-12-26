@@ -20,8 +20,18 @@ import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { OUTCOME_UNKNOWN } from 'src/whatsapp/send-error';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
+import { copyHeldNames } from './held-names';
+import type { HistoricalMessage } from './imported-chats.service';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
-import { expectsReply, messageLabel, previewOf, readableText } from './message-label';
+import {
+  DELETED_MESSAGE,
+  expectsReply,
+  isDeleted,
+  isMediaPlaceholder,
+  messageLabel,
+  previewOf,
+  readableText,
+} from './message-label';
 import type {
   ConversationCountsDto,
   ConversationDto,
@@ -54,6 +64,11 @@ const HISTORY_WAITING_MS = 7 * 24 * 60 * 60_000;
 /** An event about a message sent elsewhere is matched to our own sends of the last few minutes. */
 const ECHO_WINDOW_MS = 10 * 60_000;
 
+/** How long WhatsApp allows replies after a customer wrote. */
+const REPLY_WINDOW_MS = 24 * 60 * 60_000;
+/** Longer than an import takes, and than providers keep sending an event again. */
+const KEEP_DELETED_IDS_MS = 7 * 24 * 60 * 60_000;
+
 const SENDER = { sentBy: { select: { name: true } } } satisfies Prisma.MessageInclude;
 type MessageRow = Message & { sentBy?: { name: string } | null };
 
@@ -75,6 +90,7 @@ const CONVERSATION_INCLUDE = {
     },
   },
   labels: { include: { label: true }, orderBy: { label: { name: 'asc' } } },
+  whatsappNumber: { select: { onPhoneApp: true, phoneImport: { select: { startedAt: true } } } },
   notes: {
     include: { author: { select: { name: true } } },
     orderBy: { createdAt: 'desc' },
@@ -451,7 +467,11 @@ export class ConversationsService {
       ],
       skipDuplicates: true,
     });
-    if (inserted) return { conversation: inserted, contact, created: true };
+    if (inserted) {
+      // Now that the chat exists: a name that arrives from here on is copied by PhoneImportService.
+      await copyHeldNames(this.prisma, params.whatsappNumberId, [inserted.id]);
+      return { conversation: inserted, contact, created: true };
+    }
     const conversation = await this.prisma.conversation.findUniqueOrThrow({
       where: {
         whatsappNumberId_contactId: {
@@ -466,7 +486,9 @@ export class ConversationsService {
   /**
    * Store an inbound message once. The insert decides which delivery of a repeated event wins, even
    * across workers; only that one touches the unread count, status and preview. `timestamp` is when
-   * the customer sent it, so a message that arrives late still takes its proper place.
+   * the customer sent it, so a message that arrives late still takes its proper place. A message that
+   * so far was only copied from the phone is new here (see claimImported). One that its writer deleted
+   * before it came is stored without its content, and is nothing to read or answer.
    */
   async recordInboundMessage(params: {
     conversationId: string;
@@ -480,24 +502,30 @@ export class ConversationsService {
     metadata?: Prisma.InputJsonValue;
   }): Promise<{ message: Message; created: boolean }> {
     const result = await this.prisma.$transaction(async (tx) => {
-      const [message] = await tx.message.createManyAndReturn({
+      const deleted = await tx.deletedMessageId.findFirst({
+        where: {
+          waMessageId: params.waMessageId,
+          whatsappNumber: { conversations: { some: { id: params.conversationId } } },
+        },
+      });
+      const { type, text, mediaUrl, fileName, metadata } = params;
+      const [inserted] = await tx.message.createManyAndReturn({
         data: [
           {
             organizationId: params.organizationId,
             conversationId: params.conversationId,
             direction: MessageDirection.INBOUND,
-            type: params.type,
-            text: params.text,
-            mediaUrl: params.mediaUrl,
-            fileName: params.fileName,
+            ...(deleted
+              ? { type: MessageType.SYSTEM, metadata: DELETED_MESSAGE }
+              : { type, text, mediaUrl, fileName, metadata }),
             status: MessageStatus.DELIVERED,
             waMessageId: params.waMessageId,
-            metadata: params.metadata,
             createdAt: params.timestamp,
           },
         ],
         skipDuplicates: true,
       });
+      const message = inserted ?? (await claimImported(tx, params));
       if (!message) {
         const existing = await tx.message.findUniqueOrThrow({
           where: {
@@ -509,11 +537,27 @@ export class ConversationsService {
         });
         return { message: existing, created: false };
       }
-      await reopen(tx, message);
-      await tx.conversation.update({
-        where: { id: params.conversationId },
-        data: { unreadCount: { increment: 1 }, status: ConversationStatus.OPEN },
+      if (!deleted) {
+        await reopen(tx, message);
+        await tx.conversation.update({
+          where: { id: params.conversationId },
+          data: { unreadCount: { increment: 1 }, status: ConversationStatus.OPEN },
+        });
+      }
+      await tx.conversation.updateMany({
+        where: {
+          id: params.conversationId,
+          OR: [{ customerWroteAt: null }, { customerWroteAt: { lt: message.createdAt } }],
+        },
+        data: { customerWroteAt: message.createdAt },
       });
+      if (!inserted) {
+        // The import counted everything up to a certain time as dealt with, but this is new.
+        await tx.conversation.updateMany({
+          where: { id: params.conversationId, handledUntil: { gte: message.createdAt } },
+          data: { handledUntil: new Date(message.createdAt.getTime() - 1) },
+        });
+      }
       await tx.conversation.updateMany({
         where: {
           id: params.conversationId,
@@ -608,9 +652,94 @@ export class ConversationsService {
   }
 
   /**
+   * Fill in an older photo or file that was stored as a placeholder. Returns null when there is no such
+   * placeholder.
+   */
+  async completePlaceholder(whatsappNumberId: string, file: HistoricalMessage): Promise<MessageRow | null> {
+    const { waMessageId, type, text, fileName, metadata } = file;
+    const stored = await this.prisma.message.findFirst({
+      where: { waMessageId, type: MessageType.SYSTEM, conversation: { whatsappNumberId } },
+      select: { id: true, metadata: true },
+    });
+    if (!stored || !isMediaPlaceholder(stored.metadata)) return null;
+    return this.rewrite(stored.id, { type, text, fileName, metadata });
+  }
+
+  /**
+   * Change the text of a message that its writer edited in WhatsApp. Returns 'unknown' when we do not
+   * have the message, and null when there is nothing to change: it was deleted, or a newer edit is stored.
+   */
+  async editMessage(
+    whatsappNumberId: string,
+    waMessageId: string,
+    edit: { text?: string; editedAt: Date },
+  ): Promise<MessageRow | 'unknown' | null> {
+    const stored = await this.prisma.message.findFirst({
+      where: { waMessageId, conversation: { whatsappNumberId } },
+    });
+    if (!stored) return 'unknown';
+    if (isDeleted(stored.type, stored.metadata)) return null;
+    if (stored.editedAt && stored.editedAt > edit.editedAt) return null;
+    return this.rewrite(stored.id, { text: edit.text ?? null, editedAt: edit.editedAt });
+  }
+
+  /** Remember that a message we do not have was deleted, so that it does not show up later. */
+  async rememberDeleted(whatsappNumberId: string, waMessageId: string): Promise<void> {
+    await this.prisma.deletedMessageId.createMany({
+      data: [{ whatsappNumberId, waMessageId, expiresAt: new Date(Date.now() + KEEP_DELETED_IDS_MS) }],
+      skipDuplicates: true,
+    });
+  }
+
+  /** Call after storing messages: removes the content of those whose deletion came first. */
+  async applyDeletions(whatsappNumberId: string, waMessageIds: string[]): Promise<void> {
+    const deleted = await this.prisma.deletedMessageId.findMany({
+      where: { whatsappNumberId, waMessageId: { in: waMessageIds } },
+      select: { waMessageId: true },
+    });
+    for (const { waMessageId } of deleted) await this.deleteMessage(whatsappNumberId, waMessageId);
+  }
+
+  /**
+   * Remove the content of a message that its writer deleted in WhatsApp. Returns the file to delete, if
+   * any. 'unknown' when we do not have the message.
+   */
+  async deleteMessage(
+    whatsappNumberId: string,
+    waMessageId: string,
+  ): Promise<{ message: MessageRow; mediaUrl: string | null } | 'unknown' | null> {
+    const stored = await this.prisma.message.findFirst({
+      where: { waMessageId, conversation: { whatsappNumberId } },
+    });
+    if (!stored) return 'unknown';
+    if (isDeleted(stored.type, stored.metadata)) return null;
+    const message = await this.rewrite(stored.id, {
+      type: MessageType.SYSTEM,
+      text: null,
+      mediaUrl: null,
+      fileName: null,
+      metadata: DELETED_MESSAGE,
+    });
+    await this.refreshWaiting(stored.conversationId);
+    return { message, mediaUrl: stored.mediaUrl };
+  }
+
+  private async rewrite(id: string, data: Prisma.MessageUncheckedUpdateInput): Promise<MessageRow> {
+    const message = await this.prisma.message.update({ where: { id }, data, include: SENDER });
+    await this.prisma.conversation.updateMany({
+      where: { id: message.conversationId, lastMessageId: id },
+      data: { lastMessagePreview: previewOf(message.type, message.text, message.metadata) },
+    });
+    return message;
+  }
+
+  /**
    * Record a message this number sent outside ingeniousTrio, such as from the phone. If it is really one of
    * our own sends coming back, no second message is created; a send whose outcome was unknown is
    * confirmed instead. Returns null when there is nothing new.
+   *
+   * `mayBeOurs` is false when the provider never reports messages sent through it. That is Meta: it
+   * only reports those from the phone and its linked devices, so an identical text is a second message.
    */
   async recordSentElsewhere(params: {
     conversationId: string;
@@ -622,15 +751,19 @@ export class ConversationsService {
     fileName?: string;
     timestamp: Date;
     metadata?: Prisma.InputJsonValue;
+    mayBeOurs?: boolean;
   }): Promise<{ message: MessageRow; created: boolean } | null> {
     const { conversationId, waMessageId } = params;
     const known = await this.prisma.message.findFirst({
       where: { conversationId, waMessageId },
-      select: { id: true },
+      select: { importedAt: true },
     });
-    if (known) return null;
+    if (known) {
+      const claimed = known.importedAt && (await claimImported(this.prisma, params));
+      return claimed ? this.announceSentElsewhere(claimed) : null;
+    }
 
-    const candidates = await this.prisma.message.findMany({
+    const candidates = params.mayBeOurs === false ? [] : await this.prisma.message.findMany({
       where: {
         conversationId,
         direction: MessageDirection.OUTBOUND,
@@ -671,18 +804,14 @@ export class ConversationsService {
       ],
       skipDuplicates: true,
     });
-    if (!message) return null;
+    return message ? this.announceSentElsewhere(message) : null;
+  }
+
+  private async announceSentElsewhere(message: Message): Promise<{ message: Message; created: true }> {
+    const { conversationId, createdAt } = message;
     await this.prisma.conversation.updateMany({
-      where: {
-        id: conversationId,
-        OR: [{ lastMessageAt: null }, { lastMessageAt: { lte: params.timestamp } }],
-      },
-      data: {
-        lastMessageId: message.id,
-        lastMessageAt: params.timestamp,
-        lastMessagePreview: previewOf(params.type, params.text, params.metadata),
-        unreadCount: 0,
-      },
+      where: { id: conversationId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lte: createdAt } }] },
+      data: { ...lastMessageData(message), unreadCount: 0 },
     });
     await this.refreshWaiting(conversationId);
     return { message, created: true };
@@ -870,7 +999,7 @@ export class ConversationsService {
   /** Add the downloaded file of a photo, voice note or document that arrived earlier. */
   async attachMedia(messageId: string, mediaUrl: string): Promise<MessageRow | null> {
     const { count } = await this.prisma.message.updateMany({
-      where: { id: messageId, mediaUrl: null },
+      where: { id: messageId, mediaUrl: null, type: { not: MessageType.SYSTEM } }, // not once deleted
       data: { mediaUrl },
     });
     if (count === 0) return null;
@@ -916,12 +1045,25 @@ export class ConversationsService {
     return message;
   }
 
+  /**
+   * WhatsApp refused a reply because the customer has not written to this number in time, whatever we
+   * thought. Nobody can answer from here until they write again.
+   */
+  async closeReplyWindow(message: Pick<Message, 'conversationId' | 'createdAt'>): Promise<void> {
+    await this.prisma.conversation.updateMany({
+      where: { id: message.conversationId, customerWroteAt: { lte: message.createdAt } },
+      data: { customerWroteAt: null },
+    });
+  }
+
   // ---------- mapping ----------
 
   toDto(conv: ConversationRow): ConversationDto {
     const { contact, assignment, lastMessage: last, notes, labels } = conv;
     const [note] = notes;
     const given = !!assignment?.assignedById && assignment.assignedById !== assignment.userId;
+    const limit = replyLimit(conv);
+    const canReply = !limit || limit > new Date();
     return {
       id: conv.id,
       whatsappNumberId: conv.whatsappNumberId,
@@ -949,11 +1091,14 @@ export class ConversationsService {
           : null,
       unreadCount: conv.unreadCount,
       waitingSince: conv.waitingSince,
+      canReply,
+      canReplyUntil: canReply ? limit : null,
       labels: labels.map(({ label }) => ({ id: label.id, name: label.name })),
       contact: {
         id: contact.id,
         waId: contact.waId,
         name: contact.name,
+        phoneBookName: conv.phoneBookName,
         profileName: contact.profileName,
       },
       assignment: assignment
@@ -989,9 +1134,21 @@ export class ConversationsService {
       clientId: m.clientId,
       sentByUserId: m.sentByUserId,
       senderName: m.sentBy?.name ?? null,
+      editedAt: m.editedAt,
       createdAt: m.createdAt,
     };
   }
+}
+
+/**
+ * Until when people can answer from here. Null when that has no limit we know of. For a number that is
+ * also on a phone, only a customer who wrote since it was connected can be answered here, for 24 hours.
+ * Older chats came with the import, and can be answered on the phone.
+ */
+function replyLimit({ customerWroteAt, whatsappNumber: number }: ConversationRow): Date | null {
+  if (!number.onPhoneApp) return null;
+  const wroteHere = customerWroteAt && customerWroteAt >= (number.phoneImport?.startedAt ?? new Date(0));
+  return wroteHere ? new Date(customerWroteAt.getTime() + REPLY_WINDOW_MS) : new Date(0);
 }
 
 function isInterrupted(m: { status: MessageStatus; createdAt: Date }): boolean {
@@ -1017,7 +1174,41 @@ async function reopen(tx: Prisma.TransactionClient, message: Message): Promise<v
   });
 }
 
-function lastMessageData(m: Message) {
+/**
+ * The live event of a message that was copied from the phone first. For the team it is new only now, so
+ * only the first such event gets it, and the message then counts as any other. Null when somebody else
+ * was first, or its writer deleted it.
+ */
+async function claimImported(
+  db: Prisma.TransactionClient,
+  live: {
+    conversationId: string;
+    waMessageId: string;
+    type: MessageType;
+    text?: string;
+    fileName?: string;
+    timestamp: Date;
+    metadata?: Prisma.InputJsonValue;
+  },
+): Promise<Message | null> {
+  const { conversationId, waMessageId, type, text, fileName, metadata, timestamp } = live;
+  const stored = await db.message.findUnique({
+    where: { conversationId_waMessageId: { conversationId, waMessageId } },
+  });
+  if (!stored?.importedAt || isDeleted(stored.type, stored.metadata)) return null;
+  const { count } = await db.message.updateMany({
+    where: { id: stored.id, importedAt: { not: null } },
+    data: {
+      importedAt: null,
+      createdAt: timestamp,
+      // The import may hold a placeholder. A text that was edited since is newer than this one.
+      ...(stored.editedAt ? {} : { type, text: text ?? null, fileName: fileName ?? null, metadata }),
+    },
+  });
+  return count ? db.message.findUnique({ where: { id: stored.id } }) : null;
+}
+
+export function lastMessageData(m: Message) {
   return {
     lastMessageId: m.id,
     lastMessageAt: m.createdAt,
@@ -1048,6 +1239,7 @@ function searchFilter(
   return {
     OR: [
       { contact: { OR: [{ name: text }, { profileName: text }] } },
+      { phoneBookName: text },
       ...(isPhone && digits.length >= 3 ? [{ contact: { waId: { contains: digits } } }] : []),
       { labels: { some: { label: { name: text } } } },
       ...(searchesText(q)

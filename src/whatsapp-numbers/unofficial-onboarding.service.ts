@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { parseSecretList, type Env } from 'src/config/env.schema';
+import { describeRefusal } from 'src/whatsapp/send-error';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 import { UnofficialHistorySyncService } from './unofficial-history-sync.service';
 import { buildStubQr } from './stub-qr';
@@ -516,8 +517,7 @@ export class UnofficialOnboardingService {
       throw new ServiceUnavailableException(`Gateway unreachable: ${(err as Error).message}`);
     }
     if (!res.ok) {
-      const text = await res.text();
-      this.logger.error(`Gateway ${method} ${path} failed: ${res.status} ${text}`);
+      this.logger.error(`Gateway ${method} ${path} failed: ${describeRefusal(res.status, await res.text()).log}`);
       throw new GatewayError(res.status);
     }
     return (await res.json()) as T;

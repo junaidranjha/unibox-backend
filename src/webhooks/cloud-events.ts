@@ -1,0 +1,117 @@
+import { MessageType, PhoneAppEventKind, WhatsAppProvider } from '@prisma/client';
+import { cleanFileName } from 'src/media/stored-filename';
+import type { WebhookEventData, WebhookSource } from 'src/queues/queue.constants';
+import type { MetaMessageContent, MetaWebhookPayload, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
+
+/** How we read events in Meta's format, which 360dialog shares. */
+
+export interface CloudChange {
+  field: string;
+  value: MetaWebhookValue;
+  entryId: string;
+  time?: number; // unix seconds
+}
+
+/**
+ * Changes that must not hold up live messages: one event can hold thousands of older messages, and about
+ * others we have to ask Meta first. Each kind waits in its own queue.
+ */
+const KINDS: Record<string, PhoneAppEventKind> = {
+  history: PhoneAppEventKind.HISTORY,
+  smb_app_state_sync: PhoneAppEventKind.CONTACTS,
+  account_update: PhoneAppEventKind.ACCOUNT,
+};
+
+/** Every change in an event. Null when it is not something we know. */
+export function cloudChanges(payload: unknown): CloudChange[] | null {
+  const { object, entry } = (payload ?? {}) as Partial<MetaWebhookPayload>;
+  if (object === 'whatsapp_business_account') {
+    return listOf(entry).flatMap((e) =>
+      listOf(e?.changes).map((c) => ({ field: c?.field, value: c?.value ?? {}, entryId: e.id, time: e.time })),
+    );
+  }
+  // Meta's example of a customer who declined to share older chats has no envelope around it.
+  const value = (payload ?? {}) as MetaWebhookValue;
+  return object === undefined && Array.isArray(value.history) && value.metadata
+    ? [{ field: 'history', value, entryId: '' }]
+    : null;
+}
+
+/** Split an event by kind. Without a kind it is live, such as a new message. */
+export function splitByKind(data: WebhookEventData): { data: WebhookEventData; kind?: PhoneAppEventKind }[] {
+  if (data.kind === 'unofficial') return [{ data }];
+  const { entry, object } = (data.payload ?? {}) as Partial<MetaWebhookPayload>;
+  if (object === undefined) return [{ data, kind: cloudChanges(data.payload) ? PhoneAppEventKind.HISTORY : undefined }];
+  const kinds = new Set(listOf(entry).flatMap((e) => listOf(e?.changes).map(kindOf)));
+  if (kinds.size < 2) return [{ data, kind: [...kinds][0] }];
+  return [...kinds].map((kind) => ({ kind, data: keepChanges(data, (c) => kindOf(c) === kind) }));
+}
+
+/** The part of an event that is about some phone number ids. */
+export function onlyNumbers(data: WebhookEventData, ids: string[]): WebhookEventData {
+  if (data.kind === 'unofficial' || (data.payload as Partial<MetaWebhookPayload>).object === undefined) return data;
+  return keepChanges(data, (c) => ids.includes(c?.value?.metadata?.phone_number_id ?? ''));
+}
+
+type RawChange = { field?: string; value?: MetaWebhookValue } | null;
+
+function keepChanges(data: WebhookEventData, keep: (change: RawChange) => boolean): WebhookEventData {
+  const payload = data.payload as Partial<MetaWebhookPayload>;
+  const entry = listOf(payload.entry).map((e) => ({ ...e, changes: listOf(e?.changes).filter(keep) }));
+  return { ...data, payload: { ...payload, entry: entry.filter((e) => e.changes.length > 0) } } as WebhookEventData;
+}
+
+const kindOf = (change: RawChange): PhoneAppEventKind | undefined => KINDS[change?.field ?? ''];
+
+/** Phone number ids an event is about. */
+export const phoneNumberIds = (changes: CloudChange[]): string[] => [
+  ...new Set(changes.map((c) => c.value.metadata?.phone_number_id).filter((id) => typeof id === 'string' && !!id)),
+] as string[];
+
+/** Providers a request authenticated on the shared Meta / 360dialog route may act for. */
+export function cloudProviders(source: WebhookSource | undefined): WhatsAppProvider[] {
+  switch (source) {
+    case 'META':
+      return [WhatsAppProvider.META];
+    case 'THREESIXTYDIALOG':
+      return [WhatsAppProvider.THREESIXTYDIALOG];
+    default:
+      return [WhatsAppProvider.META, WhatsAppProvider.THREESIXTYDIALOG];
+  }
+}
+
+export const digitsOf = (phone: string | undefined): string => String(phone ?? '').replace(/\D/g, '');
+
+export const listOf = <T>(value: T[] | undefined): T[] => (Array.isArray(value) ? value : []);
+
+/** What we store of a message, and where its file is. */
+export function extractContent(msg: MetaMessageContent & { type: string }): {
+  type: MessageType;
+  text?: string;
+  fileName?: string;
+  remoteFile?: { mediaId: string };
+} {
+  const from = (media: { id: string } | undefined): { remoteFile?: { mediaId: string } } =>
+    media?.id ? { remoteFile: { mediaId: media.id } } : {};
+  switch (msg.type) {
+    case 'text':
+      return { type: MessageType.TEXT, text: msg.text?.body };
+    case 'image':
+      return { type: MessageType.IMAGE, text: msg.image?.caption, ...from(msg.image) };
+    case 'video':
+      return { type: MessageType.VIDEO, text: msg.video?.caption, ...from(msg.video) };
+    case 'audio':
+      return { type: MessageType.AUDIO, ...from(msg.audio) };
+    case 'document':
+      return {
+        type: MessageType.DOCUMENT,
+        text: msg.document?.caption,
+        fileName: cleanFileName(msg.document?.filename),
+        ...from(msg.document),
+      };
+    case 'location':
+      return { type: MessageType.LOCATION, text: msg.location?.name ?? msg.location?.address };
+    default:
+      return { type: MessageType.SYSTEM };
+  }
+}

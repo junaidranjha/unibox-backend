@@ -7,11 +7,13 @@ import type {
   DownloadedMedia,
   DownloadMediaRequest,
   MetaPhone,
+  PhoneAppSync,
   SendMediaRequest,
   SendTextRequest,
   SendTextResponse,
   WhatsAppRoute,
 } from '../whatsapp.types';
+import { type CloudError, describeError, describeRefusal, RATE_LIMITS } from '../send-error';
 import {
   fetchFile,
   lookUpMedia,
@@ -30,10 +32,32 @@ import {
 const LOOKUP_TIMEOUT_MS = 20_000;
 /** Accounts have far fewer numbers than this. It only stops an endless list. */
 const MAX_PAGES = 20;
+const NO_ANSWER = 'Meta did not answer. Try again in a minute.';
 
 interface PhonePage {
-  data?: Array<{ id: string; display_phone_number: string; verified_name?: string }>;
+  data?: Array<{
+    id: string;
+    display_phone_number: string;
+    verified_name?: string;
+    last_onboarded_time?: string;
+  }>;
   paging?: { next?: string; cursors?: { after?: string } };
+}
+
+/** Meta answered, and said no. When it gave no answer, a ServiceUnavailableException is thrown instead. */
+export class MetaRefusedError extends Error {
+  readonly code: number | undefined;
+
+  constructor(
+    what: string,
+    readonly status: number,
+    error?: CloudError,
+  ) {
+    const refusal = describeError(status, error);
+    super(`${what} refused by Meta: ${refusal.log}`);
+    this.name = 'MetaRefusedError';
+    this.code = refusal.code;
+  }
 }
 
 @Injectable()
@@ -42,17 +66,21 @@ export class MetaCloudProvider implements IWhatsAppProvider {
   private readonly logger = new Logger(MetaCloudProvider.name);
   private readonly graphUrl: string;
   private readonly stubMode: boolean;
+  private readonly appId: string;
+  private readonly appSecret: string;
 
   constructor(config: ConfigService<Env, true>) {
+    this.appId = config.get('META_APP_ID', { infer: true });
+    this.appSecret = config.get('META_APP_SECRET', { infer: true });
     this.graphUrl = config.get('META_GRAPH_API_URL', { infer: true });
     this.stubMode =
       config.get('NODE_ENV', { infer: true }) !== 'production' &&
-      !config.get('META_APP_SECRET', { infer: true });
+      !this.appSecret;
   }
 
   async sendText(req: SendTextRequest): Promise<SendTextResponse> {
     if (this.stubMode) {
-      this.logger.debug(`[STUB] send text to ${req.to} via ${req.phoneNumberId}`);
+      this.logger.debug(`[STUB] send text via ${req.phoneNumberId}`);
       return { waMessageId: `wamid.stub.${randomUUID()}` };
     }
 
@@ -61,7 +89,7 @@ export class MetaCloudProvider implements IWhatsAppProvider {
 
   async sendMedia(req: SendMediaRequest): Promise<SendTextResponse> {
     if (this.stubMode) {
-      this.logger.debug(`[STUB] send ${req.kind} to ${req.to} via ${req.phoneNumberId}`);
+      this.logger.debug(`[STUB] send ${req.kind} via ${req.phoneNumberId}`);
       return { waMessageId: `wamid.stub.${randomUUID()}` };
     }
     return sendCloudMedia(this.endpoint(req), req);
@@ -87,24 +115,116 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       this.logger.warn(`[STUB] phone number ${phoneNumberId} not checked with Meta`);
       return null;
     }
-    let after: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page++) {
-      const { data, paging } = await this.listPhones(wabaId, accessToken, after);
-      const phone = data?.find((p) => p.id === phoneNumberId);
-      if (phone) {
-        return { id: phone.id, displayPhone: phone.display_phone_number, verifiedName: phone.verified_name };
-      }
-      after = paging?.next && paging.cursors?.after;
-      if (!after) break;
-    }
+    const phone = (await this.phonesOf(wabaId, accessToken)).find((p) => p.id === phoneNumberId);
+    if (phone) return phone;
     throw new BadRequestException(
       'This phone number ID is not in that WhatsApp Business account. Check both IDs.',
     );
   }
 
+  /** Every phone number in a business account. An answer proves the token has rights to the account. */
+  async phonesOf(wabaId: string, accessToken: string): Promise<MetaPhone[]> {
+    const phones: MetaPhone[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const { data, paging } = await this.listPhones(wabaId, accessToken, after);
+      for (const p of data ?? []) {
+        phones.push({
+          id: p.id,
+          displayPhone: p.display_phone_number,
+          verifiedName: p.verified_name,
+          lastOnboardedAt: p.last_onboarded_time ? new Date(p.last_onboarded_time) : undefined,
+        });
+      }
+      after = paging?.next && paging.cursors?.after;
+      if (!after) break;
+    }
+    return phones;
+  }
+
+  /** Exchange the short-lived code from Embedded Signup for the customer's access token. */
+  async exchangeCode(code: string): Promise<string> {
+    const query = { client_id: this.appId, client_secret: this.appSecret, code };
+    const { access_token } = await this.graph<{ access_token?: string }>('GET', 'oauth/access_token', { query });
+    if (!access_token) throw new ServiceUnavailableException(NO_ANSWER);
+    return access_token;
+  }
+
+  /** From now on Meta sends us everything that happens on this account's numbers. */
+  async subscribe(wabaId: string, accessToken: string): Promise<void> {
+    await this.graph('POST', `${wabaId}/subscribed_apps`, { accessToken });
+  }
+
+  /** Meta stops sending us events of this account at once. Its numbers keep working on the phone. */
+  async unsubscribe(wabaId: string, accessToken: string): Promise<void> {
+    await this.graph('DELETE', `${wabaId}/subscribed_apps`, { accessToken });
+  }
+
+  /**
+   * Whether a number works in the WhatsApp Business app and through the API at the same time. Numbers are
+   * disconnected or let in because of this, so it throws when Meta does not really say.
+   */
+  async worksNextToPhoneApp(phoneNumberId: string, accessToken: string): Promise<boolean> {
+    const phone = await this.graph<{ is_on_biz_app?: boolean; platform_type?: string }>('GET', phoneNumberId, {
+      accessToken,
+      query: { fields: 'is_on_biz_app,platform_type' },
+    });
+    if (typeof phone?.platform_type !== 'string') throw new ServiceUnavailableException(NO_ANSWER);
+    return phone.is_on_biz_app === true && phone.platform_type === 'CLOUD_API';
+  }
+
+  /** Ask Meta to copy names or older chats from the phone. Returns the id Meta's support asks for. */
+  async requestPhoneAppSync(
+    phoneNumberId: string,
+    accessToken: string,
+    what: PhoneAppSync,
+  ): Promise<string | null> {
+    const { request_id } = await this.graph<{ request_id?: string }>('POST', `${phoneNumberId}/smb_app_data`, {
+      accessToken,
+      body: { messaging_product: 'whatsapp', sync_type: what },
+    });
+    return request_id ?? null;
+  }
+
+  private async graph<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    { accessToken, query, body }: { accessToken?: string; query?: Record<string, string>; body?: object },
+  ): Promise<T> {
+    const what = `${method} ${path.replace(/^\d+/, '<id>')}`;
+    const url = new URL(`${this.graphUrl}/${path}`);
+    for (const [name, value] of Object.entries(query ?? {})) url.searchParams.set(name, value);
+    let res: Response;
+    let answer: { error?: CloudError } | null;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body && JSON.stringify(body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+      });
+      answer = (await res.json().catch(() => null)) as typeof answer;
+    } catch (err) {
+      this.logger.warn(`${what} got no answer: ${(err as Error).name}`);
+      throw new ServiceUnavailableException(NO_ANSWER);
+    }
+    // For a change the status says enough. Something we asked for has to be complete.
+    if (res.ok && (answer || method !== 'GET')) return (answer ?? {}) as T;
+    const refused = new MetaRefusedError(what, res.status, answer?.error);
+    const { code } = refused;
+    this.logger.warn(res.ok ? `${what} got only part of an answer` : refused.message);
+    const isBusy = res.status === 429 || res.status >= 500 || (code !== undefined && RATE_LIMITS.has(code));
+    if (res.ok || isBusy) throw new ServiceUnavailableException(NO_ANSWER);
+    throw refused;
+  }
+
   private async listPhones(wabaId: string, accessToken: string, after?: string): Promise<PhonePage> {
     const url = new URL(`${this.graphUrl}/${encodeURIComponent(wabaId)}/phone_numbers`);
-    url.searchParams.set('fields', 'id,display_phone_number,verified_name');
+    url.searchParams.set('fields', 'id,display_phone_number,verified_name,last_onboarded_time');
     url.searchParams.set('limit', '100');
     if (after) url.searchParams.set('after', after);
     let res: Response;
@@ -118,12 +238,18 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       body = await res.text();
     } catch (err) {
       this.logger.warn(`Phone number lookup failed: ${(err as Error).message}`);
-      throw new ServiceUnavailableException('Meta did not answer. Try again in a minute.');
+      throw new ServiceUnavailableException(NO_ANSWER);
     }
-    if (res.ok) return JSON.parse(body) as PhonePage;
-    this.logger.warn(`Phone number lookup refused: ${res.status} ${body.slice(0, 300)}`);
+    if (res.ok) {
+      try {
+        return JSON.parse(body) as PhonePage;
+      } catch {
+        throw new ServiceUnavailableException(NO_ANSWER);
+      }
+    }
+    this.logger.warn(`Phone number lookup refused: ${describeRefusal(res.status, body).log}`);
     if (res.status === 429 || res.status >= 500) {
-      throw new ServiceUnavailableException('Meta did not answer. Try again in a minute.');
+      throw new ServiceUnavailableException(NO_ANSWER);
     }
     throw new BadRequestException(
       'Meta did not accept this access token for that WhatsApp Business account. Check the account ID and the token.',
