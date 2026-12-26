@@ -14,21 +14,12 @@ const suite = port ? databaseSuite : describe.skip;
 const event = { kind: 'meta', source: 'META', payload: { object: 'x' }, receivedAt: '' } as WebhookEventData;
 
 suite('webhook inbox', () => {
-  const prisma = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
   const connection = { host: '127.0.0.1', port };
   const name = `inbox-test-${Date.now()}`;
-  const queue = new Queue<WebhookJobData>(name, {
-    connection,
-    defaultJobOptions: { attempts: 2, backoff: { type: 'fixed', delay: 10 } },
-  });
-  const inbox = new WebhookInboxService(prisma as never, queue as never);
-  // Only the inbox is real: `handle`, which uses the other services, is replaced below.
-  const processor: WebhookProcessor = Reflect.construct(WebhookProcessor, [
-    prisma,
-    ...Array(WebhookProcessor.length - 2).fill({}),
-    inbox,
-  ]);
-  const handle = jest.spyOn(processor as never, 'handle') as jest.SpyInstance;
+  let prisma: PrismaClient;
+  let queue: Queue<WebhookJobData>;
+  let inbox: WebhookInboxService;
+  let handle: jest.SpyInstance;
   let worker: Worker<WebhookJobData>;
 
   const until = async (check: () => Promise<boolean>): Promise<void> => {
@@ -41,7 +32,21 @@ suite('webhook inbox', () => {
   const events = () => prisma.webhookEvent.findMany();
   const makeDue = () => prisma.webhookEvent.updateMany({ data: { nextTryAt: new Date(0) } });
 
+  // Not outside: a skipped suite still runs that code, without a database.
   beforeAll(() => {
+    prisma = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
+    queue = new Queue(name, {
+      connection,
+      defaultJobOptions: { attempts: 2, backoff: { type: 'fixed', delay: 10 } },
+    });
+    inbox = new WebhookInboxService(prisma as never, queue as never);
+    // Only the inbox is real: `handle`, which uses the other services, is replaced below.
+    const processor: WebhookProcessor = Reflect.construct(WebhookProcessor, [
+      prisma,
+      ...Array(WebhookProcessor.length - 2).fill({}),
+      inbox,
+    ]);
+    handle = jest.spyOn(processor as never, 'handle') as jest.SpyInstance;
     worker = new Worker(name, (job) => processor.process(job), { connection, autorun: false });
     void worker.run();
   });
