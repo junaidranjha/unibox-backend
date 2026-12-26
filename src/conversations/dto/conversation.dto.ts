@@ -4,6 +4,7 @@ import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsEnum,
   IsIn,
   IsInt,
@@ -51,6 +52,14 @@ export class NoteDto {
   @ApiProperty() createdAt!: Date;
 }
 
+export class UnreadMarkDto {
+  @ApiPropertyOptional({
+    description: 'Only they clear it by opening the chat. Null when they can no longer see it: then anybody does',
+  })
+  userId?: string | null;
+  @ApiPropertyOptional() userName?: string | null;
+}
+
 export class LastMessageDto {
   @ApiProperty() id!: string;
   @ApiProperty({ enum: ['INBOUND', 'OUTBOUND'] }) direction!: 'INBOUND' | 'OUTBOUND';
@@ -90,6 +99,8 @@ export class ConversationDto {
   @ApiPropertyOptional({ type: LastNoteDto, description: 'Only when newer than the last message' })
   lastNote?: LastNoteDto | null;
   @ApiProperty() unreadCount!: number;
+  @ApiPropertyOptional({ type: UnreadMarkDto, description: 'Somebody marked the chat as unread, whatever unreadCount says' })
+  unreadMark?: UnreadMarkDto | null;
   @ApiPropertyOptional({ description: 'Since when the customer has been waiting for a reply' })
   waitingSince?: Date | null;
   @ApiProperty({
@@ -116,7 +127,7 @@ export class ConversationDto {
 }
 
 export class ConversationCountsDto {
-  @ApiProperty({ description: 'Unread chats per number id' }) unreadByNumber!: Record<string, number>;
+  @ApiProperty({ description: 'Unread chats per number id, also those marked as unread' }) unreadByNumber!: Record<string, number>;
   @ApiProperty() unread!: number;
   @ApiProperty() needsReply!: number;
   @ApiProperty({ description: 'Chats given to you that you have not opened since, per number id' })
@@ -233,6 +244,21 @@ export class SendMediaDto {
   @IsOptional()
   @Matches(CLIENT_ID)
   clientId?: string;
+}
+
+export class UpdateUnreadDto {
+  @ApiProperty({ description: 'Set or remove your own mark. The mark of somebody else stays' })
+  @IsBoolean()
+  marked!: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Unread messages: 0 to mark them as read, or as many as there were to undo that',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100_000)
+  count?: number;
 }
 
 export class UpdateStatusDto {

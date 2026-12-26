@@ -5,6 +5,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
@@ -24,6 +25,7 @@ import {
   MessageDto,
   NoteDto,
   UpdateStatusDto,
+  UpdateUnreadDto,
 } from './dto/conversation.dto';
 
 @ApiTags('conversations')
@@ -110,6 +112,16 @@ export class ConversationsController {
     @Param('id') id: string,
   ): Promise<void> {
     await this.conversations.markRead(user, id);
+  }
+
+  /** From the menu of a chat, without opening it. */
+  @Put(':id/unread')
+  updateUnread(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: UpdateUnreadDto,
+  ): Promise<ConversationDto> {
+    return this.conversations.updateUnread(user, id, dto);
   }
 
   @Patch(':id/status')

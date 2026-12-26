@@ -37,6 +37,7 @@ import {
   previewOf,
   readableText,
 } from './message-label';
+import { clearMark, LOOKS_UNREAD, markOwner, UNREAD_MARK } from './unread-mark';
 import type {
   ChatGapDto,
   ConversationCountsDto,
@@ -45,6 +46,7 @@ import type {
   ListMessagesQueryDto,
   MessageDto,
   ReplyBlock,
+  UpdateUnreadDto,
 } from './dto/conversation.dto';
 
 /**
@@ -139,6 +141,7 @@ const CONVERSATION_INCLUDE = {
       ...SENDER,
     },
   },
+  unreadMark: UNREAD_MARK,
   labels: { include: { label: true }, orderBy: { label: { name: 'asc' } } },
   whatsappNumber: { select: { provider: true, onPhoneApp: true, createdAt: true, phoneImport: { select: { startedAt: true } } } },
   notes: {
@@ -222,7 +225,7 @@ export class ConversationsService {
     const [unread, needsReply, givenToYou, givenAndRead, mentions] = await Promise.all([
       this.prisma.conversation.groupBy({
         by: ['whatsappNumberId'],
-        where: { AND: [visible, { unreadCount: { gt: 0 } }] },
+        where: { AND: [visible, LOOKS_UNREAD] },
         _count: { _all: true },
       }),
       this.prisma.conversation.count({ where: { AND: [visible, { waitingSince: { not: null } }] } }),
@@ -231,7 +234,7 @@ export class ConversationsService {
         where: { AND: [visible, given] },
         _count: { _all: true },
       }),
-      this.prisma.conversation.count({ where: { AND: [visible, given, { unreadCount: 0 }] } }),
+      this.prisma.conversation.count({ where: { AND: [visible, given, { NOT: LOOKS_UNREAD }] } }),
       this.prisma.conversationNote.findMany({
         where: {
           organizationId: user.organizationId,
@@ -319,9 +322,12 @@ export class ConversationsService {
     return gaps.filter((g) => g !== null);
   }
 
-  /** Clears the unread count for the whole team, and what was new to this user: mentions and a chat they were given. */
+  /**
+   * This user opened the chat. Clears the unread count for the whole team, and what was only for this user:
+   * mentions, a chat they were given and their own mark. A colleague's mark stays.
+   */
   async markRead(user: AuthenticatedUser, conversationId: string): Promise<void> {
-    await this.loadAccessible(user, conversationId);
+    const conv = await this.loadAccessible(user, conversationId);
     await this.prisma.noteMention.updateMany({
       where: { userId: user.userId, seenAt: null, note: { conversationId } },
       data: { seenAt: new Date() },
@@ -334,7 +340,48 @@ export class ConversationsService {
       where: { id: conversationId, unreadCount: { gt: 0 } },
       data: { unreadCount: 0 },
     });
-    if (count + seen > 0) await this.publish(conversationId);
+    const { count: unmarked } = await this.removeMark(user, conv);
+    if (count + seen + unmarked > 0) await this.publish(conversationId);
+  }
+
+  /** Mark a chat as unread or read without opening it, and undo either. */
+  async updateUnread(user: AuthenticatedUser, conversationId: string, dto: UpdateUnreadDto): Promise<ConversationDto> {
+    const conv = await this.loadAccessible(user, conversationId);
+    const { userId } = user;
+    if (dto.marked) {
+      // One that nobody can clear any more becomes this user's. Anybody else's stays theirs.
+      if (conv.unreadMark && !markOwner(conv)) await this.removeMark(user, conv);
+      // Marked again: newer than an answer that is just on its way, so that one does not clear it.
+      await this.prisma.unreadMark.upsert({
+        where: { conversationId },
+        create: { conversationId, userId, createdAt: new Date() },
+        update: { createdAt: new Date() },
+      });
+    } else await this.removeMark(user, conv);
+    if (dto.count === 0) {
+      await this.prisma.conversation.update({ where: { id: conversationId }, data: { unreadCount: 0 } });
+    } else if (dto.count) await this.restoreUnread(conversationId, dto.count);
+    return this.publish(conversationId);
+  }
+
+  private removeMark({ userId }: AuthenticatedUser, conv: ConversationRow): Promise<Prisma.BatchPayload> {
+    // Exactly the one we looked at: meanwhile somebody else may have marked it.
+    const orphan = conv.unreadMark && !markOwner(conv) ? [{ userId: conv.unreadMark.userId }] : [];
+    return this.prisma.unreadMark.deleteMany({ where: { conversationId: conv.id, OR: [{ userId }, ...orphan] } });
+  }
+
+  /** Undo "Mark as read". Never more than what the customer wrote since the last answer. */
+  private restoreUnread(conversationId: string, before: number): Promise<void> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Conversation" WHERE "id" = ${conversationId} FOR NO KEY UPDATE`;
+      const { unreadCount } = await tx.conversation.findUniqueOrThrow({ where: { id: conversationId }, select: { unreadCount: true } });
+      const reply = await tx.message.findFirst(lastReply(conversationId));
+      const written = await tx.message.count({
+        where: { conversationId, direction: MessageDirection.INBOUND, ...(reply && { createdAt: { gt: reply.createdAt } }) },
+      });
+      const count = Math.max(unreadCount, Math.min(unreadCount + before, written));
+      await tx.conversation.update({ where: { id: conversationId }, data: { unreadCount: count } });
+    });
   }
 
   async updateStatus(
@@ -764,6 +811,7 @@ export class ConversationsService {
           where: { id: conversationId, unreadCount: { gt: unread } },
           data: { unreadCount: unread },
         });
+        await clearMark(tx, conversationId, reply.createdAt);
       }
     }
   }
@@ -1019,6 +1067,7 @@ export class ConversationsService {
         // Whoever answered on the phone has read the chat. A phone that greets by itself has not.
         data: { ...lastMessageData(message), ...(isAutomatic ? {} : { unreadCount: 0 }) },
       });
+      if (!isAutomatic) await clearMark(tx, conversationId, createdAt);
     });
     await this.refreshWaiting(conversationId);
     return { message, created: true };
@@ -1131,6 +1180,8 @@ export class ConversationsService {
       data: { status: MessageStatus.SENT },
     });
     if (count > 0) message = { ...message, status: MessageStatus.SENT };
+    // Only now has the chat an answer. One that WhatsApp refuses leaves the mark.
+    await clearMark(this.prisma, message.conversationId, message.createdAt);
     await this.refreshWaiting(message.conversationId);
     // A customer can be faster with a reaction than the provider with its answer.
     const { conversationId } = message;
@@ -1276,6 +1327,7 @@ export class ConversationsService {
     const [note] = notes;
     const given = !!assignment?.assignedById && assignment.assignedById !== assignment.userId;
     const { limit, block } = replyLimit(conv);
+    const marker = markOwner(conv);
     return {
       id: conv.id,
       whatsappNumberId: conv.whatsappNumberId,
@@ -1302,6 +1354,7 @@ export class ConversationsService {
             }
           : null,
       unreadCount: conv.unreadCount,
+      unreadMark: conv.unreadMark ? { userId: marker?.userId ?? null, userName: marker?.name ?? null } : null,
       waitingSince: conv.waitingSince,
       canReply: !block,
       canReplyUntil: block ? null : limit,

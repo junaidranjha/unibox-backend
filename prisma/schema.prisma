@@ -236,6 +236,7 @@ model User {
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
   chatsGiven              ConversationAssignment[] @relation("ChatsGiven")
+  unreadMarks             UnreadMark[]
   notes                   ConversationNote[]
   noteMentions            NoteMention[]
   savedReplies            SavedReply[]
@@ -583,6 +584,7 @@ model Conversation {
   assignment     ConversationAssignment?
   notes          ConversationNote[]
   labels         ConversationLabel[]
+  unreadMark     UnreadMark?
 
   @@unique([whatsappNumberId, contactId])
   @@index([organizationId])
@@ -698,6 +700,19 @@ model Label {
   conversations ConversationLabel[]
 
   @@unique([organizationId, name])
+}
+
+/// Somebody wants to come back to this chat. Everybody sees the mark, only they clear it by opening the chat, and
+/// any answer clears it. A table of its own, so that nothing is added to "Conversation", which can be big.
+model UnreadMark {
+  conversationId String   @id
+  userId         String? // null when their account was deleted
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
 }
 
 model ConversationLabel {
