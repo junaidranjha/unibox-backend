@@ -26,7 +26,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (status >= 500) {
       this.logger.error(
-        `${request.method} ${request.url} -> ${status}`,
+        `${request.method} ${request.url.split('?')[0]} -> ${status}`,
         exception instanceof Error ? exception.stack : String(exception),
       );
     }

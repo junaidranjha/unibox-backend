@@ -192,7 +192,7 @@ export class AuthService {
         },
       }),
     ]);
-    this.logger.log(`Invite created for ${email} to org ${params.organizationId}`);
+    this.logger.log(`Invite created to org ${params.organizationId}`);
     return { token, expiresAt, email, role: params.role };
   }
 

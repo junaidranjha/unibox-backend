@@ -50,6 +50,13 @@ suite('RateLimitService on a real Redis', () => {
     await expect(service.hit([one])).resolves.toBeUndefined();
   });
 
+  it('can look without counting', async () => {
+    const one = limit({ max: 1 });
+    for (let i = 0; i < 3; i++) await expect(service.check([one])).resolves.toBeUndefined();
+    await service.hit([one]);
+    await expect(service.check([one])).rejects.toMatchObject(refused);
+  });
+
   it('gives back tries, never below zero', async () => {
     const one = limit({ max: 1 });
     for (let i = 0; i < 5; i++) {

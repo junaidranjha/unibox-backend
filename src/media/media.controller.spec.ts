@@ -9,7 +9,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { MediaController } from './media.controller';
 import { MediaStorageService } from './media-storage.service';
 import { MediaUrlService } from './media-url.service';
-import { redactMediaUrl } from './redact-media-url';
+import { withoutQuery } from 'src/common/log-request';
 
 describe('media endpoint', () => {
   let app: INestApplication;
@@ -124,10 +124,8 @@ describe('media endpoint', () => {
     expect(urls.toClientUrl('m', null)).toBeNull();
   });
 
-  it('keeps the signature out of request logs', () => {
-    const logged = redactMediaUrl({ url: link('video'), query: { sig: 'x' } });
+  it('keeps queries out of request logs', () => {
+    const logged = withoutQuery({ url: link('video'), query: { sig: 'x' } });
     expect(logged).toEqual({ url: '/api/v1/media/video', query: undefined });
-    const other = { url: '/api/v1/conversations?page=2', query: { page: '2' } };
-    expect(redactMediaUrl({ ...other })).toEqual(other);
   });
 });

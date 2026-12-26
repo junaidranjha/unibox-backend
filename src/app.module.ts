@@ -17,7 +17,7 @@ import { OrganizationsModule } from './organizations/organizations.module';
 import { UsersModule } from './users/users.module';
 import { WhatsAppNumbersModule } from './whatsapp-numbers/whatsapp-numbers.module';
 import { MediaModule } from './media/media.module';
-import { redactMediaUrl } from './media/redact-media-url';
+import { withoutQuery } from './common/log-request';
 import { ConversationsModule } from './conversations/conversations.module';
 import { MessagesModule } from './messages/messages.module';
 import { AssignmentsModule } from './assignments/assignments.module';
@@ -43,7 +43,7 @@ import type { Env } from './config/env.schema';
               : undefined,
           redact: ['req.headers.authorization', 'req.headers["x-unibox-webhook-secret"]'],
           autoLogging: { ignore: (req) => req.url === '/health' }, // asked every few seconds
-          serializers: { req: redactMediaUrl },
+          serializers: { req: withoutQuery },
         },
       }),
     }),

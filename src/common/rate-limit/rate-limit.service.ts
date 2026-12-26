@@ -69,6 +69,22 @@ export class RateLimitService implements OnModuleDestroy {
     }
   }
 
+  /** Refuse with 429 if a limit is used up, without counting this try. */
+  async check(limits: Limit[]): Promise<void> {
+    for (const limit of limits) {
+      let count: number;
+      let msLeft: number;
+      try {
+        const key = redisKey(limit);
+        [count, msLeft] = await Promise.all([this.redis.get(key).then(Number), this.redis.pttl(key)]);
+      } catch (err) {
+        this.logger.error(`Limit "${limit.name}" not checked: ${(err as Error).message}`);
+        continue;
+      }
+      if (count >= limit.max) throw tooManyTries(msLeft, limit.message);
+    }
+  }
+
   /** Give back a try that turned out to be fine, so only failures add up. */
   async refund(limits: Limit[]): Promise<void> {
     try {

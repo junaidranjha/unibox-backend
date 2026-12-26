@@ -2,6 +2,8 @@ import { getQueueToken } from '@nestjs/bullmq';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { ConfigService } from '@nestjs/config';
+import { RateLimitService } from 'src/common/rate-limit/rate-limit.service';
 import { setUpHttp } from 'src/http-setup';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
@@ -18,6 +20,8 @@ describe('GET /health', () => {
     const module = await Test.createTestingModule({
       controllers: [HealthController],
       providers: [
+        { provide: RateLimitService, useValue: {} },
+        { provide: ConfigService, useValue: { get: () => false } },
         { provide: PrismaService, useValue: { $queryRaw: queryRaw } },
         { provide: getQueueToken(QUEUE_NAMES.WEBHOOK), useValue: { client: Promise.resolve({ info }) } },
       ],

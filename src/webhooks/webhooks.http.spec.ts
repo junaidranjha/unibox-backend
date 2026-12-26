@@ -1,9 +1,11 @@
+import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { createHmac } from 'node:crypto';
 import request from 'supertest';
 import type { Env } from 'src/config/env.schema';
+import { RateLimitService } from 'src/common/rate-limit/rate-limit.service';
 import { setUpHttp } from 'src/http-setup';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import { UnofficialWebhookController } from './unofficial-webhook.controller';
@@ -19,6 +21,7 @@ const sign = (secret: string, body: string) =>
 describe('webhook routes over HTTP', () => {
   let app: NestExpressApplication;
   const inbox = { accept: jest.fn() };
+  const limits = { check: jest.fn(), hit: jest.fn() };
 
   async function start(values: Partial<Env>) {
     const env: Partial<Env> = { NODE_ENV: 'production', UNOFFICIAL_ENABLED: true, ...values };
@@ -28,6 +31,7 @@ describe('webhook routes over HTTP', () => {
       providers: [
         { provide: WebhookInboxService, useValue: inbox },
         { provide: ConfigService, useValue: config },
+        { provide: RateLimitService, useValue: limits },
         {
           provide: WhatsAppService,
           useValue: new WhatsAppService(config, {} as never, {} as never, {} as never),
@@ -45,7 +49,11 @@ describe('webhook routes over HTTP', () => {
       .set({ 'Content-Type': 'application/json', ...headers })
       .send(body);
 
-  beforeEach(() => inbox.accept.mockReset());
+  beforeEach(() => {
+    inbox.accept.mockReset();
+    limits.check.mockReset().mockResolvedValue(undefined);
+    limits.hit.mockReset().mockResolvedValue(undefined);
+  });
   afterEach(() => app.close());
 
   describe.each(['', '/v1'])('under "%s/webhooks"', (prefix) => {
@@ -103,6 +111,22 @@ describe('webhook routes over HTTP', () => {
     it('rejects unsigned events', async () => {
       await post(`${prefix}/webhooks/whatsapp`, '{}').expect(401);
       await post(`${prefix}/webhooks/unofficial`, '{"sessionId":"s1"}').expect(401);
+      expect(inbox.accept).not.toHaveBeenCalled();
+      expect(limits.hit).toHaveBeenCalledTimes(2);
+    });
+
+    it('counts only refused requests, so real events are never held up', async () => {
+      const signed = { 'X-Hub-Signature-256': sign(META_SECRET, '{}') };
+      await post(`${prefix}/webhooks/whatsapp`, '{}', signed).expect(200);
+      expect(limits.hit).not.toHaveBeenCalled();
+      await post(`${prefix}/webhooks/whatsapp`, JSON.stringify('x'.repeat(5_000_000)), signed).expect(413);
+      expect(limits.hit).toHaveBeenCalledTimes(1);
+    });
+
+    it('turns away a sender that was refused too often', async () => {
+      limits.check.mockRejectedValue(new HttpException('Too many tries', 429));
+      const signed = { 'X-Hub-Signature-256': sign(META_SECRET, '{}') };
+      await post(`${prefix}/webhooks/whatsapp`, '{}', signed).expect(429);
       expect(inbox.accept).not.toHaveBeenCalled();
     });
   });

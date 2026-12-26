@@ -135,7 +135,7 @@ export class UnofficialHistorySyncService {
           apiKey,
         );
       } catch (err) {
-        this.logger.warn(`History fetch for chat ${chat.id} failed: ${(err as Error).message}`);
+        this.logger.warn(`History fetch for a chat of ${numberId} failed: ${(err as Error).message}`);
         continue;
       }
 
