@@ -43,6 +43,12 @@ export class ApprovedMessagesController {
     return this.messages.list(user);
   }
 
+  @HttpCode(204)
+  @Post('seen')
+  seen(@CurrentUser() user: AuthenticatedUser): Promise<void> {
+    return this.messages.seen(user);
+  }
+
   @Roles(Role.OWNER, Role.ADMIN)
   @Post()
   create(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateApprovedMessageDto): Promise<ApprovedMessageDto> {

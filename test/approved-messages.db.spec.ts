@@ -4,6 +4,7 @@ import { ApprovedMessagesController, ApprovedMessagesSwitch } from 'src/approved
 import type { ApprovedMessageDto } from 'src/approved-messages/approved-message.dto';
 import { ApprovedMessagesService } from 'src/approved-messages/approved-messages.service';
 import { ApprovedSyncService } from 'src/approved-messages/approved-sync.service';
+import { DailyLimitService } from 'src/approved-messages/daily-limit.service';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ROLES_KEY } from 'src/common/decorators/roles.decorator';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
@@ -99,7 +100,7 @@ databaseSuite('approved messages', () => {
     const whatsapp = new WhatsAppService(config, new MetaCloudProvider(config), none, none);
     const numbers = new WhatsAppNumbersService(db as never, realtime as never, credentials, none, whatsapp);
     sync = new ApprovedSyncService(config, db as never, whatsapp, credentials, numbers, realtime as never);
-    messages = new ApprovedMessagesService(db as never, whatsapp, sync);
+    messages = new ApprovedMessagesService(db as never, whatsapp, sync, new DailyLimitService(db as never, sync));
     account = new AccountProcessor(db as never, { handleAccountEvent: jest.fn().mockResolvedValue(true) } as never, { handleAccountEvent: jest.fn() } as never, none, sync);
   });
   afterAll(async () => {
@@ -690,8 +691,8 @@ databaseSuite('approved messages', () => {
     });
 
     it('nobody but owners and admins changes anything', () => {
-      const { list, ...changing } = Object.getOwnPropertyDescriptors(ApprovedMessagesController.prototype);
-      expect(Reflect.getMetadata(ROLES_KEY, list.value as object)).toBeUndefined();
+      const { list, seen, ...changing } = Object.getOwnPropertyDescriptors(ApprovedMessagesController.prototype);
+      for (const { value } of [list, seen]) expect(Reflect.getMetadata(ROLES_KEY, value as object)).toBeUndefined();
       for (const [name, { value }] of Object.entries(changing)) {
         if (name !== 'constructor') expect([name, Reflect.getMetadata(ROLES_KEY, value as object)]).toEqual([name, [Role.OWNER, Role.ADMIN]]);
       }

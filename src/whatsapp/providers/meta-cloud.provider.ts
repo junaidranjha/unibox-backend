@@ -6,12 +6,15 @@ import type { IWhatsAppProvider } from './whatsapp-provider.interface';
 import type {
   DownloadedMedia,
   DownloadMediaRequest,
+  MetaLimit,
   MetaPhone,
   MetaTemplate,
   NewMetaTemplate,
   PhoneAppSync,
   SendingHealth,
   SendMediaRequest,
+  SendReactionRequest,
+  SendTemplateRequest,
   SendTextRequest,
   SendTextResponse,
   WhatsAppRoute,
@@ -21,6 +24,9 @@ import {
   fetchFile,
   lookUpMedia,
   sendCloudMedia,
+  sendCloudNumberRequest,
+  sendCloudReaction,
+  sendCloudTemplate,
   sendCloudText,
   type CloudEndpoint,
 } from './cloud-api';
@@ -90,6 +96,13 @@ export class MetaLimitedError extends ServiceUnavailableException {
   }
 }
 
+/** Meta writes TIER_250, TIER_2K, TIER_100K or TIER_UNLIMITED. */
+export function perDayOf(tier: unknown): number | null {
+  if (tier === 'TIER_UNLIMITED') return -1;
+  const [, digits, thousands] = /^TIER_(\d+)(K?)$/.exec(String(tier)) ?? [];
+  return digits ? Number(digits) * (thousands ? 1000 : 1) : null;
+}
+
 @Injectable()
 export class MetaCloudProvider implements IWhatsAppProvider {
   readonly name = 'META' as const;
@@ -123,6 +136,38 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       return { waMessageId: `wamid.stub.${randomUUID()}` };
     }
     return sendCloudMedia(this.endpoint(req), req);
+  }
+
+  async sendNumberRequest(req: SendTextRequest): Promise<SendTextResponse> {
+    if (this.stubMode) {
+      this.logger.debug(`[STUB] ask for a phone number via ${req.phoneNumberId}`);
+      return { waMessageId: `wamid.stub.${randomUUID()}` };
+    }
+    return sendCloudNumberRequest(this.endpoint(req), req);
+  }
+
+  /**
+   * Advertising has its own address since Meta's Marketing Messages API. The other one stops taking it on
+   * 13 October 2027, and for accounts made since 13 April 2027 it never does. For a business that has not accepted
+   * the terms of that API, Meta passes it on to the old one by itself as long as that works:
+   * https://developers.facebook.com/documentation/business-messaging/whatsapp/marketing-messages/overview
+   */
+  async sendTemplate(req: SendTemplateRequest): Promise<SendTextResponse> {
+    if (this.stubMode) {
+      this.logger.debug(`[STUB] send approved message via ${req.phoneNumberId}`);
+      return { waMessageId: `wamid.stub.${randomUUID()}` };
+    }
+    const endpoint = this.endpoint(req);
+    const messagesUrl = req.isAdvertising ? `${this.graphUrl}/${req.phoneNumberId}/marketing_messages` : endpoint.messagesUrl;
+    return sendCloudTemplate({ ...endpoint, messagesUrl }, req);
+  }
+
+  async sendReaction(req: SendReactionRequest): Promise<SendTextResponse> {
+    if (this.stubMode) {
+      this.logger.debug(`[STUB] send reaction via ${req.phoneNumberId}`);
+      return { waMessageId: `wamid.stub.${randomUUID()}` };
+    }
+    return sendCloudReaction(this.endpoint(req), req);
   }
 
   async downloadMedia(req: DownloadMediaRequest): Promise<DownloadedMedia> {
@@ -246,6 +291,16 @@ export class MetaCloudProvider implements IWhatsAppProvider {
     };
   }
 
+  /** The number of an account's time zone in Meta's own list. Null in stub mode. */
+  async timeZoneOf(wabaId: string, accessToken: string): Promise<number | null> {
+    if (this.stubMode) return null;
+    const { timezone_id: id } = await this.graph<{ timezone_id?: string | number }>('GET', wabaId, {
+      accessToken,
+      query: { fields: 'timezone_id' },
+    });
+    return id === undefined || id === '' ? null : Number(id);
+  }
+
   /** Ask Meta to copy names or older chats from the phone. Returns the id Meta's support asks for. */
   async requestPhoneAppSync(
     phoneNumberId: string,
@@ -316,6 +371,24 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       if (!after) return { templates, isComplete: true };
     }
     return { templates, isComplete: false };
+  }
+
+  /**
+   * How many people a day may be written to first. The limit is one for all numbers of a business. Null in stub
+   * mode. https://developers.facebook.com/documentation/business-messaging/whatsapp/messaging-limits
+   */
+  async limitOf(wabaId: string, phoneNumberId: string, accessToken: string): Promise<MetaLimit | null> {
+    if (this.stubMode) return null;
+    const { whatsapp_business_manager_messaging_limit: tier } = await this.graph<{ whatsapp_business_manager_messaging_limit?: string }>(
+      'GET', phoneNumberId, { accessToken, query: { fields: 'whatsapp_business_manager_messaging_limit' } },
+    );
+    const { owner_business_info: owner } = await this.graph<{ owner_business_info?: { id?: string | number } }>(
+      'GET', wabaId, { accessToken, query: { fields: 'owner_business_info' } },
+    ).catch((err: unknown) => {
+      if (err instanceof MetaRefusedError) return { owner_business_info: undefined }; // the limit counts all the same
+      throw err;
+    });
+    return { businessId: owner?.id ? String(owner.id) : null, perDay: perDayOf(tier) };
   }
 
   /** With the id only this one is deleted, not the same name in other languages. */
@@ -403,6 +476,7 @@ export class MetaCloudProvider implements IWhatsAppProvider {
       messagesUrl: `${base}/messages`,
       mediaUrl: `${base}/media`,
       headers: { Authorization: `Bearer ${route.accessToken}` },
+      wantsPlus: true,
     };
   }
 }

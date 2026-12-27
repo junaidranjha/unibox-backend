@@ -7,6 +7,7 @@ import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
+import { FreeRepliesService } from 'src/free-replies/free-replies.service';
 import { MessagesService } from 'src/messages/messages.service';
 import { WebhookProcessor } from 'src/webhooks/webhooks.processor';
 import { NumberBlocksService } from 'src/whatsapp-numbers/number-blocks.service';
@@ -89,11 +90,13 @@ databaseSuite('answering within 24 hours', () => {
     const whatsapp = new WhatsAppService(config, new MetaCloudProvider(config), other as never, other as never);
     chats = new ConversationsService(db as never, { toClientUrl: (_: string, url: string | null) => url } as never, realtime as never);
     const numbers = new WhatsAppNumbersService(db as never, realtime as never, credentials, none, whatsapp);
-    const blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials);
-    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, none, credentials, numbers, blocks);
+    const blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials, new FreeRepliesService(db as never, realtime as never));
+    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, none, credentials, numbers, blocks, none, none);
     live = new WebhookProcessor(
       db as never, chats, new AssignmentsService(db as never, chats, realtime as never), realtime as never, config, none,
-      none, credentials, { add: jest.fn() } as never, { isUnwanted: () => false } as never, numbers, blocks, none,
+      none, credentials, { add: jest.fn() } as never, { isUnwanted: () => false } as never, numbers, blocks,
+      { customerWrote: () => Promise.resolve() } as never, { customerWrote: () => Promise.resolve() } as never,
+      { noteStatus: () => Promise.resolve() } as never, none, none,
     );
   });
   afterAll(async () => {

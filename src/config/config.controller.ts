@@ -24,6 +24,14 @@ export interface PublicConfigDto {
   approvedMessages: {
     enabled: boolean;
   };
+  /** Answering one message, and reacting. */
+  replyTools: {
+    enabled: boolean;
+  };
+  /** Chats with customers who hide their phone number. */
+  hiddenNumbers: {
+    enabled: boolean;
+  };
   threeSixtyDialog: {
     enabled: boolean;
   };
@@ -35,6 +43,15 @@ export interface PublicConfigDto {
   };
   /** Emails about numbers that stopped working. */
   alertEmails: {
+    enabled: boolean;
+  };
+  publicSignup: {
+    enabled: boolean;
+    /** Null: there is nowhere to ask for it. */
+    earlyAccessUrl: string | null;
+  };
+  /** Welcome and away messages. */
+  autoMessages: {
     enabled: boolean;
   };
 }
@@ -59,6 +76,8 @@ export class ConfigController {
       metaDetails: { enabled: this.config.get('META_DETAILS_ENABLED', { infer: true }) },
       coexistence: { enabled: coexistenceWorks(this.config) },
       approvedMessages: { enabled: this.config.get('APPROVED_MESSAGES_ENABLED', { infer: true }) },
+      replyTools: { enabled: this.config.get('REPLY_TOOLS_ENABLED', { infer: true }) },
+      hiddenNumbers: { enabled: this.config.get('HIDDEN_NUMBERS_ENABLED', { infer: true }) },
       threeSixtyDialog: {
         enabled: this.config.get('THREESIXTY_ONBOARDING_ENABLED', { infer: true }),
       },
@@ -72,6 +91,11 @@ export class ConfigController {
       },
       passwordReset: { enabled: mailWorks(this.config) },
       alertEmails: { enabled: alertEmailsOn(this.config) },
+      publicSignup: {
+        enabled: this.config.get('PUBLIC_SIGNUP_ENABLED', { infer: true }),
+        earlyAccessUrl: this.config.get('EARLY_ACCESS_URL', { infer: true }) || null,
+      },
+      autoMessages: { enabled: this.config.get('AUTO_MESSAGES_ENABLED', { infer: true }) },
     };
   }
 }

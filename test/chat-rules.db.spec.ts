@@ -9,6 +9,7 @@ import {
 import { AssignmentsService } from 'src/assignments/assignments.service';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
+import { ImportedChatsService } from 'src/conversations/imported-chats.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import type { ListConversationsQueryDto } from 'src/conversations/dto/conversation.dto';
 import { NotesService } from 'src/conversations/notes.service';
@@ -36,6 +37,7 @@ suite('chat rules on a real database', () => {
   let db: PrismaClient;
   let chats: ConversationsService;
   let notes: NotesService;
+  const alerts = { mentioned: jest.fn() };
   let labels: LabelsService;
   let assignments: AssignmentsService;
   let numbers: WhatsAppNumbersService;
@@ -122,7 +124,7 @@ suite('chat rules on a real database', () => {
       { toClientUrl: (_id: string, stored: string | null) => stored } as never,
       live as never,
     );
-    notes = new NotesService(db as never, chats, live as never);
+    notes = new NotesService(db as never, chats, live as never, alerts as never);
     labels = new LabelsService(db as never, chats);
     assignments = new AssignmentsService(db as never, chats, live as never);
     numbers = new WhatsAppNumbersService(db as never, live as never, noKey, { markChats: jest.fn(), start: jest.fn() } as never, {} as never);
@@ -164,8 +166,40 @@ suite('chat rules on a real database', () => {
       for (const id of [first, second]) {
         expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1 });
         expect(await db.message.count({ where: { conversationId: id, isAutomatic: true } })).toBe(1);
+        // The list goes on showing what the customer asked, at its time.
+        expect(await row(id)).toMatchObject({ lastMessagePreview: 'Are you open?', lastMessageAt: at(0) });
       }
-      expect((await state(first)).lastMessagePreview).toBe('Thanks, we will be right back');
+    });
+
+    it('does not take the place of the question in the list, also when it stood there first', async () => {
+      const [later, alone] = [await chat('5550115'), await chat('5550116')];
+      await phoneSent(later, 'auto-7', 'Thanks, we will be right back', at(4));
+      expect((await row(later)).lastMessagePreview).toBe('Thanks, we will be right back');
+      await receive(later, 'Are you open?', at(2));
+      expect(await row(later)).toMatchObject({ lastMessagePreview: 'Are you open?', lastMessageAt: at(2), unreadCount: 1 });
+      // Nothing but the answer of the phone is left.
+      await receive(alone, 'Are you open?', at(0));
+      await phoneSent(alone, 'auto-8', 'Thanks', at(1));
+      await db.message.deleteMany({ where: { conversationId: alone, isAutomatic: false } });
+      const { id } = await db.message.findFirstOrThrow({ where: { conversationId: alone } });
+      await db.conversation.update({ where: { id: alone }, data: { lastMessageId: id, lastMessagePreview: 'Thanks', lastMessageAt: at(1) } });
+      await receive(alone, 'Hello?', at(1));
+      expect((await row(alone)).lastMessagePreview).toBe('Hello?');
+    });
+
+    it('also when the phone sends its older messages in pieces, the later one first', async () => {
+      const imported = new ImportedChatsService(db as never, chats);
+      const number = await db.whatsAppNumber.findUniqueOrThrow({ where: { id: sales } });
+      const piece = (waMessageId: string, direction: 'INBOUND' | 'OUTBOUND', text: string, timestamp: Date) =>
+        imported.store(
+          number,
+          [{ waId: '5550117', messages: [{ waMessageId, direction, type: MessageType.TEXT, text, status: 'DELIVERED', timestamp } as never] }],
+          { settledAt: at(-10), until: at(30) } as never,
+        );
+      await piece('auto-9', 'OUTBOUND', 'Thanks', at(2));
+      await piece('ask-9', 'INBOUND', 'Are you open?', at(0));
+      const chatOfIt = await db.conversation.findFirstOrThrow({ where: { contact: { waId: '5550117' } } });
+      expect(chatOfIt).toMatchObject({ lastMessagePreview: 'Are you open?', lastMessageAt: at(0) });
     });
 
     it('leaves everything unread that was, also when it comes before the message that caused it', async () => {
@@ -221,7 +255,16 @@ suite('chat rules on a real database', () => {
       await chats.settle([id], missed.settledAt);
       await chats.recordHistory(id, [stored('gap-1', 'INBOUND', at(0)), stored('gap-2', 'OUTBOUND', at(1))], missed);
       await chats.settleHistory(id, missed);
-      expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1 });
+      expect(await state(id)).toMatchObject({ waitingSince: at(0), unreadCount: 1, lastMessagePreview: 'gap-1' });
+    });
+
+    it('is not found by searching, or its words would find every chat', async () => {
+      const id = await chat('5550117');
+      await receive(id, 'Do you sell marmalade?', at(0));
+      await phoneSent(id, 'auto-9', 'Marmalade shop: we are back at nine', at(1));
+      const [found] = await find(owner, { q: 'marmalade' });
+      expect(found).toMatchObject({ id, matchedText: 'Do you sell marmalade?', lastMessagePreview: 'Do you sell marmalade?' });
+      expect(await ids(owner, { q: 'back at nine' })).toEqual([]);
     });
 
     it('answers nobody when older chats are counted as dealt with', async () => {
@@ -312,6 +355,7 @@ suite('chat rules on a real database', () => {
         mentionedUserIds: [sara.userId, omar.userId, stranger.userId, owner.userId],
       });
       expect(note.mentionedUserIds).toEqual([sara.userId]);
+      expect(alerts.mentioned).toHaveBeenLastCalledWith(orgId, note); // so nobody else hears of it either
       expect((await chats.counts(sara)).mentions).toEqual([id]);
       expect((await chats.counts(omar)).mentions).toEqual([]);
 

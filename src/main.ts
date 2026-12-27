@@ -1,12 +1,11 @@
 import 'reflect-metadata';
-import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
-import { setUpHttp } from './http-setup';
+import { setUpHttp, validation } from './http-setup';
 import { CorsIoAdapter } from './realtime/cors-io.adapter';
 import type { Env } from './config/env.schema';
 import { APP_NAME } from 'src/common/brand';
@@ -26,14 +25,7 @@ async function bootstrap(): Promise<void> {
   app.set('trust proxy', config.get('TRUST_PROXY', { infer: true }) ?? 0);
   setUpHttp(app);
 
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  );
+  app.useGlobalPipes(validation());
 
   // On SIGTERM, finish running jobs and requests before stopping.
   app.enableShutdownHooks();

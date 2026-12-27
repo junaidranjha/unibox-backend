@@ -6,14 +6,17 @@ import type {
   DownloadedMedia,
   DownloadMediaRequest,
   SendMediaRequest,
+  SendReactionRequest,
   SendTextRequest,
   SendTextResponse,
   WhatsAppRoute,
 } from '../whatsapp.types';
+import { WhatsAppSendError } from '../send-error';
 import {
   fetchFile,
   lookUpMedia,
   sendCloudMedia,
+  sendCloudReaction,
   sendCloudText,
   type CloudEndpoint,
 } from './cloud-api';
@@ -38,6 +41,19 @@ export class ThreeSixtyDialogProvider implements IWhatsAppProvider {
 
   sendMedia(req: SendMediaRequest): Promise<SendTextResponse> {
     return sendCloudMedia(this.endpoint(req), req);
+  }
+
+  sendTemplate(): Promise<SendTextResponse> {
+    return Promise.reject(new WhatsAppSendError('approved messages not built for 360dialog', 'This number cannot send approved messages.', false));
+  }
+
+  /** Not tried with 360dialog. The app does not offer it. */
+  sendNumberRequest(): Promise<SendTextResponse> {
+    return Promise.reject(new WhatsAppSendError('not supported through 360dialog', 'This number cannot ask for a phone number.', false));
+  }
+
+  sendReaction(req: SendReactionRequest): Promise<SendTextResponse> {
+    return sendCloudReaction(this.endpoint(req), req);
   }
 
   /** 360dialog answers with Meta's file address; the file must be fetched through their own host. */

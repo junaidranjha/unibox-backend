@@ -23,6 +23,7 @@ const KINDS: Record<string, PhoneAppEventKind> = {
   account_update: PhoneAppEventKind.ACCOUNT,
   message_template_status_update: PhoneAppEventKind.ACCOUNT,
   template_category_update: PhoneAppEventKind.ACCOUNT,
+  business_capability_update: PhoneAppEventKind.ACCOUNT,
 };
 
 /** Every change in an event. Null when it is not something we know. */
@@ -141,4 +142,20 @@ export function reactionOf(msg: MetaMessage, receivedAt: Date): { messageId: str
   const at = new Date(Math.min(Number(msg.timestamp), Math.floor(receivedAt.getTime() / 1000)) * 1000);
   if (!messageId || typeof messageId !== 'string' || emoji === undefined || !(at.getTime() > 0)) return null;
   return { messageId, emoji, at };
+}
+
+/** Null when the customer has none. Meta sends it with every message of somebody who does. */
+export const usernameOf = (profile: { username?: string } | undefined): string | null =>
+  (typeof profile?.username === 'string' && profile.username.trim().slice(0, 100)) || null;
+
+/**
+ * The customer's own number, out of the answer to our request for it. Meta: "contact_request — The user shared
+ * their contact information by tapping a REQUEST_CONTACT_INFO button". Any other card can be somebody else's.
+ */
+export function sharedNumber(message: unknown): string | undefined {
+  const { type, contacts } = (message ?? {}) as Partial<MetaMessage>;
+  const [card, ...others] = listOf(contacts);
+  if (type !== 'contacts' || card?.origin !== 'contact_request' || others.length > 0) return undefined;
+  const [phone, ...more] = listOf(card.phones);
+  return more.length ? undefined : digitsOf(phone?.wa_id) || digitsOf(phone?.phone) || undefined;
 }

@@ -146,6 +146,23 @@ export function afterRead(m: Row, found: MetaTemplate, now: Date, lastReadAt: Da
   return settled(m, change, lastReadAt ?? now);
 }
 
+/** Meta counts every approved message of the account as advertising from now on. */
+export function whenAllAreAds(m: Row, at: Date): Change | null {
+  if (!WAS_APPROVED.has(m.status) || m.category !== ApprovedCategory.UTILITY) return null;
+  return settled(m, { category: ApprovedCategory.MARKETING, categoryAt: at }, at);
+}
+
+/**
+ * While that lasts, a change must not make an approved message the cheaper kind, whatever an event or an older list says.
+ * One that is advertising already stays as it is, with the owner's permission.
+ */
+export function whileAllAreAds(m: Row, change: Change, now: Date): Change {
+  const after = { ...m, ...change };
+  if (!WAS_APPROVED.has(after.status) || ![after.category, after.comingCategory].includes(ApprovedCategory.UTILITY)) return change;
+  const { adSince: _s, adAllowedAt: _a, adAllowedById: _b, openedAt: _o, openedById: _p, ...rest } = change;
+  return settled(m, { ...rest, category: ApprovedCategory.MARKETING, comingCategory: null, comingAt: null }, now);
+}
+
 /** Meta's complete list does not have the message. */
 export function whenNotListed(m: Row, now: Date): Change | null {
   if (!m.sentAt || now.getTime() - m.sentAt.getTime() < LISTED_AFTER_MS) return null;

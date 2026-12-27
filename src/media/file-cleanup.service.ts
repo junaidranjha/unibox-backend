@@ -3,6 +3,7 @@ import { Injectable, Logger, type OnApplicationBootstrap } from '@nestjs/common'
 import { Prisma } from '@prisma/client';
 import type { Queue } from 'bullmq';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { STORED_MEDIA_PREFIX } from './media-url.service';
 import { addSoon } from 'src/queues/add-soon';
 import { QUEUE_NAMES } from 'src/queues/queue.constants';
 import { MediaStorageService } from './media-storage.service';
@@ -10,6 +11,8 @@ import { MediaStorageService } from './media-storage.service';
 const HOUR = 60 * 60_000;
 /** Longer than any download or history import that was running when the chat was deleted. */
 const KEEP_MS = 24 * HOUR;
+/** Longer than Meta goes on sending an event again. */
+const KEEP_IDS_MS = 30 * 24 * HOUR;
 
 /**
  * Deletes the files of deleted chats. Which chats is written to the database in the same transaction
@@ -30,7 +33,10 @@ export class FileCleanupService implements OnApplicationBootstrap {
     await this.queue.upsertJobScheduler('hourly', { every: HOUR }, { name: 'files' });
   }
 
-  /** Call before deleting the chats, in the same transaction. `where` is a condition on "Conversation". */
+  /**
+   * Call before deleting the chats, in the same transaction. `where` is a condition on "Conversation". Files that
+   * came to a chat before it was joined to this one are added by the database (trigger "clean_joined_files").
+   */
   async markChats(tx: Prisma.TransactionClient, where: Prisma.Sql): Promise<void> {
     await tx.$executeRaw`INSERT INTO "FileCleanup" ("conversationId")
       SELECT "id" FROM "Conversation" WHERE ${where} ON CONFLICT DO NOTHING`;
@@ -45,11 +51,28 @@ export class FileCleanupService implements OnApplicationBootstrap {
     }
   }
 
+  /** Old user ids that lead to no chat: of customers we never had, or whose chat is deleted. */
+  private async forgetIds(): Promise<void> {
+    await this.prisma.$executeRaw`
+      WITH RECURSIVE used AS (
+        SELECT i."organizationId", i."userId" AS id FROM "CustomerIdChange" i
+          JOIN "Conversation" c ON c."organizationId" = i."organizationId" AND c."customerUserId" = i."userId"
+        UNION
+        SELECT i."organizationId", i."previousUserId" FROM "CustomerIdChange" i JOIN used u ON u."organizationId" = i."organizationId" AND u.id = i."userId"
+      )
+      DELETE FROM "CustomerIdChange" i WHERE i."createdAt" < ${new Date(Date.now() - KEEP_IDS_MS)}
+        AND NOT EXISTS (SELECT FROM used u WHERE u."organizationId" = i."organizationId" AND u.id = i."userId")`;
+  }
+
   /** Runs in the queue. */
   async run(): Promise<void> {
+    await this.forgetIds();
     const chats = await this.prisma.fileCleanup.findMany();
     if (!chats.length) return;
-    const deleted = await this.storage.removeOfConversations(chats.map((c) => c.conversationId));
+    // Mostly chats. A single file has its own name, which starts with the chat (see mergeCopies).
+    const [files, ids] = [chats.filter((c) => c.conversationId.includes('_')), chats.filter((c) => !c.conversationId.includes('_'))];
+    for (const f of files) await this.storage.remove(`${STORED_MEDIA_PREFIX}${f.conversationId}`);
+    const deleted = files.length + (await this.storage.removeOfConversations(ids.map((c) => c.conversationId)));
     await this.prisma.fileCleanup.deleteMany({
       where: { createdAt: { lt: new Date(Date.now() - KEEP_MS) } },
     });

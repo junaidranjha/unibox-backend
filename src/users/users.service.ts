@@ -12,6 +12,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { EmailAddressService } from 'src/auth/email-address.service';
 import { AuthService, cancelInvites } from 'src/auth/auth.service';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
+import { isTimeZone } from 'src/common/clock';
 import type { Env } from 'src/config/env.schema';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { closeAccount, leaveWorkspace, lockUser } from './close-account';
@@ -63,6 +64,7 @@ export class UsersService {
         id: membershipId,
         OR: [{ lastActiveAt: null }, { lastActiveAt: { lt: new Date(Date.now() - ACTIVE_EVERY_MS) } }],
       },
+      // Times are shown in UTC as long as we know no name.
       data: { lastActiveAt: new Date(), ...(timeZone && isTimeZone(timeZone) ? { timeZone } : {}) },
     });
   }
@@ -225,15 +227,6 @@ export class UsersService {
       }, DELETE_TX),
     );
     this.sessionEvents.revoke({ userId: user.userId });
-  }
-}
-
-/** Browsers can know names that this server does not. Times are then shown in UTC. */
-function isTimeZone(name: string): boolean {
-  try {
-    return !!new Intl.DateTimeFormat('en', { timeZone: name });
-  } catch {
-    return false;
   }
 }
 

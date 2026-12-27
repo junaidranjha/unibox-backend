@@ -1,4 +1,4 @@
-import { VersioningType, type RawBodyRequest } from '@nestjs/common';
+import { ValidationPipe, VersioningType, type RawBodyRequest } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { json, type NextFunction, type Request, type Response } from 'express';
@@ -19,6 +19,15 @@ const refusedWebhooks = (ip = ''): Limit[] => [
 /** PostgreSQL cannot store the NUL character, so one in a message would make saving it fail. */
 const withoutNul = (_key: string, value: unknown): unknown =>
   typeof value === 'string' ? value.replace(/\0/g, '') : value;
+
+/** How every request is checked. Texts become the type of the field: see `AsSent` for yes/no fields. */
+export const validation = (): ValidationPipe =>
+  new ValidationPipe({
+    whitelist: true,
+    forbidNonWhitelisted: true,
+    transform: true,
+    transformOptions: { enableImplicitConversion: true },
+  });
 
 /** Body parsing and public paths. Shared with the HTTP tests, because the order matters. */
 export function setUpHttp(app: NestExpressApplication): void {

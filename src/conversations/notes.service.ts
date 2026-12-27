@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { LiveAlertsService } from 'src/alerts/live-alerts.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { findConversationViewers } from './conversation-viewers';
 import { ConversationsService } from './conversations.service';
@@ -24,6 +25,7 @@ export class NotesService {
     private readonly prisma: PrismaService,
     private readonly conversations: ConversationsService,
     private readonly realtime: RealtimeGateway,
+    private readonly alerts: LiveAlertsService,
   ) {}
 
   /** The newest notes of a chat, oldest first. */
@@ -40,12 +42,12 @@ export class NotesService {
 
   async create(
     user: AuthenticatedUser,
-    conversationId: string,
+    chatId: string,
     dto: CreateNoteDto,
   ): Promise<NoteDto> {
     const text = dto.text.trim();
     if (!text) throw new BadRequestException('Write something first');
-    await this.conversations.loadAccessible(user, conversationId);
+    const { id: conversationId } = await this.conversations.loadCurrent(user, chatId);
 
     // Mentioning someone does not give them access, so keep only those who can open the chat.
     const viewers = new Set((await this.mentionableIn(user, conversationId)).map((v) => v.userId));
@@ -64,6 +66,7 @@ export class NotesService {
     const created = toDto(note);
     this.realtime.emitNoteCreated(user.organizationId, created);
     await this.conversations.publish(conversationId);
+    await this.alerts.mentioned(user.organizationId, created);
     return created;
   }
 

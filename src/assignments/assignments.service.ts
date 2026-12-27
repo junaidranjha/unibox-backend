@@ -7,6 +7,7 @@ import {
 import { Role, type Conversation } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
+import { dropRemindersOfOthers } from 'src/conversations/reminder';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { ConversationDto } from 'src/conversations/dto/conversation.dto';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
@@ -31,7 +32,7 @@ export class AssignmentsService {
       if (!targetUserId) throw new ForbiddenException('Choose who gets this chat');
       if (targetUserId !== actor.userId) return this.handOver(actor, conv, targetUserId);
       await this.claim(actor, conv);
-      return this.conversations.publish(conv.id);
+      return this.announce(actor, conv.id, null);
     }
 
     const userId =
@@ -56,9 +57,11 @@ export class AssignmentsService {
         userId,
         assignedById: actor.userId,
         assignedAt: new Date(),
+        isAutomatic: false,
         ...(before?.userId === userId ? {} : { isNew: userId !== actor.userId }),
       },
     });
+    await dropRemindersOfOthers(this.prisma, conversationId, userId);
     return this.announce(actor, conv.id, before?.userId === userId ? null : userId);
   }
 
@@ -81,7 +84,7 @@ export class AssignmentsService {
     }
     await this.assertMember(actor.organizationId, userId);
 
-    const given = { userId, assignedById: actor.userId, assignedAt: new Date(), isNew: true };
+    const given = { userId, assignedById: actor.userId, assignedAt: new Date(), isNew: true, isAutomatic: false };
     let { count } = await this.prisma.conversationAssignment.updateMany({
       where: { conversationId: conv.id, userId: actor.userId },
       data: given,
@@ -101,6 +104,7 @@ export class AssignmentsService {
       }
     }
     if (count === 0) throw new ForbiddenException('This chat is no longer yours, so it was not handed over.');
+    await dropRemindersOfOthers(this.prisma, conv.id, userId);
     return this.announce(actor, conv.id, userId);
   }
 
@@ -110,7 +114,10 @@ export class AssignmentsService {
     conversationId: string,
     newHolder: string | null,
   ): Promise<ConversationDto> {
-    const conversation = await this.conversations.publish(conversationId);
+    const before = await this.conversations.publish(conversationId);
+    // Not returned: the one who gave it away may have no access to what it was joined with.
+    const id = await this.conversations.joinIfWaiting(actor.organizationId, conversationId, true);
+    const conversation = id === conversationId ? before : await this.conversations.publish(id);
     if (newHolder && newHolder !== actor.userId) {
       const giver = await this.prisma.user.findUnique({
         where: { id: actor.userId },
@@ -121,7 +128,7 @@ export class AssignmentsService {
         assignedByName: giver?.name ?? 'A teammate',
       });
     }
-    return conversation;
+    return before;
   }
 
   private async assertMember(organizationId: string, userId: string): Promise<void> {
@@ -144,7 +151,7 @@ export class AssignmentsService {
       await this.prisma.conversationAssignment.deleteMany({ where: { conversationId } });
     }
     // No access check on purpose: an agent who releases a chat may lose sight of it, still a success.
-    return this.conversations.publish(conv.id);
+    return this.announce(actor, conv.id, null);
   }
 
   /**
@@ -185,7 +192,7 @@ export class AssignmentsService {
 
     const reclaimed = await this.prisma.conversationAssignment.updateMany({
       where: { conversationId: conv.id, userId: actor.userId },
-      data: { assignedById: actor.userId, assignedAt: new Date() },
+      data: { assignedById: actor.userId, assignedAt: new Date(), isAutomatic: false },
     });
     if (reclaimed.count === 0) {
       throw new ForbiddenException('Conversation is already assigned to someone else');

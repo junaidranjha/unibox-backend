@@ -53,6 +53,10 @@ export class AuthService {
 
   async signup(dto: SignupDto, ip: string): Promise<AuthResponseDto> {
     await this.limits.hit(signupLimits(ip));
+    // Before anything is looked up, so the answer does not show which emails exist.
+    if (!this.isSignupOpen()) {
+      throw new ForbiddenException(`${APP_NAME} is not open yet. If you were invited, use the link you were sent.`);
+    }
     const existing = await this.prisma.user.findUnique({
       where: { email: dto.email.toLowerCase() },
       include: { memberships: { select: { id: true }, take: 1 } },
@@ -101,10 +105,16 @@ export class AuthService {
     const membership = user.memberships[0];
     if (!membership) {
       throw new ForbiddenException(
-        'You no longer belong to a workspace. Ask for a new invite, or create a workspace with this email and password.',
+        this.isSignupOpen()
+          ? 'You no longer belong to a workspace. Ask for a new invite, or create a workspace with this email and password.'
+          : 'You no longer belong to a workspace. Ask for a new invite.',
       );
     }
     return this.buildAuthResponse(user, membership, membership.organization.name);
+  }
+
+  private isSignupOpen(): boolean {
+    return this.config.get('PUBLIC_SIGNUP_ENABLED', { infer: true });
   }
 
   /**

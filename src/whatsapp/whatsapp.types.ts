@@ -17,6 +17,8 @@ export interface MetaWebhookValue {
   waba_info?: { waba_id?: string; partner_app_id?: string };
   disconnection_info?: { reason?: string; initiated_by?: string };
   restriction_info?: Array<{ restriction_type?: string; expiration?: number | string }>; // unix seconds
+  /** Which rule was broken. */
+  violation_info?: { violation_type?: string };
   ban_info?: { waba_ban_state?: string; waba_ban_date?: string };
   // Events about a template. The language is written with a hyphen here, and with _ everywhere else.
   message_template_id?: number | string;
@@ -60,7 +62,13 @@ export interface MetaMessage extends MetaMessageContent {
   type: string;
   errors?: Array<{ code: number }>;
   /** A notice about the customer: `user_changed_number` or `user_changed_user_id`. */
-  system?: { type?: string };
+  system?: {
+    type?: string;
+    /** The new number, left out when Meta may not share it. */
+    wa_id?: string;
+    user_id?: string;
+    previous_user_id?: string;
+  };
   /** Without an emoji the reaction was taken back. */
   reaction?: { message_id?: string; emoji?: string };
   revoke?: { original_message_id?: string };
@@ -73,7 +81,7 @@ export interface MetaMessage extends MetaMessageContent {
 export interface MetaHistoryChunk {
   metadata?: { phase?: number; chunk_order?: number; progress?: number };
   /** `id` is the customer's phone number, left out when Meta may not share it. */
-  threads?: Array<{ id?: string; context?: { wa_id?: string }; messages?: MetaMessage[] }>;
+  threads?: Array<{ id?: string; context?: { wa_id?: string; user_id?: string; username?: string }; messages?: MetaMessage[] }>;
   errors?: Array<{ code: number }>;
 }
 
@@ -81,7 +89,7 @@ export interface MetaHistoryChunk {
 export interface MetaContactChange {
   type: string;
   action: 'add' | 'remove';
-  contact?: { full_name?: string; first_name?: string; phone_number?: string };
+  contact?: { full_name?: string; first_name?: string; phone_number?: string; user_id?: string };
   metadata?: { timestamp?: string }; // unix seconds
 }
 
@@ -109,7 +117,16 @@ export interface MetaMessageStatus {
   status: 'sent' | 'delivered' | 'read' | 'failed';
   timestamp: string;
   recipient_id?: string; // left out when Meta may not share the phone number
+  recipient_user_id?: string;
   errors?: Array<{ code: number; title: string; message: string }>;
+  /** Only in some of the events of a message: that it was sent, or that it was delivered or read. */
+  pricing?: MetaPricing;
+}
+
+export interface MetaPricing {
+  type?: string; // regular, free_customer_service, free_entry_point…
+  category?: string; // "service" for a reply in our own words, or the kind of an approved message
+  subtype?: string; // why a reply is free: free_tier or paid_exempt
 }
 
 export interface WhatsAppRoute {
@@ -120,24 +137,54 @@ export interface WhatsAppRoute {
   accessToken: string; // Meta token OR 360dialog D360-API-KEY OR UNOFFICIAL gateway per-session API key
 }
 
+/** A phone number, E.164 without the +. Or WhatsApp's id of a customer who hides theirs, on official numbers only. */
+export type Address = string | { userId: string };
+
+/** Asked at the last moment, so that nothing goes to a number that stopped being the customer's meanwhile. */
+export type AddressNow = Address | (() => Promise<Address>);
+
 export interface SendTextRequest extends WhatsAppRoute {
-  to: string; // E.164 without the +
+  to: AddressNow;
   body: string;
+  /** WhatsApp id of the message to quote. Not for QR numbers. */
+  replyTo?: string;
+}
+
+/** An approved message, by its name at Meta. */
+export interface SendTemplateRequest extends WhatsAppRoute {
+  to: AddressNow;
+  name: string;
+  language: string;
+  /** For its blanks, in their order. */
+  values: string[];
+  /** Meta counts it as MARKETING right now, and takes that at another address. */
+  isAdvertising: boolean;
+}
+
+export interface SendReactionRequest extends WhatsAppRoute {
+  to: AddressNow;
+  /** WhatsApp id of the customer's message. */
+  messageId: string;
+  /** Null takes the reaction back. */
+  emoji: string | null;
 }
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'document';
 
 export interface SendMediaRequest extends WhatsAppRoute {
-  to: string;
+  to: AddressNow;
   kind: MediaKind;
   data: Buffer;
   mimeType: string;
   fileName?: string;
   caption?: string;
+  replyTo?: string;
 }
 
 export interface SendTextResponse {
   waMessageId: string;
+  /** The customer's own id. For some countries, such as Mexico, it differs from the number we sent to. */
+  waId?: string;
 }
 
 export interface DownloadMediaRequest extends WhatsAppRoute {
@@ -166,6 +213,13 @@ export interface SendingHealth {
   canSend: boolean;
   isUnlimited: boolean;
   codes: number[];
+}
+
+/** Whose an account is, and how many people a day its numbers may write to first. */
+export interface MetaLimit {
+  businessId: string | null;
+  /** -1: no limit. */
+  perDay: number | null;
 }
 
 /** What Meta copies from the WhatsApp Business app, in the order it must be asked for. */

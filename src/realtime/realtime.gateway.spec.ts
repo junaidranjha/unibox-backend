@@ -1,4 +1,5 @@
 import { Role } from '@prisma/client';
+import type { LiveAlertDto } from 'src/alerts/dto/live-alert.dto';
 import type { ConversationDto, MessageDto } from 'src/conversations/dto/conversation.dto';
 import { SessionEventsService } from 'src/common/session-events/session-events.service';
 import { RealtimeGateway } from './realtime.gateway';
@@ -112,6 +113,12 @@ describe('RealtimeGateway', () => {
       expect(sent).toEqual([
         { rooms: rooms('other'), event: 'conversation.assigned', payload: given },
       ]);
+    });
+
+    it('sends an alert to one person', () => {
+      const alert = { kind: 'MESSAGE', conversationId: 'c1' } as LiveAlertDto;
+      gateway.emitAlert('org1', 'staff', alert);
+      expect(sent).toEqual([{ rooms: rooms('staff'), event: 'alert', payload: alert }]);
     });
 
     it('never emits to an empty room list, which Socket.IO would broadcast', async () => {

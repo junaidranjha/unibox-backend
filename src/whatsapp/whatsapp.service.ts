@@ -10,12 +10,15 @@ import type { IWhatsAppProvider } from './providers/whatsapp-provider.interface'
 import type {
   DownloadedMedia,
   DownloadMediaRequest,
+  MetaLimit,
   MetaPhone,
   MetaTemplate,
   NewMetaTemplate,
   PhoneAppSync,
   SendingHealth,
   SendMediaRequest,
+  SendReactionRequest,
+  SendTemplateRequest,
   SendTextRequest,
   SendTextResponse,
 } from './whatsapp.types';
@@ -67,6 +70,18 @@ export class WhatsAppService {
     return this.providers[req.provider].sendMedia(req);
   }
 
+  sendNumberRequest(req: SendTextRequest): Promise<SendTextResponse> {
+    return this.providers[req.provider].sendNumberRequest(req);
+  }
+
+  sendTemplate(req: SendTemplateRequest): Promise<SendTextResponse> {
+    return this.providers[req.provider].sendTemplate(req);
+  }
+
+  sendReaction(req: SendReactionRequest): Promise<SendTextResponse> {
+    return this.providers[req.provider].sendReaction(req);
+  }
+
   /** Fetch a file a customer sent. */
   downloadMedia(req: DownloadMediaRequest): Promise<DownloadedMedia> {
     return this.providers[req.provider].downloadMedia(req);
@@ -111,6 +126,10 @@ export class WhatsAppService {
     return this.meta.sendingHealth(phoneNumberId, accessToken);
   }
 
+  timeZoneAtMeta(wabaId: string, accessToken: string): Promise<number | null> {
+    return this.meta.timeZoneOf(wabaId, accessToken);
+  }
+
   requestPhoneAppSync(phoneNumberId: string, accessToken: string, what: PhoneAppSync): Promise<string | null> {
     return this.meta.requestPhoneAppSync(phoneNumberId, accessToken, what);
   }
@@ -125,6 +144,10 @@ export class WhatsAppService {
 
   metaTemplatesOf(wabaId: string, accessToken: string): Promise<{ templates: MetaTemplate[]; isComplete: boolean } | null> {
     return this.meta.templatesOf(wabaId, accessToken);
+  }
+
+  metaLimitOf(wabaId: string, phoneNumberId: string, accessToken: string): Promise<MetaLimit | null> {
+    return this.meta.limitOf(wabaId, phoneNumberId, accessToken);
   }
 
   deleteMetaTemplate(wabaId: string, accessToken: string, id: string, name: string): Promise<void> {

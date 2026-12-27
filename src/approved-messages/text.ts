@@ -20,6 +20,23 @@ export function toTemplate(text: string, examples: Record<string, string>): { te
   return { text: text.replace(BLANK, () => `{{${++i}}}`), examples: namesIn(text).map((name) => examples[name]) };
 }
 
+/** What goes into the blanks, by their names. Meta takes no line breaks, tabs or many spaces there. */
+export function cleanValues(text: string, given: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(
+    blanksOf(text).map((blank) => {
+      const value = Object.hasOwn(given, blank) ? given[blank] : '';
+      return [blank, typeof value === 'string' ? value.replace(/[\s\0]+/g, ' ').trim() : ''];
+    }),
+  );
+}
+
+/** The text that the customer gets. */
+export const filledIn = (text: string, values: Record<string, string>): string =>
+  text.replace(BLANK, (_, name: string) => values[name.trim()] ?? '');
+
+/** The same for Meta, which wants one for each place. */
+export const inOrder = (text: string, values: Record<string, string>): string[] => namesIn(text).map((name) => values[name] ?? '');
+
 /** Two texts that Meta counts as the same: how the blanks are called makes no difference to it. */
 export const sameWords = (a: string, b: string): boolean => words(a) === words(b);
 const words = (text: string): string => text.replace(BLANK, '#').replace(/\s+/g, ' ').trim().toLowerCase();

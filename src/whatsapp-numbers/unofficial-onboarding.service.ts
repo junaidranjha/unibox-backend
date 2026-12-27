@@ -119,6 +119,8 @@ export class UnofficialOnboardingService {
     displayName: string;
     displayPhone: string;
     engine?: 'BAILEYS' | 'WWEBJS';
+    /** Who accepted that WhatsApp may block the number. */
+    riskAcceptedById: string;
   }): Promise<WhatsAppNumberDto> {
     this.assertEnabled();
     const apiKey = this.config.get('UNOFFICIAL_GATEWAY_API_KEY', { infer: true });
@@ -144,6 +146,7 @@ export class UnofficialOnboardingService {
         accessToken: this.stubMode ? 'stub' : apiKey,
         engine: params.engine ?? null,
         isConnected: false,
+        riskAcceptedById: params.riskAcceptedById,
       });
     } catch (err) {
       // For example, somebody added the same phone at this moment. Nobody would use the session.
@@ -473,7 +476,8 @@ export class UnofficialOnboardingService {
     return number;
   }
 
-  private assertEnabled(): void {
+  /** Before anything else is asked or saved. */
+  assertEnabled(): void {
     if (!this.config.get('UNOFFICIAL_ENABLED', { infer: true })) {
       throw new ServiceUnavailableException('QR-linked numbers are turned off on this server');
     }

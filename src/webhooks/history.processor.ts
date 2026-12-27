@@ -1,9 +1,12 @@
 import { InjectQueue, Processor } from '@nestjs/bullmq';
+import { ConfigService } from '@nestjs/config';
 import { MessageDirection, MessageStatus, MessageType, WhatsAppProvider, type WhatsAppNumber } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
 import type { Queue } from 'bullmq';
 import { createHash } from 'node:crypto';
+import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
+import { isKnown } from 'src/conversations/customer-identity';
 import { ImportedChatsService, type HistoricalMessage, type ImportedChat } from 'src/conversations/imported-chats.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { QUEUE_NAMES, type MediaJobData, type WebhookEventData } from 'src/queues/queue.constants';
@@ -11,7 +14,7 @@ import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { LAST_SECOND, MAX_PUBLISHED, PhoneImportService } from 'src/whatsapp-numbers/phone-import.service';
 import type { MetaHistoryChunk, MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
-import { cloudChanges, cloudProviders, digitsOf, extractContent, listOf, reactionOf } from './cloud-events';
+import { cloudChanges, cloudProviders, digitsOf, extractContent, listOf, reactionOf, usernameOf } from './cloud-events';
 import { SavedEventWorker, type Rest } from './saved-event.worker';
 import { WebhookInboxService } from './webhook-inbox.service';
 
@@ -41,6 +44,7 @@ export class HistoryProcessor extends SavedEventWorker {
     private readonly phoneApp: PhoneAppService,
     @InjectQueue(QUEUE_NAMES.MEDIA) private readonly mediaQueue: Queue<MediaJobData>,
     protected readonly inbox: WebhookInboxService,
+    private readonly config: ConfigService<Env, true>,
   ) {
     super();
   }
@@ -88,9 +92,12 @@ export class HistoryProcessor extends SavedEventWorker {
       const sent = oldestFirst(listOf(thread?.messages));
       reactions.push(...sent.filter(isReaction));
       const all = sent.filter((m) => !isReaction(m));
-      const messages = waId ? all.flatMap((m) => toHistorical(m, own) ?? []) : [];
+      const userId = thread?.context?.user_id;
+      const isShown = !!waId || (!!userId && (await this.isShown(number, userId)));
+      const messages = isShown ? all.flatMap((m) => toHistorical(m, own) ?? []) : [];
       skipped += all.length - messages.length;
-      if (messages.length > 0) chats.push({ waId, messages });
+      const username = userId ? usernameOf(thread.context) : undefined;
+      if (messages.length > 0) chats.push({ waId, userId, username, messages });
     }
     skipped += await this.store(number, chats);
     for (const msg of reactions) await this.react(number, msg, own, receivedAt);
@@ -99,6 +106,11 @@ export class HistoryProcessor extends SavedEventWorker {
       skipped,
       progress: Number(chunk.metadata?.progress) || 0,
     });
+  }
+
+  /** Without a phone number. As for live messages: see customerOf in the webhooks processor. */
+  private async isShown(number: WhatsAppNumber, userId: string): Promise<boolean> {
+    return this.config.get('HIDDEN_NUMBERS_ENABLED', { infer: true }) || isKnown(this.prisma, number.organizationId, userId);
   }
 
   /** Not a message of its own. The message it is about can be in a piece that comes later. */
@@ -113,9 +125,9 @@ export class HistoryProcessor extends SavedEventWorker {
   /** Returns how many messages could not be stored. */
   private async store(number: WhatsAppNumber, chats: ImportedChat<OldMessage>[]): Promise<number> {
     if (chats.length === 0) return 0;
-    const withoutFiles = chats.map(({ waId, messages }) => ({
-      waId,
-      messages: messages.map(({ mediaId: _, ...m }) => m),
+    const withoutFiles = chats.map((chat) => ({
+      ...chat,
+      messages: chat.messages.map(({ mediaId: _, ...m }) => m),
     }));
     const { changed, unreadable } = await this.importedChats.store(
       number,
@@ -140,13 +152,16 @@ export class HistoryProcessor extends SavedEventWorker {
       await this.fetchLater(completed.id, mediaId);
       this.realtime.emitMessageUpdated(number.organizationId, number.id, {
         conversationId: completed.conversationId,
-        message: this.conversations.messageToDto(completed),
+        message: await this.conversations.messageToDto(completed),
       });
       await this.conversations.publish(completed.conversationId);
       return;
     }
-    const waId = digitsOf(message.direction === MessageDirection.OUTBOUND ? msg.to : msg.from);
-    if (waId && waId !== own) await this.store(number, [{ waId, messages: [file] }]);
+    const isSent = message.direction === MessageDirection.OUTBOUND;
+    const waId = digitsOf(isSent ? msg.to : msg.from);
+    const userId = isSent ? msg.to_user_id : msg.from_user_id;
+    if (waId === own || !(waId || (userId && (await this.isShown(number, userId))))) return;
+    await this.store(number, [{ waId, userId, messages: [file] }]);
   }
 
   /** Looks up what is stored without its file, so that a repeat also fetches what an earlier try did not. */

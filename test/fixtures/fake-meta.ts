@@ -40,6 +40,11 @@ export class FakeMeta {
   onRequest: ((call: string) => Promise<unknown> | void) | null = null;
   /** Called after a message is accepted. */
   onSend?: (phoneNumberId: string, message: Record<string, unknown>, id: string) => void;
+  /** How many people a day may be written to first, and whose the accounts are. Null: it does not say. */
+  tier: string | null = 'TIER_250';
+  businessId: string | null = '900';
+  /** Customers whose own id is not the number we send to. */
+  waIds = new Map<string, string>();
   private server?: Server;
   private serial = 0;
 
@@ -69,6 +74,9 @@ export class FakeMeta {
     this.codes.set(code, wabaId);
     return code;
   }
+
+  /** By account, as Meta writes them. */
+  readonly timeZones = new Map<string, string>();
 
   /** The customer presses "Disconnect Account" in the app: the saved access stops working. */
   endAccess(wabaId: string): void {
@@ -132,6 +140,9 @@ export class FakeMeta {
       account.subscribed = req.method === 'POST';
       return send(200, { success: true });
     }
+    if (!what && id === wabaId && url.searchParams.get('fields') === 'timezone_id') {
+      return send(200, { id, timezone_id: this.timeZones.get(id) ?? '58' }); // Europe/London
+    }
     if (what === 'message_templates' && id === wabaId) {
       const sent = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
       const { weak } = this.templates;
@@ -139,20 +150,28 @@ export class FakeMeta {
       if (!answer) return void res.destroy();
       return isRefusal(answer) ? refuse(answer.status, answer.code, answer.subcode) : send(200, answer);
     }
+    if (!what && id === wabaId) return send(200, { id, ...(this.businessId && { owner_business_info: { name: 'Example', id: this.businessId } }) });
     const phone = account.phones.find((p) => p.id === id);
     if (!phone) return refuse(400, 100, 33);
     if (!what && url.searchParams.get('fields') === 'health_status') {
       return send(200, { id, health_status: this.health.get(id) ?? { can_send_message: 'AVAILABLE', entities: [] } });
     }
+    if (!what && url.searchParams.get('fields') === 'whatsapp_business_manager_messaging_limit') {
+      return send(200, { id, ...(this.tier && { whatsapp_business_manager_messaging_limit: this.tier }) });
+    }
     if (!what) return send(200, { id, is_on_biz_app: phone.is_on_biz_app, platform_type: phone.platform_type });
+    if (what === 'media') return send(200, { id: `file-${++this.serial}` }); // a form with a file, not JSON
     const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
     if (what === 'smb_app_data') {
       this.syncs.push(`${id} ${String(body.sync_type)}`);
       return send(200, { messaging_product: 'whatsapp', request_id: `request-${++this.serial}` });
     }
-    if (what === 'messages') {
+    if (what === 'messages' || what === 'marketing_messages') {
+      const refusal = body.type === 'template' ? this.templates.refusalOf(wabaId, what, body.template as never) : what === 'messages' ? null : 100;
+      if (refusal) return refuse(400, refusal);
       const messageId = `wamid.fake.${++this.serial}`;
-      send(200, { messaging_product: 'whatsapp', messages: [{ id: messageId }] });
+      const waId = this.waIds.get(String(body.to).replace('+', ''));
+      send(200, { messaging_product: 'whatsapp', ...(waId && { contacts: [{ input: body.to, wa_id: waId }] }), messages: [{ id: messageId }] });
       this.onSend?.(id, body, messageId);
       return;
     }

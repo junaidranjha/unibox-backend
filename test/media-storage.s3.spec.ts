@@ -121,8 +121,15 @@ if (endpoint && !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)) {
   }, 30_000);
 
   it('deletes all files of the given chats and no others', async () => {
-    const save = (chat: string, n: number): Promise<string[]> =>
-      Promise.all(Array.from({ length: n }, () => storage.save(chat, Buffer.from('x'), 'image/png')));
+    // Not all at once: on a busy computer some would wait too long for a connection.
+    const save = async (chat: string, n: number): Promise<string[]> => {
+      const names: string[] = [];
+      while (names.length < n) {
+        const some = Array.from({ length: Math.min(50, n - names.length) }, () => storage.save(chat, Buffer.from('x'), 'image/png'));
+        names.push(...(await Promise.all(some)));
+      }
+      return names;
+    };
     await save('many', 1005); // S3 lists and deletes 1000 at a time
     await save('two', 2);
     const [other] = await save('many2', 1);

@@ -144,7 +144,7 @@ function toHtml({ title, lines, facts = [], button, link }: Omit<Mail, 'to' | 's
   );
   const action =
     button &&
-    `<p style="margin:0 0 16px"><a href="${escape(button.url)}" style="display:inline-block;padding:10px 20px;border-radius:999px;background:#0f7038;color:#ffffff;text-decoration:none;font-weight:600">${escape(button.label)}</a></p>
+    `<p style="margin:0 0 16px"><a href="${escape(button.url)}" style="display:inline-block;padding:10px 20px;border-radius:999px;background:#1c1206;color:#ffffff;text-decoration:none;font-weight:600">${escape(button.label)}</a></p>
 <p style="margin:0 0 16px;font-size:13px;color:#6e6e73">If the button does not work, open this link:<br><a href="${escape(button.url)}" style="color:#6e6e73;word-break:break-all">${escape(button.url)}</a></p>`;
   const small = link && `<p style="margin:0 0 16px;font-size:13px"><a href="${escape(link.url)}" style="color:#6e6e73">${escape(link.label)}</a></p>`;
   return `<!doctype html><html lang="en"><body style="margin:0;padding:24px;font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#1d1d1f;background:#ffffff"><div style="max-width:480px">

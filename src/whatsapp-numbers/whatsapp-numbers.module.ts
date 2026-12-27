@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConversationsModule } from 'src/conversations/conversations.module';
+import { FreeRepliesModule } from 'src/free-replies/free-replies.module';
 import { MediaModule } from 'src/media/media.module';
 import { RealtimeModule } from 'src/realtime/realtime.module';
 import { EmbeddedSignupService } from './embedded-signup.service';
@@ -18,7 +19,7 @@ import { WhatsAppNumbersController } from './whatsapp-numbers.controller';
 import { WhatsAppNumbersService } from './whatsapp-numbers.service';
 
 @Module({
-  imports: [ConversationsModule, MediaModule, RealtimeModule],
+  imports: [ConversationsModule, FreeRepliesModule, MediaModule, RealtimeModule],
   providers: [
     WhatsAppNumbersService,
     EmbeddedSignupService,

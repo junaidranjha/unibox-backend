@@ -3,9 +3,10 @@ import { isQuiet, type QuietDay } from './quiet-hours';
 const LONDON = 'Europe/London';
 const quiet = (days: Partial<QuietDay>[], at: string, timeZone: string | null = LONDON, quietKind = 'DAYS') =>
   isQuiet(
-    { email: true, quiet: quietKind as never, quietDays: days.map((d) => ({ all: false, until: '08:00', from: '20:00', to: '08:00', ...d })) as never },
+    { quiet: quietKind as never, quietDays: days.map((d) => ({ all: false, until: '08:00', from: '20:00', to: '08:00', ...d })) as never },
     timeZone,
     new Date(at),
+    null,
   );
 const [SUN, MON, FRI, SAT] = [0, 1, 5, 6].map((day) => ({ day }));
 

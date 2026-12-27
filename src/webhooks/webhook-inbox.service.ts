@@ -5,8 +5,10 @@ import {
   type OnApplicationBootstrap,
   type OnModuleDestroy,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PhoneAppEventKind, type Prisma } from '@prisma/client';
 import type { Queue } from 'bullmq';
+import type { Env } from 'src/config/env.schema';
 import { HOLD_MS } from 'src/conversations/held-names';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
@@ -16,6 +18,7 @@ import {
   type WebhookJobData,
 } from 'src/queues/queue.constants';
 import { cloudChanges, phoneNumberIds, splitByKind } from './cloud-events';
+import { playIn } from './messages-without-number';
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -41,6 +44,7 @@ export class WebhookInboxService implements OnApplicationBootstrap, OnModuleDest
     @InjectQueue(QUEUE_NAMES.WEBHOOK) live: Queue<WebhookJobData>,
     @InjectQueue(QUEUE_NAMES.HISTORY) history: Queue<WebhookJobData>,
     @InjectQueue(QUEUE_NAMES.ACCOUNT) account: Queue<WebhookJobData>,
+    private readonly config: ConfigService<Env, true>,
   ) {
     this.queues = { LIVE: live, HISTORY: history, CONTACTS: history, ACCOUNT: account };
   }
@@ -113,6 +117,7 @@ export class WebhookInboxService implements OnApplicationBootstrap, OnModuleDest
     this.sweeping = true;
     try {
       await this.forgetOld();
+      if (this.config.get('HIDDEN_NUMBERS_ENABLED', { infer: true })) await playIn(this.prisma);
 
       const page = {
         orderBy: { receivedAt: 'asc' as const },

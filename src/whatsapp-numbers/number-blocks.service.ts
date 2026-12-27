@@ -8,6 +8,7 @@ import {
 import { WhatsAppProvider, type Prisma, type WhatsAppNumber } from '@prisma/client';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
+import { FreeRepliesService } from 'src/free-replies/free-replies.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MetaLimitedError, MetaRefusedError } from 'src/whatsapp/providers/meta-cloud.provider';
 import { ACCOUNT_BLOCKED, TOKEN_REFUSED } from 'src/whatsapp/send-error';
@@ -34,7 +35,8 @@ const NO_ANSWERS = 'RESTRICTED_CUSTOMER_INITIATED_MESSAGING';
 /**
  * Whether WhatsApp lets a number send. Meta reports a block in an `account_update` event, or refuses a
  * message because of it, but never says when it was lifted. So every connected Meta number is asked about
- * once a day, and a blocked one every hour. The same question notices an access token that stopped working.
+ * once a day, and a blocked one every hour. The same question notices an access token that stopped working. The
+ * time zone of its account is asked for at the same time.
  */
 @Injectable()
 export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -48,6 +50,7 @@ export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDest
     private readonly numbers: WhatsAppNumbersService,
     private readonly whatsapp: WhatsAppService,
     private readonly credentials: CredentialsService,
+    private readonly free: FreeRepliesService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -89,10 +92,18 @@ export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDest
     }
   }
 
-  /** WhatsApp refused a message. When it was because of a block, the whole account cannot send. */
-  async noteRefusal(number: WhatsAppNumber, code: number | undefined, at = new Date()): Promise<void> {
+  /**
+   * WhatsApp refused a message, now or in an event about `waMessageId`. Because of a block, the whole account cannot send.
+   * An approved message always costs money, so its refusal says nothing about the free replies.
+   */
+  async noteRefusal(
+    number: WhatsAppNumber,
+    code: number | undefined,
+    { at = new Date(), waMessageId, isReply = true }: { at?: Date; waMessageId?: string; isReply?: boolean } = {},
+  ): Promise<void> {
     if (number.provider !== WhatsAppProvider.META || !number.wabaId) return;
     if (code !== undefined && ACCOUNT_BLOCKED.has(code)) await this.markBlocked(number.wabaId, at);
+    if (isReply) await this.free.noteRefusal(number, code, at, waMessageId);
   }
 
   /** `until` is null for no end, and left out when Meta did not say. */
@@ -173,6 +184,7 @@ export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDest
       if (!(await this.claim(number, new Date()))) continue; // another server asks
       try {
         await this.ask(number);
+        await this.askTimeZone(number);
       } catch (err) {
         this.logger.warn(`Number ${number.id} not checked at Meta: ${(err as Error).message}`);
         // A blocked one is asked about again in an hour anyway.
@@ -185,6 +197,18 @@ export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDest
           return;
         }
       }
+    }
+  }
+
+  /** It decides when the free replies of the month start again. Somebody can change it at Meta. */
+  private async askTimeZone(number: WhatsAppNumber): Promise<void> {
+    if (!number.wabaId) return;
+    try {
+      await this.free.noteTimeZone(number, await this.whatsapp.timeZoneAtMeta(number.wabaId, this.credentials.decrypt(number.accessToken)));
+    } catch (err) {
+      if (!(err instanceof MetaRefusedError)) throw err; // no answer: ask again in an hour
+      // Until Meta tells it, the free replies are not counted. An access token can lack the permission.
+      this.logger.warn(`Meta did not tell the time zone of an account: code ${err.code ?? '-'}/${err.subcode ?? '-'}`);
     }
   }
 
@@ -220,7 +244,7 @@ export class NumberBlocksService implements OnApplicationBootstrap, OnModuleDest
     await this.numbers.recordChange(number, { kind: 'back', at, fetching: false }, [Cause.ACCESS]);
     if (!health) return;
     const isAccountBlocked = health.codes.some((code) => ACCOUNT_BLOCKED.has(code));
-    if (!health.canSend && isAccountBlocked) await this.noteRefusal(number, health.codes.find((c) => ACCOUNT_BLOCKED.has(c)), at);
+    if (!health.canSend && isAccountBlocked) await this.noteRefusal(number, health.codes.find((c) => ACCOUNT_BLOCKED.has(c)), { at });
     else if (health.canSend && !isAccountBlocked && (health.isUnlimited || !(await this.isBlockedUntilLater(number)))) {
       await this.lift(number, at);
     } else this.logger.warn(`Number ${number.id}: Meta reports ${health.canSend ? 'limits' : 'that it cannot send'}, codes ${health.codes.join(', ') || '-'}`);

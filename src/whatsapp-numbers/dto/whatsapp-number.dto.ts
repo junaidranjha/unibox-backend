@@ -3,6 +3,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ImportState, MetaLink, NumberColor, UnlinkReason, WhatsAppProvider } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
+  Equals,
   IsBoolean,
   IsEnum,
   IsIn,
@@ -12,7 +13,9 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { AsSent } from 'src/common/as-sent.decorator';
 import { Trim } from 'src/common/trim.decorator';
+import { NumberHoursDto } from 'src/number-hours/dto/number-hours.dto';
 
 /** For a number that is also used in the WhatsApp Business app on a phone. */
 export class PhoneAppDto {
@@ -51,6 +54,9 @@ export class WhatsAppNumberDto {
   @ApiProperty({ type: PhoneAppDto, nullable: true }) phoneApp!: PhoneAppDto | null;
   @ApiProperty({ nullable: true, type: Date, description: 'When the newest live message of a customer was sent' })
   lastInboundAt!: Date | null;
+  @ApiProperty({ type: NumberHoursDto, nullable: true, description: 'Null: never set, so always open' }) hours!: NumberHoursDto | null;
+  @ApiProperty({ description: 'Somebody accepted that WhatsApp may block it. Only matters for a number linked with a QR code' })
+  qrRiskAccepted!: boolean;
   @ApiProperty() createdAt!: Date;
   @ApiProperty({ type: [String] }) assignedUserIds!: string[];
 }
@@ -87,7 +93,7 @@ export class UpdateWhatsAppNumberDto {
   @ApiPropertyOptional() @IsOptional() @Trim() @IsString() @MinLength(1) @MaxLength(120) displayName?: string;
   @ApiPropertyOptional({ enum: NumberColor }) @IsOptional() @IsEnum(NumberColor) color?: NumberColor;
   @ApiPropertyOptional() @IsOptional() @IsString() accessToken?: string;
-  @ApiPropertyOptional() @IsOptional() @IsBoolean() isActive?: boolean;
+  @ApiPropertyOptional() @AsSent() @IsOptional() @IsBoolean() isActive?: boolean;
 }
 
 export class AssignUsersDto {
@@ -127,6 +133,19 @@ export class UnofficialConnectDto {
   @IsOptional()
   @IsIn(['BAILEYS', 'WWEBJS'])
   engine?: 'BAILEYS' | 'WWEBJS';
+
+  @ApiProperty({ enum: [true], description: 'The person read that WhatsApp may block the number, and accepts it' })
+  @AsSent()
+  @Equals(true, { message: 'First accept that WhatsApp may block this number' })
+  acceptsRisk!: true;
+}
+
+export class ReconnectDto {
+  @ApiPropertyOptional({ description: 'For a number linked with a QR code, once: see qrRiskAccepted' })
+  @AsSent()
+  @IsOptional()
+  @IsBoolean()
+  acceptsRisk?: boolean;
 }
 
 /** What can be in the way when a number with typed-in Meta details is connected. A part of MetaLink. */

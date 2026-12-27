@@ -112,6 +112,20 @@ const envFields = z.object({
     .default('false')
     .transform((v) => v === 'true'),
 
+  // Answer one message of a customer, and react to messages, from official numbers. Off until proven with Meta's
+  // test number. What customers and phones do is shown either way.
+  REPLY_TOOLS_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
+  // Customers who hide their phone number, and asking them for it. Off until proven with Meta's test number: then
+  // messages of somebody we have no chat with are set aside, and appear when it is switched on.
+  HIDDEN_NUMBERS_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
   // ---------- 360dialog (BSP alternative to direct Meta onboarding) ----------
   THREESIXTY_API_BASE: z.string().url().default('https://waba-v2.360dialog.io'),
   THREESIXTY_HUB_BASE: z.string().url().default('https://hub.360dialog.com'),
@@ -180,6 +194,26 @@ const envFields = z.object({
     .union([z.literal('true'), z.literal('false')])
     .default('false')
     .transform((v) => v === 'true'),
+  // Welcome and away messages of official numbers without a phone app. Off: nothing is sent by itself, and the
+  // settings for it are hidden. Working hours stay.
+  AUTO_MESSAGES_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+
+  // Whether anybody can create a workspace. Off until launch; people who were invited can always join. Before
+  // it goes on, the page needs the Terms and the Privacy policy, and we must store who agreed to them.
+  PUBLIC_SIGNUP_ENABLED: z
+    .union([z.literal('true'), z.literal('false')])
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Where people ask for early access while sign-up is closed. Empty: there is no button for it.
+  // Change it when the website moves to the main address.
+  EARLY_ACCESS_URL: z
+    .string()
+    .trim()
+    .default('https://new.ingenioustrio.com/#early')
+    .refine((v) => v === '' || /^https?:\/\//i.test(v), { message: 'must be a web address, or empty' }),
 
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 });

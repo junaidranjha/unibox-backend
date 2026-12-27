@@ -3,6 +3,10 @@ import { MessageDirection, MessageStatus, MessageType, Prisma } from '@prisma/cl
 import { PrismaService } from 'src/prisma/prisma.service';
 import type { Missed } from 'src/whatsapp-numbers/number-outages';
 import { ConversationsService, IMPORT_TX, lastMessageData, type AddedMessage } from './conversations.service';
+import { isKnown, newerIdOf, reveal } from './customer-identity';
+import { whileNobodyMoves } from './again';
+import { hiddenKey, isHidden } from './hidden-number';
+import { sameAccount } from './joined-chats';
 import { copyHeldNames } from './held-names';
 
 /** A message as the phone had it. */
@@ -19,7 +23,10 @@ export interface HistoricalMessage {
 }
 
 export interface ImportedChat<T extends HistoricalMessage = HistoricalMessage> {
+  /** Empty when WhatsApp left out the phone number. Then there is a userId. */
   waId: string;
+  userId?: string;
+  username?: string | null;
   /** Oldest first. */
   messages: T[];
 }
@@ -67,17 +74,23 @@ export class ImportedChatsService {
     missed: Missed,
   ) {
     const { settledAt } = missed;
-    const conversationOf = await this.openChats(organizationId, whatsappNumberId, chats.map((c) => c.waId));
+    const { keys, conversationOf } = await whileNobodyMoves(this.prisma, organizationId, chats.flatMap((c) => c.userId || []), async () => {
+      chats = await this.asNow({ organizationId, whatsappNumberId }, chats);
+      const keys = await this.keysOf(organizationId, whatsappNumberId, chats);
+      const conversationOf = await this.openChats(organizationId, whatsappNumberId, keys);
+      await this.noteIds(chats.map((c, i) => ({ ...c, conversationId: conversationOf.get(keys[i]!)! })));
+      return { keys, conversationOf };
+    });
     const ids = [...new Set(conversationOf.values())].sort();
     // Before the messages: should this stop halfway, no old message can appear as waiting.
     await this.conversations.settle(ids, settledAt);
 
     const importedAt = new Date();
-    const rows = chats.flatMap(({ waId, messages }) =>
+    const rows = chats.flatMap(({ messages }, i) =>
       messages.map(({ timestamp, ...m }) => ({
         ...m,
         organizationId,
-        conversationId: conversationOf.get(waId)!,
+        conversationId: conversationOf.get(keys[i]!)!,
         createdAt: timestamp,
         importedAt,
       })),
@@ -94,6 +107,63 @@ export class ImportedChatsService {
     await this.conversations.settle(ids, settledAt);
     await this.refreshWaiting(ids);
     return { changed: [...new Set(added.map((m) => m.conversationId))], unreadable };
+  }
+
+  /** Copies can be from before a customer changed their number. */
+  private async asNow(at: { organizationId: string; whatsappNumberId: string }, chats: ImportedChat[]): Promise<ImportedChat[]> {
+    const changes = await this.prisma.customerIdChange.findMany({
+      where: { organizationId: at.organizationId, whatsappNumber: await sameAccount(this.prisma, at.whatsappNumberId), previousUserId: { in: chats.flatMap((c) => c.userId ?? []) } },
+      select: { previousUserId: true },
+    });
+    const newer = new Map<string, string | null>();
+    for (const { previousUserId: old } of changes) {
+      if (newer.has(old)) continue;
+      const id = await newerIdOf(this.prisma, at, old);
+      // As for a live message (see customerOf in webhooks.processor.ts).
+      newer.set(old, id && (this.conversations.canJoin || (await isKnown(this.prisma, at.organizationId, id))) ? id : null);
+    }
+    return chats.map((c) => {
+      const userId = c.userId && newer.get(c.userId);
+      return userId ? { ...c, waId: '', userId } : c;
+    });
+  }
+
+  /** What `Contact.waId` is for each customer: the phone number, or its stand-in (see customer-identity.ts). */
+  private async keysOf(organizationId: string, whatsappNumberId: string, chats: ImportedChat[]): Promise<string[]> {
+    const known = await this.prisma.conversation.findMany({
+      where: { organizationId, customerUserId: { in: chats.flatMap((c) => c.userId ?? []) } },
+      select: { whatsappNumberId: true, customerUserId: true, contact: true },
+    });
+    const keys: string[] = [];
+    for (const { waId, userId } of chats) {
+      const theirs = known.filter((c) => userId && c.customerUserId === userId);
+      const contact = (theirs.find((c) => c.whatsappNumberId === whatsappNumberId) ?? theirs[0])?.contact;
+      if (!waId) keys.push(contact?.waId ?? hiddenKey(userId!));
+      else if (contact && isHidden(contact)) {
+        // Joining two chats is left to the next live message, which shows it to the team at once.
+        const customer = await reveal(this.prisma, { organizationId, whatsappNumberId, canJoin: false }, contact, waId, userId!);
+        keys.push(customer.contact.waId);
+      } else keys.push(waId);
+    }
+    return keys;
+  }
+
+  /** Copied chats are older than live ones, so they only fill in what is not known. */
+  private async noteIds(chats: { conversationId: string; userId?: string; username?: string | null }[]): Promise<void> {
+    const rows = chats.flatMap((c) =>
+      c.userId ? [Prisma.sql`(${c.conversationId}, ${c.userId}, ${c.username ?? null}::text)`] : [],
+    );
+    if (rows.length === 0) return;
+    await this.prisma.$transaction([
+      this.prisma.$executeRaw`
+        UPDATE "Conversation" v SET "customerUserId" = n."userId"
+        FROM (VALUES ${Prisma.join(rows)}) AS n("id", "userId", "username")
+        WHERE v."id" = n."id" AND v."customerUserId" IS NULL`,
+      this.prisma.$executeRaw`
+        UPDATE "Contact" c SET "username" = n."username"
+        FROM "Conversation" v, (VALUES ${Prisma.join(rows)}) AS n("id", "userId", "username")
+        WHERE v."id" = n."id" AND c."id" = v."contactId" AND c."username" IS NULL AND n."username" IS NOT NULL`,
+    ]);
   }
 
   /** The chat of each customer, new or not. */
@@ -159,15 +229,23 @@ export class ImportedChatsService {
     return { added, unreadable };
   }
 
-  /** Show each chat's newest message in the list, unless a newer one is already there. */
+  /**
+   * Show each chat's newest message in the list, unless a newer one is already there. What the phone sent by itself
+   * only when there is nothing else.
+   */
   private async showNewest(ids: string[]): Promise<void> {
     const newest = await this.prisma.$queryRaw<{ id: string }[]>`
       SELECT m."id" FROM "Conversation" v
+      LEFT JOIN "Message" shown ON shown."id" = v."lastMessageId"
       CROSS JOIN LATERAL (
-        SELECT "id", "createdAt" FROM "Message"
-        WHERE "conversationId" = v."id" ORDER BY "createdAt" DESC, "id" DESC LIMIT 1
+        (SELECT "id", "createdAt", 0 AS "rank" FROM "Message"
+        WHERE "conversationId" = v."id" AND NOT "isAutomatic" ORDER BY "createdAt" DESC, "id" DESC LIMIT 1)
+        UNION ALL
+        (SELECT "id", "createdAt", 1 FROM "Message"
+        WHERE "conversationId" = v."id" ORDER BY "createdAt" DESC, "id" DESC LIMIT 1)
+        ORDER BY "rank" LIMIT 1
       ) m
-      WHERE v."id" IN (${Prisma.join(ids)}) AND (v."lastMessageAt" IS NULL OR v."lastMessageAt" < m."createdAt")`;
+      WHERE v."id" IN (${Prisma.join(ids)}) AND (v."lastMessageAt" IS NULL OR v."lastMessageAt" < m."createdAt" OR (shown."isAutomatic" AND m."rank" = 0))`;
     if (newest.length === 0) return;
     const messages = await this.prisma.message.findMany({ where: { id: { in: newest.map((m) => m.id) } } });
     const rows = messages.map((m) => {
@@ -178,7 +256,8 @@ export class ImportedChatsService {
       UPDATE "Conversation" v
       SET "lastMessageId" = n."messageId", "lastMessageAt" = n."at", "lastMessagePreview" = n."preview", "updatedAt" = now()
       FROM (VALUES ${Prisma.join(rows)}) AS n("conversationId", "messageId", "at", "preview")
-      WHERE v."id" = n."conversationId" AND (v."lastMessageAt" IS NULL OR v."lastMessageAt" < n."at")`;
+      WHERE v."id" = n."conversationId" AND (v."lastMessageAt" IS NULL OR v."lastMessageAt" < n."at"
+        OR EXISTS (SELECT 1 FROM "Message" s WHERE s."id" = v."lastMessageId" AND s."isAutomatic"))`;
   }
 
   /** Only a few of these chats can be waiting at all, so find those first. */

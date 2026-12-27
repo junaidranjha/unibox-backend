@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { IsBoolean, IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { AsSent } from 'src/common/as-sent.decorator';
 import { Trim } from 'src/common/trim.decorator';
 
 export class MemberDto {
@@ -44,6 +45,7 @@ export class UpdateMemberRoleDto {
 
 export class UpdateMemberPermissionsDto {
   @ApiProperty()
+  @AsSent()
   @IsBoolean()
   canHandOver!: boolean;
 }

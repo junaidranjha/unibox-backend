@@ -2,6 +2,7 @@ import { InjectQueue, Processor } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import type { Queue } from 'bullmq';
 import {
+  ApprovedCategory,
   MessageDirection,
   MessageStatus,
   MessageType,
@@ -12,10 +13,14 @@ import {
 } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { ApprovedSyncService } from 'src/approved-messages/approved-sync.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { AssignmentsService } from 'src/assignments/assignments.service';
+import { FreeRepliesService } from 'src/free-replies/free-replies.service';
 import { MediaStorageService } from 'src/media/media-storage.service';
 import { cleanFileName } from 'src/media/stored-filename';
+import { LiveAlertsService } from 'src/alerts/live-alerts.service';
+import { AutoMessagesService } from 'src/number-hours/auto-messages.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import type { Env } from 'src/config/env.schema';
 import {
@@ -28,10 +33,12 @@ import { NumberBlocksService } from 'src/whatsapp-numbers/number-blocks.service'
 import { PhoneAppService } from 'src/whatsapp-numbers/phone-app.service';
 import { WhatsAppNumbersService } from 'src/whatsapp-numbers/whatsapp-numbers.service';
 import { UnofficialOnboardingService } from 'src/whatsapp-numbers/unofficial-onboarding.service';
+import { isKnown, newerIdOf, type CustomerIds } from 'src/conversations/customer-identity';
 import { isDeleted } from 'src/conversations/message-label';
-import { explainCloudError, isTooLate } from 'src/whatsapp/send-error';
+import { isReacting, refuseReaction } from 'src/conversations/sent-reactions';
+import { explainCloudError, isOutOfDate, isTooLate } from 'src/whatsapp/send-error';
 import type { MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
-import { cloudChanges, digitsOf, extractContent, listOf, reactionOf } from './cloud-events';
+import { cloudChanges, digitsOf, extractContent, listOf, reactionOf, sharedNumber, usernameOf } from './cloud-events';
 import { forgetSetAside, setAside } from './messages-without-number';
 import { SavedEventWorker, type Attempt, type Rest } from './saved-event.worker';
 import { WebhookInboxService } from './webhook-inbox.service';
@@ -68,6 +75,10 @@ export class WebhookProcessor extends SavedEventWorker {
     private readonly phoneApp: PhoneAppService,
     private readonly numbers: WhatsAppNumbersService,
     private readonly blocks: NumberBlocksService,
+    private readonly alerts: LiveAlertsService,
+    private readonly autoMessages: AutoMessagesService,
+    private readonly free: FreeRepliesService,
+    private readonly approvedSync: ApprovedSyncService,
     protected readonly inbox: WebhookInboxService,
   ) {
     super();
@@ -87,9 +98,9 @@ export class WebhookProcessor extends SavedEventWorker {
     const { numbers, unknown } = await this.numbersOf(changes, event.source);
     for (const number of numbers.values()) await this.numbers.confirmReceiving(number);
     const receivedAt = receivedAtOf(event);
-    for (const { value } of changes) {
+    for (const { value, entryId } of changes) {
       const number = numbers.get(value.metadata?.phone_number_id ?? '');
-      if (number) await this.handleCloud(number, value, attempt.isRetry, receivedAt);
+      if (number) await this.handleCloud(number, value, entryId, attempt.isRetry, receivedAt);
     }
     return { unknownNumbers: unknown };
   }
@@ -97,6 +108,7 @@ export class WebhookProcessor extends SavedEventWorker {
   private async handleCloud(
     number: WhatsAppNumber,
     value: MetaWebhookValue,
+    wabaId: string,
     isRetry: boolean,
     receivedAt: Date,
   ): Promise<void> {
@@ -109,23 +121,28 @@ export class WebhookProcessor extends SavedEventWorker {
     const withId = <T extends { id: string }>(list: T[] | undefined): T[] => listOf(list).filter((m) => m?.id);
     let hasArrived = false;
     for (const msg of withId(value.messages)) {
-      // A notice, not a message. Chats are found by phone number, so there is nothing to change here.
-      if (msg.type === 'system' && msg.system?.type === 'user_changed_user_id') continue;
+      if (msg.type === 'system' && (await this.isNewNumber(number, wabaId, msg))) continue;
       if (this.phoneApp.isUnwanted(number, Number(msg.timestamp))) continue;
       hasArrived = true;
       if (msg.type === 'reaction') {
         await this.react(number, msg, 'customer', receivedAt);
         continue;
       }
-      const change = await this.changeEarlier(number, msg, isRetry, false);
-      if (change === 'done') continue;
-      if (change === 'no number' || !msg.from) {
+      const customer = await this.customerOf(number, msg.from, msg.from_user_id);
+      if (await this.changeEarlier(number, msg, isRetry, false, customer)) continue;
+      if (!customer) {
         await keepForLater('messages', msg);
         await this.numbers.noteInbound(number.id, sentAt(Number(msg.timestamp)));
         continue;
       }
-      const profileName = value.contacts?.find((c) => c?.wa_id === msg.from)?.profile?.name;
-      await this.ingestInbound(number, isRetry, { waId: msg.from, profileName, ...cloudContent(msg) });
+      const { waId, userId } = customer;
+      const about = value.contacts?.find((c) => (userId && c?.user_id === userId) || (waId && c?.wa_id === waId));
+      await this.ingestInbound(number, isRetry, {
+        ...customer,
+        profileName: about?.profile?.name,
+        username: about && userId ? usernameOf(about.profile) : undefined,
+        ...cloudContent(msg),
+      });
     }
     if (hasArrived) await this.numbers.noteArrival(number.id, receivedAt);
     // Only for numbers that people also use in the WhatsApp Business app on their phone.
@@ -135,13 +152,11 @@ export class WebhookProcessor extends SavedEventWorker {
         await this.react(number, msg, 'own', receivedAt);
         continue;
       }
-      const change = await this.changeEarlier(number, msg, isRetry, true);
-      if (change === 'done') continue;
-      const waId = digitsOf(msg.to);
-      if (change === 'no number' || !waId) {
-        await keepForLater('message_echoes', msg);
-      } else if (waId !== digitsOf(number.displayPhone)) {
-        await this.ingestSentElsewhere(number, isRetry, { waId, ...cloudContent(msg) });
+      const customer = await this.customerOf(number, digitsOf(msg.to), msg.to_user_id);
+      if (await this.changeEarlier(number, msg, isRetry, true, customer)) continue;
+      if (!customer) await keepForLater('message_echoes', msg);
+      else if (customer.waId !== digitsOf(number.displayPhone)) {
+        await this.ingestSentElsewhere(number, isRetry, { ...customer, ...cloudContent(msg) });
       }
     }
     // Found by message id, so it does not matter whether Meta sends the customer's number.
@@ -153,25 +168,94 @@ export class WebhookProcessor extends SavedEventWorker {
         number.id,
         status.id,
         mapped,
-        mapped === MessageStatus.FAILED ? explainCloudError(code, number.onPhoneApp) : undefined,
+        mapped === MessageStatus.FAILED ? { ...explainCloudError(code, number.onPhoneApp), code } : undefined,
       );
       if (updated && isTooLate(code)) {
         await this.conversations.closeReplyWindow(updated);
         await this.conversations.publish(updated.conversationId);
       }
+      if (updated?.approvedMessageId && isOutOfDate(code)) await this.approvedSync.readSoon(number);
+      if (status.pricing?.category?.startsWith('marketing')) await this.chargedAsAd(number, status.id);
       if (mapped === MessageStatus.FAILED) {
         const [error] = status.errors ?? [];
         this.logger.warn(`Delivery failed on number ${number.id}: code ${error?.code}`);
-        await this.blocks.noteRefusal(number, error?.code, new Date(Number(status.timestamp) * 1000 || receivedAt));
+        const at = new Date(Number(status.timestamp) * 1000 || receivedAt);
+        await this.blocks.noteRefusal(number, error?.code, { at, waMessageId: status.id, isReply: !updated?.approvedMessageId });
       }
-      if (updated) this.announceChange(number, updated);
+      if (updated) await this.announceChange(number, updated);
+      else if (mapped === MessageStatus.FAILED) await this.reactionRefused(number, status.id, code);
+      await this.free.noteStatus(number, status, receivedAt);
+      const userId = status.recipient_user_id;
+      if (updated && userId) {
+        const waId = digitsOf(value.contacts?.find((c) => c?.user_id === userId)?.wa_id);
+        await this.conversations.noteRecipient(updated.organizationId, updated.conversationId, { waId, userId });
+      }
     }
+  }
+
+  /** Meta names the kind it charged for. When we took the message for the cheaper one, what we know is out of date. */
+  private async chargedAsAd(number: WhatsAppNumber, waMessageId: string): Promise<void> {
+    const where = { waMessageId, conversation: { whatsappNumberId: number.id }, approvedCategory: ApprovedCategory.UTILITY };
+    if (await this.prisma.message.findFirst({ where, select: { id: true } })) await this.approvedSync.readSoon(number);
+  }
+
+  /**
+   * Who a message is from or to. Null when Meta left out the number of somebody we have no chat with, and such
+   * customers are switched off. An event from before a change of number leads to who they are now.
+   */
+  private async customerOf(
+    number: WhatsAppNumber,
+    waId: string | undefined,
+    userId: string | undefined,
+  ): Promise<(CustomerIds & { /** Whatever it says about their number is over. */ isLate?: true }) | null> {
+    const newer = userId && (await newerIdOf(this.prisma, { organizationId: number.organizationId, whatsappNumberId: number.id }, userId));
+    const mayBeHidden = async (id: string): Promise<boolean> =>
+      this.config.get('HIDDEN_NUMBERS_ENABLED', { infer: true }) || (await isKnown(this.prisma, number.organizationId, id));
+    if (newer && (await mayBeHidden(newer))) return { userId: newer, isLate: true };
+    if (waId) return { waId, userId };
+    return userId && (await mayBeHidden(userId)) ? { userId } : null;
+  }
+
+  /**
+   * Meta's notice that a customer has another phone number. Returns false for one to be shown as a message.
+   * It decides where replies go, so it counts only when Meta itself signed it for the account of this number.
+   */
+  private async isNewNumber(number: WhatsAppNumber, wabaId: string, msg: MetaMessage): Promise<boolean> {
+    const { type, user_id: userId, previous_user_id: previousUserId, wa_id: waId } = msg.system ?? {};
+    const isAboutId = type === 'user_changed_user_id';
+    if (!isAboutId && type !== 'user_changed_number') return false;
+    if (!userId || number.provider !== WhatsAppProvider.META || number.wabaId !== wabaId) return isAboutId;
+    const notice = { previousUserId, userId, from: digitsOf(msg.from), waId: digitsOf(waId), at: sentAt(Number(msg.timestamp)) };
+    await this.conversations.changeNumber(number, notice);
+    // Also when we do not know them: as a message it would open a chat under the number that is over.
+    return true;
+  }
+
+  /** Meta takes every reaction and says only afterwards that it could not give it. */
+  private async reactionRefused(number: WhatsAppNumber, waId: string, code: number | undefined): Promise<void> {
+    const refused = await refuseReaction(this.prisma, { waId, message: { conversation: { whatsappNumberId: number.id } } });
+    if (!refused) {
+      // It can be faster than the answer that gave us the id. Then this event is handled again.
+      if (await isReacting(this.prisma, number.id)) throw new Error('A refused message is not known yet. It may be a reaction.');
+      return;
+    }
+    const message = await this.prisma.message.findUniqueOrThrow({ where: { id: refused.messageId } });
+    const { conversationId } = message;
+    if (isTooLate(code)) {
+      await this.conversations.closeReplyWindow({ conversationId, createdAt: refused.createdAt });
+      await this.conversations.publish(conversationId);
+    }
+    this.realtime.emitMessageUpdated(number.organizationId, number.id, {
+      conversationId,
+      message: await this.conversations.messageToDto((await this.conversations.withReactions(conversationId, message.id)) ?? message),
+      refusedReactionOf: refused.askedById,
+    });
   }
 
   /**
    * WhatsApp reports an edited or deleted message as a new one that points at the original, which is
-   * found by its id. Returns null for any other message, and 'no number' for an edit of a message we do
-   * not have, from a customer without a phone number. The change can arrive before its original. An edit then takes the place
+   * found by its id. Returns false for any other message, and for an edit of a message we do not have, from
+   * somebody we cannot show (see customerOf). The change can arrive before its original. An edit then takes the place
    * of the original, which is later skipped as a duplicate. Of a deleted message only the id is kept,
    * and its content is removed as soon as it is stored (see ConversationsService.applyDeletions).
    */
@@ -180,11 +264,11 @@ export class WebhookProcessor extends SavedEventWorker {
     msg: MetaMessage,
     isRetry: boolean,
     isSent: boolean,
-  ): Promise<'done' | 'no number' | null> {
-    if (msg.type !== 'edit' && msg.type !== 'revoke') return null;
+    customer: CustomerIds | null,
+  ): Promise<boolean> {
+    if (msg.type !== 'edit' && msg.type !== 'revoke') return false;
     const originalId = (msg.edit ?? msg.revoke)?.original_message_id;
-    const waId = digitsOf(isSent ? msg.to : msg.from);
-    if (!originalId) return 'done';
+    if (!originalId) return true;
 
     if (msg.type === 'revoke') {
       let deleted = await this.conversations.deleteMessage(number.id, originalId);
@@ -193,28 +277,28 @@ export class WebhookProcessor extends SavedEventWorker {
         await forgetSetAside(this.prisma, number.id, originalId);
         deleted = await this.conversations.deleteMessage(number.id, originalId); // it may have come meanwhile
       }
-      if (!deleted || deleted === 'unknown') return 'done';
+      if (!deleted || deleted === 'unknown') return true;
       if (deleted.mediaUrl) await this.storage.remove(deleted.mediaUrl);
-      this.announceChange(number, deleted.message);
+      await this.announceChange(number, deleted.message);
       await this.conversations.publish(deleted.message.conversationId);
-      return 'done';
+      return true;
     }
 
     const content = msg.edit?.message;
-    if (!content) return 'done';
+    if (!content) return true;
     const edit = { text: extractContent(content).text, editedAt: new Date(Number(msg.timestamp) * 1000) };
     let edited = await this.conversations.editMessage(number.id, originalId, edit);
-    if (edited === 'unknown' && !waId) return 'no number';
     if (edited === 'unknown') {
+      if (!customer) return false;
       const original = cloudContent({ ...content, from: msg.from, id: originalId, timestamp: msg.timestamp });
-      if (isSent) await this.ingestSentElsewhere(number, isRetry, { waId, ...original });
-      else await this.ingestInbound(number, isRetry, { waId, ...original });
+      if (isSent) await this.ingestSentElsewhere(number, isRetry, { ...customer, ...original });
+      else await this.ingestInbound(number, isRetry, { ...customer, ...original });
       edited = await this.conversations.editMessage(number.id, originalId, edit);
     }
-    if (!edited || edited === 'unknown') return 'done';
-    this.announceChange(number, edited);
+    if (!edited || edited === 'unknown') return true;
+    await this.announceChange(number, edited);
     await this.conversations.publish(edited.conversationId);
-    return 'done';
+    return true;
   }
 
   /** Found by the id of the message it is about. When that did not come yet, there is nothing to show yet. */
@@ -228,13 +312,13 @@ export class WebhookProcessor extends SavedEventWorker {
     if (!reaction) return;
     const { messageId, ...change } = reaction;
     const updated = await this.conversations.setReaction(number, messageId, { from, ...change });
-    if (updated) this.announceChange(number, updated);
+    if (updated) await this.announceChange(number, updated);
   }
 
-  private announceChange(number: WhatsAppNumber, message: Message): void {
+  private async announceChange(number: WhatsAppNumber, message: Message): Promise<void> {
     this.realtime.emitMessageUpdated(number.organizationId, number.id, {
       conversationId: message.conversationId,
-      message: this.conversations.messageToDto(message),
+      message: await this.conversations.messageToDto(message),
     });
   }
 
@@ -245,16 +329,18 @@ export class WebhookProcessor extends SavedEventWorker {
   private async ingestInbound(
     number: WhatsAppNumber,
     isRetry: boolean,
-    inbound: IncomingContent & { waId: string; profileName?: string },
+    inbound: IncomingContent & CustomerIds & { isLate?: true; profileName?: string; username?: string | null },
   ): Promise<void> {
     const { organizationId, id: whatsappNumberId } = number;
-    const { waId, profileName, file, remoteFile, ...content } = inbound;
+    const { waId, userId, isLate, profileName, username, file, remoteFile, ...content } = inbound;
 
     const { conversation, created } = await this.conversations.upsertFromInbound({
       organizationId,
       whatsappNumberId,
       waId,
+      userId,
       profileName,
+      username,
     });
     const { message: stored, created: messageCreated } = await this.conversations.recordInboundMessage({
       conversationId: conversation.id,
@@ -263,7 +349,10 @@ export class WebhookProcessor extends SavedEventWorker {
       ...content,
     });
     if (messageCreated) await this.numbers.noteInbound(whatsappNumberId, content.timestamp);
+    const shared = !waId && !isLate && conversation.numberAskedAt ? sharedNumber(content.metadata) : undefined;
+    if (shared && userId) await this.conversations.learnNumber(conversation.id, { waId: shared, userId });
     const message = await this.withEarlyChanges(number, stored);
+    const { conversationId } = message; // the chat may just have been joined to another one
     if (remoteFile && !message.mediaUrl && !wasDeleted(message)) await this.fetchLater(message.id, remoteFile);
     if (!messageCreated && !isRetry) return; // the provider sent the event twice
 
@@ -271,16 +360,18 @@ export class WebhookProcessor extends SavedEventWorker {
     // conversation holding only this message as new.
     const isNew =
       created ||
-      (await this.prisma.message.count({ where: { conversationId: conversation.id }, take: 2 })) === 1;
-    if (isNew || (await this.isFirstHere(number, conversation.id))) {
-      await this.autoAssign(number, conversation.id);
+      (await this.prisma.message.count({ where: { conversationId }, take: 2 })) === 1;
+    if (isNew || (await this.isFirstHere(number, conversationId))) {
+      await this.autoAssign(number, conversationId);
     }
 
-    await this.conversations.publish(conversation.id, isNew ? 'created' : 'updated');
+    await this.conversations.publish(conversationId, isNew ? 'created' : 'updated');
     this.realtime.emitMessageCreated(organizationId, whatsappNumberId, {
-      conversationId: conversation.id,
-      message: this.conversations.messageToDto(message),
+      conversationId,
+      message: await this.conversations.messageToDto(message),
     });
+    await this.alerts.customerWrote(organizationId, message);
+    await this.autoMessages.customerWrote(number, message);
   }
 
   /**
@@ -301,14 +392,15 @@ export class WebhookProcessor extends SavedEventWorker {
   private async ingestSentElsewhere(
     number: WhatsAppNumber,
     isRetry: boolean,
-    sent: IncomingContent & { waId: string },
+    sent: IncomingContent & CustomerIds,
   ): Promise<void> {
     const { organizationId, id: whatsappNumberId } = number;
-    const { waId, file, remoteFile, ...content } = sent;
+    const { waId, userId, file, remoteFile, ...content } = sent;
     const { conversation, created } = await this.conversations.upsertFromInbound({
       organizationId,
       whatsappNumberId,
       waId,
+      userId,
     });
     let result = await this.conversations.recordSentElsewhere({
       conversationId: conversation.id,
@@ -333,7 +425,7 @@ export class WebhookProcessor extends SavedEventWorker {
     await this.conversations.publish(conversation.id, created ? 'created' : 'updated');
     const payload = {
       conversationId: conversation.id,
-      message: this.conversations.messageToDto(result.message),
+      message: await this.conversations.messageToDto(result.message),
     };
     if (result.created) this.realtime.emitMessageCreated(organizationId, whatsappNumberId, payload);
     else this.realtime.emitMessageUpdated(organizationId, whatsappNumberId, payload);
@@ -379,7 +471,7 @@ export class WebhookProcessor extends SavedEventWorker {
       const userId = await this.assignments.pickRoundRobin(number.organizationId, number.id);
       if (!userId) return;
       await this.prisma.conversationAssignment.createMany({
-        data: [{ organizationId: number.organizationId, conversationId, userId }],
+        data: [{ organizationId: number.organizationId, conversationId, userId, isAutomatic: true }],
         skipDuplicates: true, // someone may have claimed it first
       });
     } catch (err) {
@@ -435,7 +527,7 @@ export class WebhookProcessor extends SavedEventWorker {
         mapped,
         mapped === MessageStatus.FAILED ? { reason: NOT_DELIVERED, canRetry: false } : undefined,
       );
-      if (updated) this.announceChange(number, updated);
+      if (updated) await this.announceChange(number, updated);
       return;
     }
 

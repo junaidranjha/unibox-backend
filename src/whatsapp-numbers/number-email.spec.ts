@@ -15,6 +15,7 @@ const email = (outage: object, more: object = {}) =>
     to: 'a@x.test',
     timeZone: 'Europe/London',
     isAlone: false,
+    isQrOn: true,
     frontendUrl: 'https://app.test',
     now: NOW,
     ...more,
@@ -38,6 +39,16 @@ describe('the email about a lost number', () => {
       link: { label: 'Change my alerts', url: 'https://app.test/settings#alerts' },
     });
     expect(email({}, { isAlone: true }).lines[1]).toBe('One email for each time a number stops, also in quiet hours.');
+  });
+
+  it('does not ask to link a QR number again while that is switched off', () => {
+    const Q = { ...M, provider: WhatsAppProvider.UNOFFICIAL };
+    const mail = (isQrOn: boolean) => email({ cause: null, linkedCause: null }, { number: Q, isQrOn });
+    expect([mail(true).button!.label, facts(mail(true))['What to do']]).toEqual(['Reconnect', 'Reconnect it. You need the phone with +44 207 946 0011 for it.']);
+    expect([mail(false).button!.label, facts(mail(false))['What to do']]).toEqual([
+      'Open Numbers',
+      'Linking with a QR code is switched off right now. Answer its customers on the phone with +44 207 946 0011.',
+    ]);
   });
 
   it('is late or in another time zone', () => {

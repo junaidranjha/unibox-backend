@@ -11,7 +11,7 @@ describe('AssignmentsService', () => {
   let service: AssignmentsService;
   let prisma: any;
   const live = { emitConversationAssigned: jest.fn() };
-  let conversations: jest.Mocked<Pick<ConversationsService, 'publish' | 'userCanAccess'>>;
+  let conversations: jest.Mocked<Pick<ConversationsService, 'publish' | 'userCanAccess' | 'joinIfWaiting'>>;
 
   const owner: AuthenticatedUser = {
     userId: 'u-owner',
@@ -43,9 +43,11 @@ describe('AssignmentsService', () => {
       membership: { findFirst: jest.fn(), findMany: jest.fn(), findUnique: jest.fn() },
       user: { findUnique: jest.fn().mockResolvedValue({ name: 'Giver' }) },
       numberAssignment: { findMany: jest.fn(), findFirst: jest.fn() },
+      reminder: { deleteMany: jest.fn() },
     };
     conversations = {
       publish: jest.fn().mockResolvedValue({ id: 'c1' }),
+      joinIfWaiting: jest.fn().mockImplementation((_org: string, id: string) => Promise.resolve(id)),
       userCanAccess: jest.fn(),
     };
 

@@ -2,12 +2,12 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Prisma, Role } from '@prisma/client';
 import type { Env } from 'src/config/env.schema';
-import { canViewConversation } from 'src/conversations/conversation-visibility';
 import { AlertMailer, type AlertDue, type AlertSource } from 'src/mail/alert-mailer';
 import type { Mail } from 'src/mail/mail.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { clearName } from 'src/whatsapp-numbers/number-email';
-import { ALERT_DEFAULTS, isQuiet, type Alert } from './quiet-hours';
+import { ALERT_DEFAULTS, isQuiet } from './quiet-hours';
+import { isToldAbout } from './told';
 import { waitingEmail } from './waiting-email';
 
 const MINUTE = 60_000;
@@ -29,7 +29,7 @@ interface Person {
   waitingEmailAt: Date | null;
   /** The chats that were in that email. */
   told: Set<string>;
-  alertOf: (whatsappNumberId: string) => Alert;
+  isEmailed: (whatsappNumberId: string, now: Date) => boolean;
 }
 interface Chat {
   id: string;
@@ -134,7 +134,7 @@ export class WaitingEmailsService implements AlertSource<Due> {
         user: { emailConfirmedAt: { not: null } },
         OR: [{ lastActiveAt: null }, { lastActiveAt: { lte: new Date(Date.now() - SHORTEST * MINUTE) } }],
       },
-      include: { user: { select: { email: true, emailConfirmedAt: true } }, numberAlerts: true },
+      include: { user: { select: { email: true, emailConfirmedAt: true } }, numberAlerts: { include: { whatsappNumber: { select: { hours: true } } } } },
       orderBy: { createdAt: 'asc' },
     });
     return people.flatMap(({ id, user, numberAlerts, alertsSince, waitingEmailChats, ...m }): Person[] => {
@@ -148,7 +148,11 @@ export class WaitingEmailsService implements AlertSource<Due> {
         email: user.email,
         since: new Date(since),
         told: new Set(waitingEmailChats),
-        alertOf: (numberId) => numberAlerts.find((a) => a.whatsappNumberId === numberId) ?? ALERT_DEFAULTS,
+        isEmailed: (numberId, now) => {
+          const alert = numberAlerts.find((a) => a.whatsappNumberId === numberId);
+          const { email, quiet, quietDays } = alert ?? ALERT_DEFAULTS;
+          return email && !isQuiet({ quiet, quietDays }, m.timeZone, now, alert?.whatsappNumber.hours ?? null);
+        },
       }];
     });
   }
@@ -190,17 +194,14 @@ export class WaitingEmailsService implements AlertSource<Due> {
     return chats;
   }
 
-  /** Chats this person sees, that are theirs or nobody's, on numbers that may email them now. */
+  /** Chats this person is told about, on numbers that may email them now. */
   private toldAbout(person: Person, chats: Chat[] = []): Chat[] {
     const now = new Date();
     const isOn = new Map<string, boolean>();
-    return chats.filter(({ whatsappNumberId: id, assigneeId, staff }) => {
-      if (assigneeId && assigneeId !== person.userId) return false;
-      if (!canViewConversation(person, { assigneeId, isNumberStaff: staff.includes(person.userId) })) return false;
-      if (!isOn.has(id)) {
-        const alert = person.alertOf(id);
-        isOn.set(id, alert.email && !isQuiet(alert, person.timeZone, now));
-      }
+    return chats.filter((chat) => {
+      if (!isToldAbout(person, chat)) return false;
+      const { whatsappNumberId: id } = chat;
+      if (!isOn.has(id)) isOn.set(id, person.isEmailed(id, now));
       return isOn.get(id);
     });
   }

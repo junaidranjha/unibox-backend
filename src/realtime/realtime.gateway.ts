@@ -10,6 +10,7 @@ import {
 } from '@nestjs/websockets';
 import type { Subscription } from 'rxjs';
 import { Server, Socket } from 'socket.io';
+import type { LiveAlertDto } from 'src/alerts/dto/live-alert.dto';
 import type { Env } from 'src/config/env.schema';
 import { isFromOldPassword, type JwtAccessPayload } from 'src/auth/strategies/jwt.strategy';
 import type { ApprovedNewsDto } from 'src/approved-messages/approved-message.dto';
@@ -35,18 +36,22 @@ export const SOCKET_EVENTS = {
   CONVERSATION_UPDATED: 'conversation.updated',
   CONVERSATION_CREATED: 'conversation.created',
   CONVERSATION_HIDDEN: 'conversation.hidden',
+  CONVERSATION_JOINED: 'conversation.joined',
   CONVERSATION_ASSIGNED: 'conversation.assigned',
   CONVERSATION_TYPING: 'conversation.typing',
   NOTE_CREATED: 'note.created',
   NUMBER_UPDATED: 'number.updated',
   NUMBER_ASKED: 'number.asked',
   APPROVED_UPDATED: 'approved.updated',
+  ALERT: 'alert',
   WORKSPACE_DELETED: 'workspace.deleted',
 } as const;
 
 interface MessagePayload {
   conversationId: string;
   message: MessageDto;
+  /** WhatsApp refused this person's reaction after it had taken it. */
+  refusedReactionOf?: string;
 }
 
 /** Longest delay setTimeout supports; a larger value would fire immediately. */
@@ -159,6 +164,21 @@ export class RealtimeGateway
     );
   }
 
+  /**
+   * Two chats of one customer became one. Tell those who saw the one that is gone. Where it went is only for
+   * those who may see that chat; the others hear that it is gone.
+   */
+  emitChatsJoined(organizationId: string, { kept, gone, viewers }: { kept: string; gone: string; viewers: string[] }): void {
+    this.enqueue(gone, SOCKET_EVENTS.CONVERSATION_JOINED, async () => {
+      const { allowed } = await findConversationViewers(this.prisma, organizationId, kept);
+      const mayFollow = new Set(allowed.map((v) => v.userId));
+      const tell = (userIds: string[], into: string | null): void =>
+        this.emitToMembers(organizationId, userIds, SOCKET_EVENTS.CONVERSATION_JOINED, { conversationId: gone, into });
+      tell(viewers.filter((id) => mayFollow.has(id)), kept);
+      tell(viewers.filter((id) => !mayFollow.has(id)), null);
+    });
+  }
+
   /** Tell one person that a teammate gave them this chat. Sent only if they can see it by then. */
   emitConversationAssigned(
     organizationId: string,
@@ -219,6 +239,11 @@ export class RealtimeGateway
     this.emitToMembers(organizationId, userIds, SOCKET_EVENTS.APPROVED_UPDATED, news ?? {});
   }
 
+  /** A sound or a pop-up for one person. LiveAlertsService decides who gets one. */
+  emitAlert(organizationId: string, userId: string, alert: LiveAlertDto): void {
+    this.emitToMembers(organizationId, [userId], SOCKET_EVENTS.ALERT, alert);
+  }
+
   /**
    * A teammate is writing a reply. Passed on only to colleagues who can see the chat, and only if
    * the sender can see it too. The customer is never told.
@@ -257,9 +282,13 @@ export class RealtimeGateway
     payload: unknown,
     onlyTo?: string,
   ): void {
+    this.enqueue(conversationId, event, () => this.send(organizationId, conversationId, event, payload, onlyTo));
+  }
+
+  private enqueue(conversationId: string, event: string, send: () => Promise<void>): void {
     const previous = this.deliveries.get(conversationId) ?? Promise.resolve();
     const current = previous
-      .then(() => this.send(organizationId, conversationId, event, payload, onlyTo))
+      .then(send)
       .catch((err) =>
         // Drop the event: sending it without knowing who may see it would leak the chat.
         this.logger.error(

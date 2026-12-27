@@ -9,6 +9,7 @@ import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
 import { ImportedChatsService } from 'src/conversations/imported-chats.service';
 import type { ListConversationsQueryDto } from 'src/conversations/dto/conversation.dto';
+import { FreeRepliesService } from 'src/free-replies/free-replies.service';
 import { MessagesService } from 'src/messages/messages.service';
 import { OrganizationsService } from 'src/organizations/organizations.service';
 import type { WebhookEventData, WebhookJobData, WebhookSource } from 'src/queues/queue.constants';
@@ -82,10 +83,10 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
   };
   const organization = async () => (await db.organization.create({ data: { name: 'O', slug: `o${++serial}` } })).id;
 
+  const config = { get: (key: keyof Env) => env[key] ?? '' } as never;
   beforeAll(async () => {
     env.META_GRAPH_API_URL = await meta.start();
     db = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
-    const config = { get: (key: keyof Env) => env[key] ?? '' } as never;
     const none = {} as never;
     const credentials = new CredentialsService({ get: () => '' } as never);
     const whatsapp = new WhatsAppService(config, new MetaCloudProvider(config), none, none);
@@ -94,18 +95,20 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
     const assignments = new AssignmentsService(db as never, chats, realtime as never);
     numbers = new WhatsAppNumbersService(db as never, realtime as never, credentials, files as never, whatsapp);
     imports = new PhoneImportService(db as never, chats, realtime as never, credentials, whatsapp);
-    blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials);
+    blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials, new FreeRepliesService(db as never, realtime as never));
     phoneApp = new PhoneAppService(config, db as never, numbers, imports, whatsapp, credentials);
     liveWith = (inbox) => new WebhookProcessor(
       db as never, chats, assignments, realtime as never, config, none, storage as never, credentials,
-      mediaQueue as never, phoneApp, numbers, blocks, inbox,
+      mediaQueue as never, phoneApp, numbers, blocks,
+      { customerWrote: jest.fn() } as never, { customerWrote: jest.fn() } as never,
+      { noteStatus: () => Promise.resolve() } as never, none, inbox,
     );
     live = liveWith(none);
     embeddedSignup = new EmbeddedSignupService(config, numbers, whatsapp, phoneApp);
     outages = new NumberOutagesService(db as never, realtime as never, { about: async () => new Map() } as never);
     account = new AccountProcessor(db as never, phoneApp, blocks, none, { handleEvent: jest.fn() } as never);
-    history = new HistoryProcessor(db as never, chats, new ImportedChatsService(db as never, chats), realtime as never, imports, phoneApp, mediaQueue as never, none);
-    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, storage as never, credentials, numbers, blocks);
+    history = new HistoryProcessor(db as never, chats, new ImportedChatsService(db as never, chats), realtime as never, imports, phoneApp, mediaQueue as never, none, config);
+    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, storage as never, credentials, numbers, blocks, none, none);
     orgs = new OrganizationsService(
       db as never, { confirmPassword: jest.fn() } as never, { logoutBeforeDelete: jest.fn() } as never, files as never,
       { revoke: jest.fn() } as never, phoneApp,
@@ -1048,7 +1051,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       expect(await db.conversation.count({ where: { organizationId: orgId } })).toBe(0);
 
       const none = { add: jest.fn().mockResolvedValue(null) } as never;
-      const inbox = new WebhookInboxService(db as never, none, none, none);
+      const inbox = new WebhookInboxService(db as never, none, none, none, config);
       await db.messageWithoutNumber.updateMany({ data: { receivedAt: new Date(Date.now() - 29 * DAY) } });
       await inbox.sweep();
       expect(await aside()).toEqual(['h1']);
@@ -1342,7 +1345,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       const { id: conversationId } = await chat(customer);
       const metadata = react('r1', 'w1', '👍');
       const old = await db.message.create({ data: { organizationId: orgId, conversationId, direction: 'INBOUND', type: 'SYSTEM', metadata } });
-      expect(chats.messageToDto(old).label).toBe('Reacted 👍');
+      expect((await chats.messageToDto(old)).label).toBe('Reacted 👍');
     });
   });
 
@@ -1380,7 +1383,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       const { id: conversationId } = await chat(customer);
       const metadata = { type: 'button', button: { text: 'Yes', payload: 'Y' } };
       const old = await db.message.create({ data: { organizationId: orgId, conversationId, direction: 'INBOUND', type: 'SYSTEM', metadata } });
-      expect(chats.messageToDto(old)).toMatchObject({ text: 'Yes', label: null });
+      expect(await chats.messageToDto(old)).toMatchObject({ text: 'Yes', label: null });
     });
   });
 
@@ -1533,7 +1536,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
       it.each(['POST', 'GET'])('while Meta is asked again for its messages (%s), ends them all the same', async (method) => {
         const { id } = await numbers.connectMeta(orgId, typed());
         during(`${method} /${waba}/subscribed_apps`, () => deleteNumber(id));
-        await expect(controller().reconnect(owner, id)).rejects.toThrow(NotFoundException);
+        await expect(controller().reconnect(owner, id, {})).rejects.toThrow(NotFoundException);
         expect(subscribed()).toBe(false);
       });
 
@@ -1545,7 +1548,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
           meta.cutOff = 'subscribed_apps';
           setTimeout(() => (meta.cutOff = null), 0);
         });
-        await expect(controller().reconnect(owner, id)).rejects.toThrow(NotFoundException);
+        await expect(controller().reconnect(owner, id, {})).rejects.toThrow(NotFoundException);
         expect(subscribed()).toBe(false);
       });
 
@@ -1559,7 +1562,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
         const { id } = await numbers.connectMeta(orgId, typed());
         meta.tokens.set(`newer-${waba}`, waba);
         during(`GET /${waba}/subscribed_apps`, () => numbers.update(orgId, id, { accessToken: `newer-${waba}` }));
-        await expect(controller().reconnect(owner, id)).resolves.toMatchObject({ connected: true });
+        await expect(controller().reconnect(owner, id, {})).resolves.toMatchObject({ connected: true });
         expect(subscribed()).toBe(true);
       });
 
@@ -1785,7 +1788,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
         gone.length = 0;
         const results = await Promise.allSettled([
           numbers.connectMeta(orgId, typed()),
-          qr.connect({ organizationId: orgId, displayName: 'Phone', displayPhone: '+15550001000' }),
+          qr.connect({ organizationId: orgId, riskAcceptedById: owner.userId, displayName: 'Phone', displayPhone: '+15550001000' }),
         ]);
         expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
         const [added] = await db.whatsAppNumber.findMany();
@@ -1825,7 +1828,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
         defaultJobOptions: { attempts: 5, backoff: { type: 'exponential', delay: 2000 } },
       });
       const other = new Queue<WebhookJobData>(`${name}-other`, { connection });
-      const inbox = new WebhookInboxService(db as never, queue as never, other as never, other as never);
+      const inbox = new WebhookInboxService(db as never, queue as never, other as never, other as never, config);
       const processor = liveWith(inbox);
       const worker = new Worker<WebhookJobData>(name, (job) => processor.process(job), { connection });
       try {
@@ -1947,7 +1950,7 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
 
     it('waits a moment for a number it does not know yet, but not for ever', async () => {
       const none = {} as never;
-      const inbox = new WebhookInboxService(db as never, none, none, none);
+      const inbox = new WebhookInboxService(db as never, none, none, none, config);
       const worker = liveWith(inbox);
       const payload = event('messages', { metadata: metadata(), messages: [text('w1', customer, 'Hello')] });
       const attempt = async (attemptsMade: number, source = 'META') => {
@@ -2538,6 +2541,13 @@ databaseSuite('a number used next to the WhatsApp Business app', () => {
         // The same pieces again change nothing.
         await chunk(100, [thread(ann, text('a2', ann, 'Are you open?', HOUR), text('a3', ann, 'Hello?', HOUR / 2))]);
         expect((await chat(ann)).unreadCount).toBe(2);
+      });
+
+      it('shows in the list what the customer asked, not what the phone said by itself', async () => {
+        await outAndBack();
+        await chunk(100, [thread(ann, text('g1', ann, 'Are you open?', HOUR), text('g2', SHOP, 'Thanks, we answer soon', HOUR - 1000))]);
+        expect(await db.message.count({ where: { isAutomatic: true } })).toBe(1);
+        expect((await chat(ann)).lastMessagePreview).toBe('Are you open?');
       });
 
       it.each(['resolved', 'open'])('forgets nobody when storing a piece fails halfway (%s chat)', async (state) => {

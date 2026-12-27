@@ -152,6 +152,7 @@ export class NumberEmailsService implements AlertSource<Due> {
       to: person.email,
       timeZone: person.timeZone,
       isAlone: members === 1,
+      isQrOn: this.config.get('UNOFFICIAL_ENABLED', { infer: true }),
       frontendUrl: this.config.get('FRONTEND_URL', { infer: true }),
     });
   }

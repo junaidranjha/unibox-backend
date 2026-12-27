@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { Env } from 'src/config/env.schema';
 import type { IWhatsAppProvider } from './whatsapp-provider.interface';
 import type {
+  AddressNow,
   DownloadedMedia,
   DownloadMediaRequest,
   SendMediaRequest,
@@ -71,6 +72,15 @@ export class UnofficialProvider implements IWhatsAppProvider {
     return this.send(req, 'send-text', { text: req.body }, UnofficialProvider.SEND_TIMEOUT_MS);
   }
 
+  sendNumberRequest(): Promise<SendTextResponse> {
+    return Promise.reject(new WhatsAppSendError('not supported by the gateway', 'This number cannot ask for a phone number.', false));
+  }
+
+  /** The gateway has its own call for this, which we do not use yet. The app does not offer it. */
+  sendReaction(): Promise<SendTextResponse> {
+    return Promise.reject(new WhatsAppSendError('reactions not supported by the gateway', 'Reactions do not work on this number yet.', false));
+  }
+
   sendMedia(req: SendMediaRequest): Promise<SendTextResponse> {
     return this.send(
       req,
@@ -95,7 +105,7 @@ export class UnofficialProvider implements IWhatsAppProvider {
   }
 
   private async send(
-    req: WhatsAppRoute & { to: string },
+    req: WhatsAppRoute & { to: AddressNow },
     action: string,
     content: Record<string, unknown>,
     timeoutMs: number,
@@ -109,6 +119,8 @@ export class UnofficialProvider implements IWhatsAppProvider {
     if (!this.gatewayUrl) throw notSent('UNOFFICIAL_GATEWAY_URL is not configured');
     // An UNOFFICIAL number with no linked gateway session: fail fast rather than leak a 404.
     if (!req.phoneNumberId) throw notSent('number has no connected gateway session');
+    const to = typeof req.to === 'function' ? await req.to() : req.to;
+    if (typeof to !== 'string') throw notSent('the gateway needs a phone number');
 
     const url = `${this.gatewayUrl}/sessions/${encodeURIComponent(req.phoneNumberId)}/messages/${action}`;
     let res: Response;
@@ -117,7 +129,7 @@ export class UnofficialProvider implements IWhatsAppProvider {
       res = await fetch(url, {
         method: 'POST',
         headers: { 'X-API-Key': req.accessToken, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId: `${req.to.replace(/^\+/, '')}@c.us`, ...content }),
+        body: JSON.stringify({ chatId: `${to.replace(/^\+/, '')}@c.us`, ...content }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       body = await res.text();
@@ -137,8 +149,7 @@ export class UnofficialProvider implements IWhatsAppProvider {
   }
 
   /**
-   * There is no template send path yet. This exists so a
-   * future template-capable call site fails with a typed error rather than silently degrading.
+   * Meta's approved messages do not exist for these numbers, and the app does not offer them.
    */
   sendTemplate(): never {
     throw new TemplateUnsupportedError();

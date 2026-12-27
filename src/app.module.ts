@@ -21,6 +21,10 @@ import { MediaModule } from './media/media.module';
 import { withoutQuery } from './common/log-request';
 import { ConversationsModule } from './conversations/conversations.module';
 import { MessagesModule } from './messages/messages.module';
+import { NewChatsModule } from './new-chats/new-chats.module';
+import { NumberHoursModule } from './number-hours/number-hours.module';
+import { RemindersModule } from './reminders/reminders.module';
+import { FirstStepsModule } from './first-steps/first-steps.module';
 import { AssignmentsModule } from './assignments/assignments.module';
 import { LabelsModule } from './labels/labels.module';
 import { SavedRepliesModule } from './saved-replies/saved-replies.module';
@@ -64,6 +68,10 @@ import type { Env } from './config/env.schema';
     MediaModule,
     ConversationsModule,
     MessagesModule,
+    NewChatsModule,
+    NumberHoursModule,
+    RemindersModule,
+    FirstStepsModule,
     AssignmentsModule,
     LabelsModule,
     SavedRepliesModule,

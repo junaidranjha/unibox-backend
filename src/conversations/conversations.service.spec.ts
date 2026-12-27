@@ -24,6 +24,8 @@ describe('ConversationsService', () => {
     assignment: { userId: 'u1', user: { name: 'A' } },
     lastMessage: null,
     labels: [],
+    events: [],
+    _count: { events: 0 },
     whatsappNumber: { provider: 'META', onPhoneApp: false, createdAt: new Date(0), phoneImport: null },
     notes: [],
   };
@@ -53,6 +55,7 @@ describe('ConversationsService', () => {
       earlyReaction: { findMany: jest.fn().mockResolvedValue([]) },
       noteMention: { updateMany: jest.fn() },
       unreadMark: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      reminder: { findUnique: jest.fn().mockResolvedValue(null), deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       numberAssignment: { findFirst: jest.fn().mockResolvedValue(null) },
     };
     realtime = { emitConversationUpdated: jest.fn() };
@@ -264,7 +267,7 @@ describe('ConversationsService', () => {
 
     it('returns the first message when a request is repeated', async () => {
       prisma.message.create.mockRejectedValue(duplicate);
-      prisma.message.findUniqueOrThrow.mockResolvedValue({ id: 'first' });
+      prisma.message.findUnique.mockResolvedValue({ id: 'first' });
       const params = { conversationId: 'c1', organizationId: 'org1', sentByUserId: 'u1', text: 'hi' };
       expect(await service.recordOutboundPlaceholder({ ...params, clientId: 'abcdefgh' })).toEqual({
         message: { id: 'first' },
@@ -283,13 +286,13 @@ describe('ConversationsService', () => {
       });
     });
 
-    it('shows a send that was interrupted as not confirmed, without a retry', () => {
+    it('shows a send that was interrupted as not confirmed, without a retry', async () => {
       const message = (createdAt: Date): any => ({ status: MessageStatus.PENDING, type: 'TEXT', createdAt });
-      const old = service.messageToDto(message(new Date(Date.now() - 10 * 60_000)));
+      const old = await service.messageToDto(message(new Date(Date.now() - 10 * 60_000)));
       expect(old.status).toBe(MessageStatus.FAILED);
       expect(old.errorMessage).toMatch(/could not confirm/);
       expect(old.canRetry).toBeFalsy();
-      expect(service.messageToDto(message(new Date())).status).toBe(MessageStatus.PENDING);
+      expect((await service.messageToDto(message(new Date()))).status).toBe(MessageStatus.PENDING);
     });
   });
 

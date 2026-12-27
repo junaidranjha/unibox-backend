@@ -50,6 +50,20 @@ export class FakeTemplates {
     return next === 'lost' ? null : done;
   }
 
+  /** The code with which Meta refuses to send one, or null. */
+  refusalOf(wabaId: string, address: string, sent: { name: string; language?: { code: string }; components?: Array<{ type: string; parameters?: Array<{ type: string; text?: string }> }> }): number | null {
+    const template = this.of(wabaId).find((t) => t.name === sent.name && t.language === sent.language?.code);
+    if (!template) return 132001;
+    if (template.status === 'PAUSED') return 132015;
+    if (template.status === 'DISABLED') return 132016;
+    if (template.status !== 'APPROVED') return 132001;
+    if (address === 'marketing_messages' && template.category !== 'MARKETING') return 131055;
+    const given = sent.components?.find((c) => c.type === 'body')?.parameters ?? [];
+    const blanks = template.components.find((c) => c.type === 'BODY')?.text?.match(/\{\{\d+\}\}/g) ?? [];
+    if (given.length !== blanks.length) return 132000;
+    return given.some((p) => p.type !== 'text' || !p.text || /[\n\t]| {4}/.test(p.text)) ? 132018 : null;
+  }
+
   private create(list: FakeTemplate[], body: Record<string, unknown>): object {
     const { name, language, category, components } = body as unknown as FakeTemplate;
     const refuse = (subcode: number): Refusal => ({ status: 400, code: 100, subcode });

@@ -10,6 +10,7 @@ import {
   nextRead,
   stateOf,
   whenNotListed,
+  whileAllAreAds,
 } from './state';
 
 const HOUR = 3_600_000;
@@ -219,6 +220,25 @@ describe("an event that comes after Meta's list, but is older", () => {
     const paused = with_(approved, afterRead(approved, listed({ status: 'PAUSED' }), NOW, null));
     expect(afterStatusEvent(paused, { event: 'PAUSED', other_info: { title: 'SECOND_PAUSE' } }, EARLIER)).toEqual({
       pausedUntil: new Date(NOW.getTime() + 3 * HOUR), pauses: 2,
+    });
+  });
+
+  describe('while Meta counts all of an account as advertising', () => {
+    const during = (m: ApprovedMessage, change: Partial<ApprovedMessage>) => with_(m, whileAllAreAds(m, change, NOW));
+    const allowed = { category: 'MARKETING', adAllowedAt: ago(DAY), adAllowedById: 'u', adSince: ago(DAY) } as const;
+
+    it('makes no approved message cheaper', () => {
+      expect(during(message(), { status: 'APPROVED', category: 'UTILITY' })).toMatchObject({ status: 'APPROVED', category: 'MARKETING', adAllowedAt: null, adSince: ago(DAY) });
+      expect(during(message({ status: 'APPROVED' }), { comingCategory: null })).toMatchObject({ category: 'MARKETING', adSince: NOW });
+      const later = during(message({ status: 'APPROVED', ...allowed }), { comingCategory: 'UTILITY', comingAt: NOW });
+      expect(isAdvertising(later, NOW)).toBe(true);
+    });
+
+    it('keeps what an owner allowed, and follows the rest', () => {
+      const m = message({ status: 'PAUSED', ...allowed });
+      expect(during(m, { status: 'APPROVED', category: 'UTILITY', adAllowedAt: null, adAllowedById: null, adSince: null })).toMatchObject({ status: 'APPROVED', ...allowed });
+      expect(during(m, { status: 'GONE', category: 'UTILITY' })).toMatchObject({ status: 'GONE', category: 'UTILITY' });
+      expect(during(message(), { status: 'REFUSED' })).toMatchObject({ status: 'REFUSED', category: 'UTILITY' });
     });
   });
 });

@@ -41,10 +41,12 @@ export function lostNumberEmail(params: {
   timeZone: string | null;
   /** Nobody else is in the workspace. */
   isAlone: boolean;
+  /** Numbers can be linked with a QR code. */
+  isQrOn: boolean;
   frontendUrl: string;
   now?: Date;
 }): Mail {
-  const { number, name, outage, to, timeZone, isAlone, frontendUrl, now = new Date() } = params;
+  const { number, name, outage, to, timeZone, isAlone, isQrOn, frontendUrl, now = new Date() } = params;
   const cause = causeOf(outage);
   const isTyped = number.provider === WhatsAppProvider.META && !number.onPhoneApp;
   const hasPhone = number.onPhoneApp || number.provider === WhatsAppProvider.UNOFFICIAL;
@@ -83,6 +85,9 @@ export function lostNumberEmail(params: {
     }
     if (cause === Cause.ACCESS) {
       return [isTyped ? 'Paste a new access token from Meta.' : 'Sign in with Meta again.', 'Renew access'];
+    }
+    if (number.provider === WhatsAppProvider.UNOFFICIAL && !isQrOn) {
+      return [`Linking with a QR code is switched off right now. Answer its customers on ${thePhone}.`, 'Open Numbers'];
     }
     // Whoever reads this was away, so customers may wait there already.
     if (hasPhone && isDoubted(cause)) return [`Look on ${thePhone} first, so nobody waits. Then reconnect it.`, 'Reconnect'];

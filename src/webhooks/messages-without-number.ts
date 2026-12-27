@@ -1,5 +1,6 @@
-import type { Prisma, WhatsAppNumber } from '@prisma/client';
+import { WhatsAppProvider, type Prisma, type WhatsAppNumber } from '@prisma/client';
 import type { PrismaService } from 'src/prisma/prisma.service';
+import type { WebhookEventData } from 'src/queues/queue.constants';
 import type { MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
 
 /**
@@ -7,8 +8,8 @@ import type { MetaMessage, MetaWebhookValue } from 'src/whatsapp/whatsapp.types'
  * business-scoped user id:
  * https://developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids
  *
- * Our chats are found by phone number, so such a message cannot be shown yet. It is kept apart, so that
- * nobody else's message waits for it, for as long as an event that could not be handled.
+ * While HIDDEN_NUMBERS_ENABLED is off, such a message of somebody without a chat here is kept apart, for as long
+ * as an event that could not be handled. `playIn` handles it once the switch is on.
  */
 export async function setAside(
   prisma: PrismaService,
@@ -19,7 +20,7 @@ export async function setAside(
   receivedAt: Date,
 ): Promise<boolean> {
   const userId = field === 'messages' ? msg.from_user_id : msg.to_user_id;
-  // The event as if it held only this message, ready to be handled once chats can do without a number.
+  // The event as if it held only this message, ready to be handled later.
   const data: MetaWebhookValue = {
     metadata: value.metadata,
     contacts: value.contacts?.filter((c) => userId && c?.user_id === userId),
@@ -52,4 +53,36 @@ export async function forgetSetAside(
   aboutId: string,
 ): Promise<void> {
   await prisma.messageWithoutNumber.deleteMany({ where: { whatsappNumberId, aboutId } });
+}
+
+const AT_ONCE = 200;
+
+/** Handle messages that were set aside, oldest first, as if they had just come. Again after any failure. */
+export async function playIn(prisma: PrismaService): Promise<void> {
+  const rows = await prisma.messageWithoutNumber.findMany({
+    orderBy: { receivedAt: 'asc' },
+    take: AT_ONCE,
+    include: { whatsappNumber: { select: { provider: true, wabaId: true } } },
+  });
+  for (const { id, data, receivedAt, whatsappNumber } of rows) {
+    const value = data as unknown as MetaWebhookValue;
+    const field = value.message_echoes ? 'smb_message_echoes' : 'messages';
+    const event: WebhookEventData = {
+      kind: 'meta',
+      source: whatsappNumber.provider === WhatsAppProvider.THREESIXTYDIALOG ? 'THREESIXTYDIALOG' : 'META',
+      receivedAt: receivedAt.toISOString(),
+      payload: {
+        object: 'whatsapp_business_account',
+        entry: [{ id: whatsappNumber.wabaId ?? '', changes: [{ field, value }] }],
+      },
+    };
+    // Both or neither, so that a message is never lost and never waits twice.
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.messageWithoutNumber.deleteMany({ where: { id } });
+      if (count === 0) return;
+      await tx.webhookEvent.create({
+        data: { data: event as unknown as Prisma.InputJsonValue, receivedAt, nextTryAt: new Date() },
+      });
+    });
+  }
 }

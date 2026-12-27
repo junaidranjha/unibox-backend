@@ -1,7 +1,10 @@
 import type {
+  AddressNow,
   DownloadedMedia,
   MediaKind,
   SendMediaRequest,
+  SendReactionRequest,
+  SendTemplateRequest,
   SendTextRequest,
   SendTextResponse,
 } from '../whatsapp.types';
@@ -25,13 +28,52 @@ export interface CloudEndpoint {
   messagesUrl: string;
   mediaUrl: string;
   headers: Record<string, string>;
+  /** "If the plus sign is omitted, your business phone number's country calling code is prepended": somebody else gets it. */
+  wantsPlus?: boolean;
 }
 
+const withPlus = (phone: string): string => (/^\d+$/.test(phone) ? `+${phone}` : phone);
+
 export function sendCloudText(endpoint: CloudEndpoint, req: SendTextRequest): Promise<SendTextResponse> {
-  return postMessage(endpoint, {
-    to: req.to,
+  return postMessage(endpoint, req.to, {
+    ...quote(req.replyTo),
     type: 'text',
     text: { preview_url: false, body: req.body },
+  });
+}
+
+/** Shows the earlier message above this one. WhatsApp leaves it out when that is older than about 30 days. */
+const quote = (messageId: string | undefined) => (messageId ? { context: { message_id: messageId } } : {});
+
+/** Meta checks the message only afterwards: a refusal comes as a "failed" status with this answer's id. */
+export function sendCloudReaction(endpoint: CloudEndpoint, req: SendReactionRequest): Promise<SendTextResponse> {
+  return postMessage(endpoint, req.to, {
+    recipient_type: 'individual',
+    type: 'reaction',
+    reaction: { message_id: req.messageId, emoji: req.emoji ?? '' },
+  });
+}
+
+/** WhatsApp adds a button of its own, in the customer's language. Tapping it shares their phone number. */
+export function sendCloudNumberRequest(endpoint: CloudEndpoint, req: SendTextRequest): Promise<SendTextResponse> {
+  return postMessage(endpoint, req.to, {
+    recipient_type: 'individual',
+    ...quote(req.replyTo),
+    type: 'interactive',
+    interactive: { type: 'request_contact_info', body: { text: req.body }, action: { name: 'request_contact_info' } },
+  });
+}
+
+export function sendCloudTemplate(endpoint: CloudEndpoint, req: SendTemplateRequest): Promise<SendTextResponse> {
+  const parameters = req.values.map((text) => ({ type: 'text', text }));
+  return postMessage(endpoint, req.to, {
+    recipient_type: 'individual',
+    type: 'template',
+    template: {
+      name: req.name,
+      language: { code: req.language },
+      ...(parameters.length > 0 && { components: [{ type: 'body', parameters }] }),
+    },
   });
 }
 
@@ -40,8 +82,8 @@ export async function sendCloudMedia(
   req: SendMediaRequest,
 ): Promise<SendTextResponse> {
   const id = await upload(endpoint, req);
-  return postMessage(endpoint, {
-    to: req.to,
+  return postMessage(endpoint, req.to, {
+    ...quote(req.replyTo),
     type: req.kind,
     [req.kind]: {
       id,
@@ -93,15 +135,18 @@ async function upload(endpoint: CloudEndpoint, req: SendMediaRequest): Promise<s
 
 async function postMessage(
   endpoint: CloudEndpoint,
+  to: AddressNow,
   message: Record<string, unknown>,
 ): Promise<SendTextResponse> {
+  const address = typeof to === 'function' ? await to() : to;
+  const recipient = typeof address !== 'string' ? { recipient: address.userId } : { to: endpoint.wantsPlus ? withPlus(address) : address };
   let res: Response;
   let body: string;
   try {
     res = await fetch(endpoint.messagesUrl, {
       method: 'POST',
       headers: { ...endpoint.headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messaging_product: 'whatsapp', ...message }),
+      body: JSON.stringify({ messaging_product: 'whatsapp', ...recipient, ...message }),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     body = await res.text();
@@ -110,13 +155,16 @@ async function postMessage(
   }
   if (!res.ok) throw refusedSend(endpoint.name, res.status, body);
   let id: string | undefined;
+  let waId: string | undefined;
   try {
-    id = (JSON.parse(body) as { messages?: Array<{ id?: string }> }).messages?.[0]?.id;
+    const answer = JSON.parse(body) as { messages?: Array<{ id?: string }>; contacts?: Array<{ wa_id?: string }> };
+    id = answer.messages?.[0]?.id;
+    waId = answer.contacts?.[0]?.wa_id;
   } catch {
     /* handled below */
   }
   if (!id) throw failedRequest(endpoint.name, new Error('accepted without a message id'));
-  return { waMessageId: id };
+  return { waMessageId: id, ...(waId && { waId }) };
 }
 
 /** Fetch a file with a size limit. Follows no redirects, so our token goes nowhere unexpected. */

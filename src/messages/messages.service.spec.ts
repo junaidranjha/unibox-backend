@@ -22,9 +22,10 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     whatsAppNumber: { findUniqueOrThrow: jest.fn().mockResolvedValue(number) },
     message: { findFirst: jest.fn().mockResolvedValue({ id: 'm1' }) },
     numberOutage: { findFirst: jest.fn().mockResolvedValue(null) },
+    conversation: { count: jest.fn().mockResolvedValue(1) },
   };
   const conversations = {
-    loadAccessible: jest
+    loadCurrent: jest
       .fn()
       .mockResolvedValue({ id: 'c1', organizationId: 'org1', whatsappNumberId: 'n1', contact: { waId: '1' } }),
     recordOutboundPlaceholder: jest.fn((p: object) =>
@@ -33,9 +34,11 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     claimForRetry: jest.fn().mockResolvedValue(stored),
     markMessageSent: jest.fn(async (id: string, waMessageId: string) => ({ id, status: 'SENT', waMessageId })),
     markMessageFailed: jest.fn(async (id: string, failure: object) => ({ id, status: 'FAILED', ...failure })),
+    addressOf: jest.fn().mockResolvedValue({ to: '1' }),
     toDto: jest.fn(() => ({ canReply: true })),
     messageToDto: jest.fn((m) => m),
-    publish: jest.fn(),
+    stillOpen: jest.fn().mockResolvedValue([]),
+    publish: jest.fn().mockResolvedValue(undefined),
   };
   const whatsapp = {
     sendText: jest.fn().mockResolvedValue({ waMessageId: 'wa1' }),
@@ -57,6 +60,8 @@ function setup(state: { isActive?: boolean; isConnected?: boolean } = {}) {
     new CredentialsService({ get: () => '' } as never),
     numbers as never,
     { noteRefusal: jest.fn() } as never,
+    {} as never,
+    {} as never,
   );
   return { svc, prisma, conversations, whatsapp, realtime, storage, numbers };
 }

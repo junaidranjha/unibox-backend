@@ -37,6 +37,11 @@ describe('environment', () => {
     expect(publicConfig({ META_DETAILS_ENABLED: 'false' }).metaDetails.enabled).toBe(false);
   });
 
+  it('says nothing to customers by itself unless that is switched on', () => {
+    expect(publicConfig({}).autoMessages.enabled).toBe(false);
+    expect(publicConfig({ AUTO_MESSAGES_ENABLED: 'true' }).autoMessages.enabled).toBe(true);
+  });
+
   it('sends no emails about numbers unless they are switched on and there is a mail server', () => {
     const production = { NODE_ENV: 'production', TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY: '0', FRONTEND_URL, ALERT_EMAILS_ENABLED: 'true' };
     const smtp = { SMTP_HOST: 'smtp.example.com', MAIL_FROM: 'ingeniousTrio <no-reply@example.com>' };
@@ -45,9 +50,26 @@ describe('environment', () => {
     expect(publicConfig({ ...production, ...smtp }).alertEmails.enabled).toBe(true);
   });
 
+  it('keeps sign-up closed unless it is switched on, and offers early access only with an address', () => {
+    expect(publicConfig({}).publicSignup).toEqual({ enabled: false, earlyAccessUrl: 'https://new.ingenioustrio.com/#early' });
+    expect(publicConfig({ PUBLIC_SIGNUP_ENABLED: 'true' }).publicSignup.enabled).toBe(true);
+    expect(publicConfig({ EARLY_ACCESS_URL: '' }).publicSignup.earlyAccessUrl).toBeNull();
+    expect(() => publicConfig({ EARLY_ACCESS_URL: 'javascript:alert(1)' })).toThrow('web address');
+  });
+
   it('keeps approved messages off unless they are switched on', () => {
     expect(publicConfig({}).approvedMessages.enabled).toBe(false);
     expect(publicConfig({ APPROVED_MESSAGES_ENABLED: 'true' }).approvedMessages.enabled).toBe(true);
+  });
+
+  it('keeps answering one message and reacting off unless they are switched on', () => {
+    expect(publicConfig({}).replyTools.enabled).toBe(false);
+    expect(publicConfig({ REPLY_TOOLS_ENABLED: 'true' }).replyTools.enabled).toBe(true);
+  });
+
+  it('keeps customers who hide their number off unless they are switched on', () => {
+    expect(publicConfig({}).hiddenNumbers.enabled).toBe(false);
+    expect(publicConfig({ HIDDEN_NUMBERS_ENABLED: 'true' }).hiddenNumbers.enabled).toBe(true);
   });
 
   it('starts in production only with safe secrets and a stated number of proxies', () => {

@@ -18,10 +18,12 @@ import {
   type WhatsAppNumber,
 } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
+import type { AuthenticatedUser } from 'src/common/types/request.types';
 import { visibleNumbersWhere } from 'src/conversations/conversation-visibility';
 import { emptyHoldIn, HOLD_MS } from 'src/conversations/held-names';
 import { FileCleanupService } from 'src/media/file-cleanup.service';
 import { DELETE_TX, retryDeadlock } from 'src/prisma/delete-transaction';
+import { hoursDto } from 'src/number-hours/number-hours.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { forgetClosedAccounts } from 'src/users/close-account';
@@ -60,12 +62,16 @@ export interface CreateNumberInput extends Omit<CreateWhatsAppNumberDto, 'wabaId
   /** Used next to the WhatsApp Business app. */
   onPhoneApp?: boolean;
   metaLink?: MetaLink;
+  /** UNOFFICIAL only: who accepted that WhatsApp may block it. */
+  riskAcceptedById?: string;
 }
 
 const NUMBER_INCLUDE = {
   assignments: true,
   phoneImport: true,
-  _count: { select: { conversations: { where: { phoneBookName: { not: null } } } } },
+  hours: true,
+  qrConsent: true,
+  _count: { select: { conversations: { where: { phoneBookName: { not: null }, phoneBookNameAt: { not: null } } } } },
 } satisfies Prisma.WhatsAppNumberInclude;
 type NumberRow = Prisma.WhatsAppNumberGetPayload<{ include: typeof NUMBER_INCLUDE }>;
 
@@ -351,7 +357,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
   async create(organizationId: string, dto: CreateNumberInput): Promise<WhatsAppNumberDto> {
     await this.assertNotConnected(dto.phoneNumberId);
 
-    const { provider, externalId, accessToken, ...rest } = dto;
+    const { provider, externalId, accessToken, riskAcceptedById, ...rest } = dto;
     const number = await this.prisma
       .$transaction(async (tx) => {
         // Not a full lock: new chats and messages of the workspace need not wait.
@@ -364,6 +370,7 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
             externalId,
             accessToken: this.credentials.encrypt(accessToken),
             color: await this.leastUsedColor(organizationId, tx),
+            ...(riskAcceptedById && { qrConsent: { create: { organizationId, userId: riskAcceptedById } } }),
             ...rest,
           },
           include: NUMBER_INCLUDE,
@@ -376,6 +383,21 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
       });
     this.realtime.emitNumberUpdated(organizationId, number.id);
     return this.toDto(number, []);
+  }
+
+  /**
+   * Nobody gets a code to scan before somebody accepted that WhatsApp may block the number. Asked once for
+   * each number, so also for those from before we asked.
+   */
+  async checkQrRisk(user: AuthenticatedUser, id: string, accepts = false): Promise<void> {
+    const { organizationId, userId } = user;
+    const number = await this.prisma.whatsAppNumber.findFirst({ where: { id, organizationId }, include: { qrConsent: true } });
+    if (!number) throw new NotFoundException('WhatsApp number not found');
+    if (number.provider !== WhatsAppProvider.UNOFFICIAL || number.qrConsent) return;
+    if (!accepts) throw new ConflictException('First accept that WhatsApp may block this number');
+    // Two people at once: the first counts.
+    await this.prisma.qrConsent.createMany({ data: { organizationId, whatsappNumberId: id, userId }, skipDuplicates: true });
+    this.realtime.emitNumberUpdated(organizationId, id);
   }
 
   /** Numbers for this phone in any workspace. Only to decide who may connect it, never to show. */
@@ -700,6 +722,8 @@ export class WhatsAppNumbersService implements OnApplicationBootstrap {
             names: n._count.conversations,
           }
         : null,
+      hours: n.hours && hoursDto(n.hours),
+      qrRiskAccepted: !!n.qrConsent,
       createdAt: n.createdAt,
       assignedUserIds,
     };

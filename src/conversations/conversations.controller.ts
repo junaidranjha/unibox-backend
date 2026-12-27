@@ -15,6 +15,7 @@ import type { PaginatedResult } from 'src/common/dto/pagination.dto';
 import { ConversationsService } from './conversations.service';
 import { NotesService } from './notes.service';
 import {
+  ChatEventDto,
   ChatGapDto,
   ConversationCountsDto,
   ConversationDto,
@@ -71,6 +72,12 @@ export class ConversationsController {
   @Get(':id/gaps')
   gaps(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ChatGapDto[]> {
     return this.conversations.gaps(user, id);
+  }
+
+  /** What happened to this chat besides messages, such as a customer's new phone number. */
+  @Get(':id/events')
+  events(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ChatEventDto[]> {
+    return this.conversations.events(user, id);
   }
 
   @Get(':id/notes')

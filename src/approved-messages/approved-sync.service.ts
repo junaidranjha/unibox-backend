@@ -6,7 +6,7 @@ import {
   type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Role, WhatsAppProvider, type ApprovedAccount, type ApprovedMessage, type Prisma } from '@prisma/client';
+import { ApprovedWarning, Role, WhatsAppProvider, type ApprovedAccount, type ApprovedMessage, type Prisma, type WhatsAppNumber } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { Env } from 'src/config/env.schema';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -16,6 +16,7 @@ import { MetaLimitedError, MetaRefusedError } from 'src/whatsapp/providers/meta-
 import { TOKEN_REFUSED } from 'src/whatsapp/send-error';
 import type { MetaWebhookValue } from 'src/whatsapp/whatsapp.types';
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
+import type { ApprovedNewsDto } from './approved-message.dto';
 import {
   afterCategoryEvent,
   afterRead,
@@ -25,8 +26,11 @@ import {
   isVisible,
   nextRead,
   stateOf,
+  whenAllAreAds,
   whenNotListed,
+  whileAllAreAds,
 } from './state';
+import { activeWarning, afterAccountEvent } from './warnings';
 
 const MINUTE = 60_000;
 const SWEEP_EVERY_MS = MINUTE;
@@ -39,7 +43,11 @@ const NOT_CONNECTED = 'None of these numbers is connected to WhatsApp. Connect o
 export const lacksRight = (err: unknown): boolean =>
   err instanceof MetaRefusedError && ([3, 10, 200].includes(err.code ?? 0) || (err.code === 100 && err.subcode === 33));
 
-type AccountKey = Pick<ApprovedAccount, 'organizationId' | 'wabaId'>;
+export type AccountKey = Pick<ApprovedAccount, 'organizationId' | 'wabaId'>;
+
+/** When Meta says something happened, never in the future. */
+const timeOf = (unixSeconds: number | undefined): Date =>
+  unixSeconds && unixSeconds > 0 ? new Date(Math.min(unixSeconds * 1000, Date.now())) : new Date();
 
 /**
  * Keeps approved messages as Meta has them: through its events, and by reading its list every day, because
@@ -74,15 +82,21 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
     return this.config.get('APPROVED_MESSAGES_ENABLED', { infer: true });
   }
 
-  /** An event of Meta about a template. Templates that were not made here are left alone. */
+  /** An event of Meta about a template or its account. Templates that were not made here are left alone. */
   async handleEvent(field: string, wabaId: string, time: number | undefined, value: MetaWebhookValue): Promise<void> {
+    if (this.isOn && wabaId && field === 'account_update') return this.handleWarning(wabaId, time, value);
+    if (this.isOn && wabaId && field === 'business_capability_update') {
+      // Meta documents several forms of this one, so its answer to a question is what counts.
+      await this.prisma.approvedAccount.updateMany({ where: { wabaId }, data: { limitReadAt: null, nextReadAt: new Date() } });
+      return;
+    }
     const isStatus = field === 'message_template_status_update';
     if (!this.isOn || (!isStatus && field !== 'template_category_update') || !wabaId) return;
     const { message_template_id: metaId, message_template_name: metaName } = value;
     const known = [metaId ? { metaId: String(metaId) } : null, metaName ? { metaName: String(metaName) } : null];
     const same = known.filter((v) => v !== null);
     if (same.length === 0) return;
-    const at = time && time > 0 ? new Date(Math.min(time * 1000, Date.now())) : new Date();
+    const at = timeOf(time);
 
     // Every workspace that has it. Names are made up here and never used twice, so they are as good as the
     // id, which is not known yet when the event overtakes Meta's answer.
@@ -92,6 +106,25 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
     }
     for (const organizationId of new Set(messages.map((m) => m.organizationId))) {
       await this.readBefore({ organizationId, wabaId }, new Date(Date.now() + READ_AFTER_EVENT_MS));
+    }
+  }
+
+  /** Meta says that messages of this account were sent as the wrong, cheaper kind. */
+  private async handleWarning(wabaId: string, time: number | undefined, value: MetaWebhookValue): Promise<void> {
+    const at = timeOf(time);
+    for (const account of await this.prisma.approvedAccount.findMany({ where: { wabaId } })) {
+      const change = afterAccountEvent(account, value, at);
+      if (!change) continue;
+      const { organizationId } = account;
+      // Its messages may have become advertising at once, without an event for each.
+      const nextReadAt = change.warning === ApprovedWarning.WARNED ? undefined : new Date();
+      await this.prisma.approvedAccount.updateMany({ where: { organizationId, wabaId }, data: { ...change, nextReadAt } });
+      if (change.warning === ApprovedWarning.SUSPENDED) {
+        // They cost more from this moment, and Meta's list can say so later.
+        const messages = await this.prisma.approvedMessage.findMany({ where: { organizationId, wabaId }, select: { id: true } });
+        for (const { id } of messages) await this.change(id, (m) => whenAllAreAds(m, at));
+      }
+      await this.announce({ organizationId, wabaId });
     }
   }
 
@@ -142,12 +175,36 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
     }
   }
 
+  /** WhatsApp refused a message for a reason that we should have known. */
+  async readSoon({ organizationId, wabaId }: Pick<WhatsAppNumber, 'organizationId' | 'wabaId'>): Promise<void> {
+    if (wabaId) await this.readBefore({ organizationId, wabaId }, new Date());
+  }
+
+  /** Ask Meta how many people a day this account may write to first. What we knew stays when it does not say. */
+  async readLimit({ organizationId, wabaId }: AccountKey): Promise<void> {
+    try {
+      const limit = await this.withToken({ organizationId, wabaId }, (token, number) =>
+        this.whatsapp.metaLimitOf(wabaId, number.phoneNumberId, token),
+      );
+      await this.prisma.approvedAccount.updateMany({
+        where: { organizationId, wabaId },
+        data: { limitReadAt: new Date(), dailyLimit: limit?.perDay ?? undefined, businessId: limit?.businessId ?? undefined },
+      });
+    } catch (err) {
+      this.logger.warn(`Daily limit of account ${wabaId} not read: ${(err as Error).message}`);
+      await this.prisma.approvedAccount.updateMany({ where: { organizationId, wabaId }, data: { limitReadAt: new Date() } });
+    }
+  }
+
   /** Compare our messages with Meta's list. Throws when Meta did not give it. */
-  async read({ organizationId, wabaId, lastReadAt }: ApprovedAccount): Promise<void> {
+  async read(account: ApprovedAccount): Promise<void> {
+    const { organizationId, wabaId, lastReadAt } = account;
     const load = (): Promise<ApprovedMessage[]> =>
       this.prisma.approvedMessage.findMany({ where: { organizationId, wabaId, metaName: { not: null } } });
     const messages = await load();
     const startedAt = new Date();
+    const where = { organizationId_wabaId: { organizationId, wabaId } };
+    const planned = await this.prisma.approvedAccount.findUnique({ where, select: { nextReadAt: true } });
     if (messages.length > 0) {
       const list = await this.withToken({ organizationId, wabaId }, (token) => this.whatsapp.metaTemplatesOf(wabaId, token));
       if (list) {
@@ -164,8 +221,11 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
         }
       }
     }
+    if (messages.length > 0) await this.readLimit({ organizationId, wabaId });
     const nextReadAt = nextRead(await load(), new Date());
-    await this.prisma.approvedAccount.updateMany({ where: { organizationId, wabaId }, data: { lastReadAt: startedAt, nextReadAt } });
+    await this.prisma.approvedAccount.updateMany({ where: { organizationId, wabaId }, data: { lastReadAt: startedAt } });
+    // An event that came meanwhile can ask for the next reading earlier.
+    if (planned) await this.prisma.approvedAccount.updateMany({ where: { organizationId, wabaId, nextReadAt: planned.nextReadAt }, data: { nextReadAt } });
   }
 
   /**
@@ -173,17 +233,31 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
    * somebody else changed it at the same moment, so nothing is lost.
    */
   async change(id: string, next: (m: ApprovedMessage) => Partial<ApprovedMessage> | null): Promise<void> {
+    const account = await this.prisma.approvedMessage.findUnique({ where: { id }, select: { organizationId: true, wabaId: true } });
+    if (!account) return;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const before = await this.prisma.approvedMessage.findUnique({ where: { id } });
-      const change = before && next(before);
-      if (!before || !change || !isNews(before, change)) return;
-      const { count } = await this.prisma.approvedMessage.updateMany({
-        where: { id, updatedAt: before.updatedAt },
-        // Always later than before, also within the same millisecond: it says which version this is.
-        data: { ...change, examples: undefined, updatedAt: new Date(Math.max(Date.now(), before.updatedAt.getTime() + 1)) },
+      const done = await this.prisma.$transaction(async (tx) => {
+        // A suspension of the account waits for this, or is seen here. So it holds for every message (see handleWarning).
+        await tx.$queryRaw`SELECT 1 FROM "ApprovedAccount" WHERE "organizationId" = ${account.organizationId} AND "wabaId" = ${account.wabaId} FOR SHARE`;
+        const [about, before] = await Promise.all([
+          tx.approvedAccount.findUnique({ where: { organizationId_wabaId: account } }),
+          tx.approvedMessage.findUnique({ where: { id } }),
+        ]);
+        const now = new Date();
+        const isSuspended = !!about && activeWarning(about, now)?.kind === ApprovedWarning.SUSPENDED;
+        const asked = before && next(before);
+        const change = asked && isSuspended ? whileAllAreAds(before, asked, now) : asked;
+        if (!before || !change || !isNews(before, change)) return {};
+        const { count } = await tx.approvedMessage.updateMany({
+          where: { id, updatedAt: before.updatedAt },
+          // Always later than before, also within the same millisecond: it says which version this is.
+          data: { ...change, examples: undefined, updatedAt: new Date(Math.max(Date.now(), before.updatedAt.getTime() + 1)) },
+        });
+        return count === 0 ? null : { before, change };
       });
-      if (count === 0) continue;
-      if (isVisible(before, change)) await this.tell(before, { ...before, ...change });
+      if (!done) continue;
+      const { before, change } = done;
+      if (before && isVisible(before, change)) await this.tell(before, { ...before, ...change });
       return;
     }
     throw new Error(`Approved message ${id} keeps changing`);
@@ -191,12 +265,15 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
 
   /** People's screens follow. When Meta changed what it is, owners and admins also hear which one. */
   async tell(before: ApprovedMessage | null, after: ApprovedMessage): Promise<void> {
-    const { organizationId, wabaId, id, name } = after;
+    const { id, name } = after;
+    const now = new Date();
+    const state = stateOf(after, now);
+    const was = before ? stateOf(before, now) : state;
+    await this.announce(after, was === state ? undefined : { id, name, was, state, isAdvertising: isAdvertising(after, now) });
+  }
+
+  private async announce({ organizationId, wabaId }: AccountKey, news?: ApprovedNewsDto): Promise<void> {
     try {
-      const now = new Date();
-      const state = stateOf(after, now);
-      const was = before ? stateOf(before, now) : state;
-      const news = was === state ? undefined : { id, name, was, state, isAdvertising: isAdvertising(after, now) };
       const [managers, numbers] = await Promise.all([
         this.prisma.membership.findMany({
           where: { organizationId, role: { in: [Role.OWNER, Role.ADMIN] } },
@@ -209,7 +286,7 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
       this.realtime.emitApprovedUpdated(organizationId, bosses, news);
       this.realtime.emitApprovedUpdated(organizationId, [...new Set(viewers.flat())].filter((v) => !bosses.includes(v)));
     } catch (err) {
-      this.logger.error(`Nobody was told about approved message ${id}: ${(err as Error).message}`);
+      this.logger.error(`Nobody was told about approved messages of account ${wabaId}: ${(err as Error).message}`);
     }
   }
 
@@ -234,7 +311,7 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
    * Ask Meta with the access token of one of the account's numbers in this workspace. The next number is tried
    * only after a refusal that is about the token, so nothing is done twice.
    */
-  async withToken<T>({ organizationId, wabaId }: AccountKey, ask: (token: string) => Promise<T>): Promise<T> {
+  async withToken<T>({ organizationId, wabaId }: AccountKey, ask: (token: string, number: WhatsAppNumber) => Promise<T>): Promise<T> {
     const numbers = await this.prisma.whatsAppNumber.findMany({
       where: {
         organizationId,
@@ -247,7 +324,7 @@ export class ApprovedSyncService implements OnApplicationBootstrap, OnModuleDest
     let refusal: unknown;
     for (const number of numbers) {
       try {
-        return await ask(this.credentials.decrypt(number.accessToken));
+        return await ask(this.credentials.decrypt(number.accessToken), number);
       } catch (err) {
         if (lacksRight(err)) refusal = err;
         else if (err instanceof MetaRefusedError && err.code === TOKEN_REFUSED) await this.numbers.tokenRefused(number);

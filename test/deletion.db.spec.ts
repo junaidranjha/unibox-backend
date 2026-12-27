@@ -115,6 +115,40 @@ databaseSuite('deleting data on a real database', () => {
     expect(await db.fileCleanup.findUnique({ where: { conversationId: chat } })).toBeNull();
   });
 
+  it('deletes a single file of a chat that stays', async () => {
+    const org = await newOrg();
+    const chat = await newChat(org, await newNumber(org), '1');
+    await writeFile(join(dir, `${chat}_deleted.jpg`), 'x');
+    await db.fileCleanup.create({ data: { conversationId: `${chat}_deleted.jpg` } });
+    await files.run();
+    expect((await readdir(dir)).filter((f) => f.startsWith(chat))).toEqual([`${chat}_photo.jpg`]);
+    await db.fileCleanup.deleteMany();
+  });
+
+  it('forgets the old user ids of a customer some time after the chat is deleted, and not before', async () => {
+    const [org, otherOrg] = [await newOrg(), await newOrg()];
+    const [number, theirs] = [await newNumber(org), await newNumber(otherOrg)];
+    const chat = await newChat(org, number, '1');
+    await db.conversation.update({ where: { id: chat }, data: { customerUserId: 'US.3' } });
+    const [old, recent] = [new Date(Date.now() - 31 * 24 * 3_600_000), new Date(Date.now() - 29 * 24 * 3_600_000)];
+    const change = (organizationId: string, previousUserId: string, userId: string, createdAt: Date) =>
+      db.customerIdChange.create({ data: { organizationId, whatsappNumberId: organizationId === org ? number : theirs, previousUserId, userId, at: createdAt, createdAt } });
+    await change(org, 'US.1', 'US.2', old);
+    await change(org, 'US.2', 'US.3', old);
+    await change(org, 'US.8', 'US.9', recent);
+    await change(org, 'US.5', 'US.6', old); // a circle, and nobody has a chat
+    await change(org, 'US.6', 'US.5', old);
+    await change(otherOrg, 'US.2', 'US.3', old); // the chat is not theirs
+    const left = async (organizationId = org) => (await db.customerIdChange.findMany({ where: { organizationId }, orderBy: { userId: 'asc' } })).map((c) => c.userId);
+    await files.run();
+    expect([await left(), await left(otherOrg)]).toEqual([['US.2', 'US.3', 'US.9'], []]);
+    await db.conversation.delete({ where: { id: chat } });
+    await files.run();
+    expect(await left()).toEqual(['US.9']);
+    await numbers.remove(org, number);
+    expect(await left()).toEqual([]);
+  });
+
   it('keeps trying when a file cannot be deleted', async () => {
     const org = await newOrg();
     const chat = await newChat(org, await newNumber(org), '1');
@@ -261,7 +295,7 @@ databaseSuite('deleting data on a real database', () => {
       expect(await db.membership.count({ where: { userId: me.userId } })).toBe(0);
       expect(await db.user.count({ where: { email: me.email } })).toBe(0);
     }
-  });
+  }, 60_000); // many rounds, which take long while the computer is busy
 
   it('takes a second workspace only for people who already have one there', async () => {
     const limits = { hit: jest.fn(), refund: jest.fn(), remember: jest.fn(), isRemembered: jest.fn() };

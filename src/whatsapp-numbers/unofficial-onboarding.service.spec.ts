@@ -64,7 +64,7 @@ describe('UnofficialOnboardingService', () => {
   it('refuses when the gateway is not configured', async () => {
     const { svc } = makeService({ UNOFFICIAL_ENABLED: true });
     await expect(
-      svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+      svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' }),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
@@ -77,7 +77,7 @@ describe('UnofficialOnboardingService', () => {
       .mockResolvedValueOnce(json({ id: 'sess1', status: 'initializing' })); // POST /sessions/sess1/start
 
     const { svc } = makeService(enabled, numbers);
-    await svc.connect({ organizationId: 'org1', displayName: 'Personal', displayPhone: '+14155551234', engine: 'BAILEYS' });
+    await svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'Personal', displayPhone: '+14155551234', engine: 'BAILEYS' });
 
     expect(fetchSpy.mock.calls[0][0]).toBe('http://gw.internal:3000/sessions');
     expect(fetchSpy.mock.calls[1][0]).toBe('http://gw.internal:3000/sessions/sess1/start');
@@ -91,6 +91,7 @@ describe('UnofficialOnboardingService', () => {
       accessToken: 'op-key',
       engine: 'BAILEYS',
       isConnected: false,
+      riskAcceptedById: 'u1',
     });
   });
 
@@ -219,7 +220,7 @@ describe('UnofficialOnboardingService', () => {
         String(url).endsWith('/webhooks') ? json({}, 500) : json({ id: 'sess1' }),
       );
     await expect(
-      svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+      svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' }),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(numbers.create).not.toHaveBeenCalled();
   });
@@ -264,7 +265,7 @@ describe('UnofficialOnboardingService', () => {
     const fetchSpy = jest
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async () => json({ id: 'sess1', status: 'initializing' }));
-    await svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' });
+    await svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' });
     expect(JSON.parse(fetchSpy.mock.calls[2][1]!.body as string).secret).toBe('new-secret-0123456');
   });
 
@@ -277,7 +278,7 @@ describe('UnofficialOnboardingService', () => {
       });
       numbers.getEntity.mockResolvedValue(number());
       await expect(
-        svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+        svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' }),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
       await expect(svc.requestPairingCode('org1', 'n1', '1')).rejects.toBeInstanceOf(
         ServiceUnavailableException,
@@ -287,7 +288,7 @@ describe('UnofficialOnboardingService', () => {
     it('refuses to connect without a webhook secret', async () => {
       const { svc } = makeService({ ...enabled, NODE_ENV: 'production' });
       await expect(
-        svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+        svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' }),
       ).rejects.toThrow(/UNOFFICIAL_GATEWAY_WEBHOOK_SECRET/);
     });
   });
@@ -468,7 +469,7 @@ describe('UnofficialOnboardingService', () => {
         const { svc, numbers } = makeService(values);
         numbers.getEntity.mockResolvedValue(number());
         await expect(
-          svc.connect({ organizationId: 'org1', displayName: 'P', displayPhone: '+1' }),
+          svc.connect({ organizationId: 'org1', riskAcceptedById: 'u1', displayName: 'P', displayPhone: '+1' }),
         ).rejects.toThrow(/turned off/);
         await expect(svc.getConnectionStatus('org1', 'n1')).rejects.toThrow(/turned off/);
         await expect(svc.requestPairingCode('org1', 'n1', '1')).rejects.toThrow(/turned off/);

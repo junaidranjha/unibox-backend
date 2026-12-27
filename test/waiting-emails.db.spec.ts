@@ -11,6 +11,7 @@ import { UsersService } from 'src/users/users.service';
 import { FakeSmtp } from './fixtures/fake-smtp';
 import { databaseSuite, testDatabaseUrl } from './test-database';
 
+const WEEK = [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, open: false, from: '09:00', to: '18:00', from2: null, to2: null }));
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -71,6 +72,14 @@ databaseSuite('emails about waiting customers', () => {
   const wasBack = (who: AuthenticatedUser, before: number) => change(who, { lastActiveAt: ago(before) });
   const allWeek = (day: Partial<QuietDay> = {}) =>
     [0, 1, 2, 3, 4, 5, 6].map((d) => ({ day: d, all: true, until: '08:00', from: '20:00', to: '08:00', ...day }));
+  /** Closed every day, or back to always open. */
+  const close = (whatsappNumberId: string, isOn = true) =>
+    db.numberHours.upsert({
+      where: { whatsappNumberId },
+      create: { whatsappNumberId, isOn, timeZone: 'Europe/London', week: WEEK, welcomeText: '', awayText: '' },
+      update: { isOn },
+    });
+
   const quiet = (who: AuthenticatedUser, whatsappNumberId: string, quietDays = allWeek()) =>
     alerts.saveNumbers(who, [{ whatsappNumberId, email: true, quiet: 'DAYS', quietDays }]);
 
@@ -171,7 +180,7 @@ databaseSuite('emails about waiting customers', () => {
 
   describe('when', () => {
     it.each([15, 30, 60])('after %s minutes, for the customer and for the person', async (emailAfter) => {
-      await alerts.update(sara, emailAfter);
+      await alerts.update(sara, { emailAfter });
       await Promise.all([owner, omar].map((p) => wasBack(p, 0)));
       const { id } = await chat(sales, (emailAfter - 1) * MINUTE);
       await sweep();
@@ -213,6 +222,17 @@ databaseSuite('emails about waiting customers', () => {
       expect(only(sara)).toHaveLength(3);
       expect(only(sara)[2].subject).toBe('3 customers are waiting for an answer');
       expect(await db.alertEmail.count({ where: { userId: sara.userId } })).toBe(1); // earlier ones are forgotten
+    });
+
+    it('is one for each person, also when the messages of many customers reach us late and all at once', async () => {
+      await change(omar, { lastActiveAt: ago(MINUTE) }); // in the app
+      for (let i = 0; i < 12; i++) await chat(sales, 5 * HOUR);
+      await sweep();
+      for (let i = 0; i < 12; i++) await chat(i % 2 ? sales : support, 4 * HOUR); // the next minute brings more
+      await Promise.all([sweep(), otherServer.sweep(0)]);
+      await sweep();
+      expect(sentTo()).toEqual([owner.email, sara.email].sort());
+      expect(only(sara)[0].subject).toBe('12 customers are waiting for an answer');
     });
 
     it('is not caused by whoever waited before alerts, or before the address was confirmed', async () => {
@@ -288,6 +308,18 @@ databaseSuite('emails about waiting customers', () => {
       expect(only(sara)).toHaveLength(1);
     });
 
+    it('never comes while the number is closed, for whoever chose that', async () => {
+      await wasBack(owner, 0);
+      await chat(sales, 5 * HOUR);
+      await alerts.saveNumbers(sara, [{ whatsappNumberId: sales, email: true, quiet: 'CLOSED', quietDays: [] }]);
+      await close(sales);
+      await sweep();
+      expect(only(sara)).toEqual([]);
+      await close(sales, false);
+      await sweep();
+      expect(only(sara)).toHaveLength(1);
+    });
+
     it('brings later what one quiet number held back, when another one caused an email', async () => {
       await Promise.all([owner, omar].map((p) => wasBack(p, 0)));
       await db.numberAssignment.create({ data: { organizationId: orgId, whatsappNumberId: support, userId: sara.userId } });
@@ -341,17 +373,20 @@ databaseSuite('emails about waiting customers', () => {
   });
 
   describe('the settings', () => {
-    const on = { email: true, quiet: 'NEVER', quietDays: [] };
+    const on = { sound: true, popup: true, email: true, quiet: 'NEVER', quietDays: [] };
 
     it('are on for every number somebody sees, and only theirs', async () => {
-      expect(await alerts.get(sara)).toEqual({ emailAfter: 15, numbers: [{ whatsappNumberId: sales, ...on }] });
+      expect(await alerts.get(sara)).toEqual({ emailAfter: 15, popupText: true, numbers: [{ whatsappNumberId: sales, ...on }] });
       expect((await alerts.get(owner)).numbers.map((n) => n.whatsappNumberId)).toEqual([sales, support]);
       await chat(support, null, { by: sara });
       expect((await alerts.get(sara)).numbers).toHaveLength(2);
-      const chosen = { whatsappNumberId: sales, email: false, quiet: 'DAYS' as const, quietDays: allWeek().slice(0, 2) };
+      const chosen = { whatsappNumberId: sales, sound: false, popup: false, email: false, quiet: 'DAYS' as const, quietDays: allWeek().slice(0, 2) };
       await alerts.saveNumbers(sara, [chosen]);
-      await alerts.update(sara, 60);
-      expect(await alerts.get(sara)).toEqual({ emailAfter: 60, numbers: [chosen, { whatsappNumberId: support, ...on }] });
+      await alerts.update(sara, { emailAfter: 60 });
+      await alerts.update(sara, { popupText: false });
+      const { sound, popup, ...asBefore } = chosen; // an open page of the version before
+      await alerts.saveNumbers(sara, [asBefore]);
+      expect(await alerts.get(sara)).toEqual({ emailAfter: 60, popupText: false, numbers: [chosen, { whatsappNumberId: support, ...on }] });
       expect((await alerts.get(owner)).numbers[0]).toEqual({ whatsappNumberId: sales, ...on });
     });
 

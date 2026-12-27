@@ -42,6 +42,7 @@ import {
   CreateWhatsAppNumberDto,
   EmbeddedSignupDto,
   PhoneAppConnectDto,
+  ReconnectDto,
   ThreeSixtyConnectDto,
   ThreeSixtyOnboardingUrlDto,
   UnofficialConnectDto,
@@ -251,16 +252,19 @@ export class WhatsAppNumbersController {
       displayName: dto.displayName,
       displayPhone: dto.displayPhone,
       engine: dto.engine,
+      riskAcceptedById: user.userId,
     });
   }
 
   /** Poll link state: returns the QR to scan while `qr_ready`, and marks the number connected on `ready`. */
   @Get(':id/connection')
   @Roles(Role.OWNER, Role.ADMIN)
-  unofficialConnectionStatus(
+  async unofficialConnectionStatus(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
   ): Promise<ConnectionStatusDto> {
+    this.unofficial.assertEnabled();
+    await this.numbers.checkQrRisk(user, id);
     return this.unofficial.getConnectionStatus(user.organizationId, id);
   }
 
@@ -275,6 +279,7 @@ export class WhatsAppNumbersController {
   async reconnect(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
+    @Body() dto: ReconnectDto,
   ): Promise<ConnectionStatusDto> {
     const { onPhoneApp, provider } = await this.numbers.getEntity(user.organizationId, id);
     if (onPhoneApp) {
@@ -285,6 +290,8 @@ export class WhatsAppNumbersController {
       const problem = await this.stopIfDeleted(this.numbers.receiveFromMeta(user.organizationId, id));
       return problem ? { status: 'not_receiving', connected: false, problem } : { status: 'ready', connected: true };
     }
+    this.unofficial.assertEnabled();
+    await this.numbers.checkQrRisk(user, id, dto.acceptsRisk);
     await this.numbers.takeOutage(id, user.userId);
     const status = await this.unofficial.reconnect(user.organizationId, id);
     if (status.connected) await this.numbers.confirmLink(user.organizationId, id);
@@ -294,11 +301,13 @@ export class WhatsAppNumbersController {
   /** Alternative to QR: request an 8-char pairing code for the given phone number. */
   @Post(':id/pairing-code')
   @Roles(Role.OWNER, Role.ADMIN)
-  unofficialPairingCode(
+  async unofficialPairingCode(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
     @Body() dto: UnofficialPairingCodeRequestDto,
   ): Promise<UnofficialPairingCodeResponseDto> {
+    this.unofficial.assertEnabled();
+    await this.numbers.checkQrRisk(user, id);
     return this.unofficial.requestPairingCode(user.organizationId, id, dto.phoneNumber);
   }
 

@@ -51,7 +51,11 @@ describe('AuthService', () => {
   let sessionEvents: { revoke: jest.Mock };
   let limits: { hit: jest.Mock; refund: jest.Mock; remember: jest.Mock; isRemembered: jest.Mock };
 
+  /** As it is until launch, so everything but signing up is tested that way. */
+  let isSignupOpen: boolean;
+
   beforeEach(async () => {
+    isSignupOpen = false;
     prisma = mkPrisma();
     sessionEvents = { revoke: jest.fn() };
     limits = {
@@ -80,6 +84,7 @@ describe('AuthService', () => {
                 JWT_ACCESS_TTL: '15m',
                 JWT_REFRESH_TTL: '7d',
                 FRONTEND_URL: 'http://localhost:3000',
+                PUBLIC_SIGNUP_ENABLED: isSignupOpen,
               }[k]),
             ),
           },
@@ -91,7 +96,31 @@ describe('AuthService', () => {
     jwt = module.get(JwtService);
   });
 
+  describe('while sign-up is closed', () => {
+    const dto = { email: 'a@b.c', password: 'password1', name: 'A' };
+
+    it('answers the same for every email, without looking it up, and still counts the try', async () => {
+      await expect(service.signup(dto, IP)).rejects.toThrow(
+        new ForbiddenException('ingeniousTrio is not open yet. If you were invited, use the link you were sent.'),
+      );
+      expect(limits.hit.mock.lastCall![0].map((l: { name: string }) => l.name)).toEqual(['signup']);
+      expect(prisma.user.findUnique).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('does not send somebody without a workspace to a page that is closed', async () => {
+      prisma.user.findUnique.mockResolvedValue({ id: 'u1', passwordHash: await argon2.hash('password1'), memberships: [] });
+      await expect(service.login(dto, IP)).rejects.toThrow(/^You no longer belong to a workspace\. Ask for a new invite\.$/);
+      isSignupOpen = true;
+      await expect(service.login(dto, IP)).rejects.toThrow(/or create a workspace/);
+    });
+  });
+
   describe('signup', () => {
+    beforeEach(() => {
+      isSignupOpen = true;
+    });
+
     it('creates org + user + owner membership and returns tokens', async () => {
       prisma.user.findUnique.mockResolvedValueOnce(null);
       prisma.organization.findUnique.mockResolvedValue(null);

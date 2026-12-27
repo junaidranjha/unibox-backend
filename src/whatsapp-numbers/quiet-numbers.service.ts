@@ -1,5 +1,6 @@
 import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import type { WhatsAppNumber } from '@prisma/client';
+import { isDayOff } from 'src/number-hours/working-hours';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { MAY_MISS } from './number-outages';
@@ -65,6 +66,9 @@ export class QuietNumbersService implements OnApplicationBootstrap, OnModuleDest
     const { id, organizationId, lastInboundAt } = number;
     // Only a message ends it. Later the weeks to compare with would hold this silence too.
     if (number.quietSince?.getTime() === lastInboundAt!.getTime()) return;
+    // On a holiday nobody expects customers.
+    const hours = await this.prisma.numberHours.findUnique({ where: { whatsappNumberId: id } });
+    if (hours?.isOn && isDayOff(hours, now)) return;
     const since = await this.receivingSince(number);
     const isQuiet = now.getTime() - since.getTime() >= SILENT_FOR_MS && (await this.isUnusual(id, since, now));
     const quietSince = isQuiet ? lastInboundAt : null;

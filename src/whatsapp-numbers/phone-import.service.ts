@@ -2,6 +2,7 @@ import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy }
 import { ImportState, OutageResult, Prisma, WhatsAppProvider, type PhoneImport, type WhatsAppNumber } from '@prisma/client';
 import { CredentialsService } from 'src/common/credentials/credentials.service';
 import { ConversationsService } from 'src/conversations/conversations.service';
+import { hiddenKey } from 'src/conversations/hidden-number';
 import { emptyHold, HOLD_MS, shortenHold } from 'src/conversations/held-names';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
@@ -270,9 +271,15 @@ export class PhoneImportService implements OnApplicationBootstrap, OnModuleDestr
    */
   async applyContacts(number: WhatsAppNumber, changes: MetaContactChange[]): Promise<void> {
     const latest = new Map<string, { name: string | null; changedAt: Date }>();
+    const known = await this.prisma.conversation.findMany({
+      where: { organizationId: number.organizationId, customerUserId: { in: changes.flatMap((c) => c?.contact?.user_id ?? []) } },
+      select: { customerUserId: true, contact: { select: { waId: true } } },
+    });
+    const keyOf = (userId: string | undefined): string | undefined =>
+      userId && (known.find((c) => c.customerUserId === userId)?.contact.waId ?? hiddenKey(userId));
     for (const { type, action, contact, metadata } of changes.filter(Boolean)) {
-      const waId = String(contact?.phone_number ?? '').replace(/\D/g, '');
-      if (type !== 'contact' || !waId) continue; // Meta may not share the phone number
+      const waId = String(contact?.phone_number ?? '').replace(/\D/g, '') || keyOf(contact?.user_id);
+      if (type !== 'contact' || !waId) continue;
       const name = String(contact?.full_name || contact?.first_name || '').trim().slice(0, 200);
       const seconds = Number(metadata?.timestamp);
       const changedAt = new Date(seconds > 0 && seconds < LAST_SECOND ? seconds * 1000 : 0);

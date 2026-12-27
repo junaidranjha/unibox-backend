@@ -122,7 +122,7 @@ describe('WhatsAppNumbersService changes', () => {
 
 describe('UnofficialConnectDto', () => {
   const check = (displayPhone: string) => {
-    const dto = plainToInstance(UnofficialConnectDto, { displayName: 'Shop', displayPhone });
+    const dto = plainToInstance(UnofficialConnectDto, { displayName: 'Shop', displayPhone, acceptsRisk: true });
     return { phone: dto.displayPhone, ok: validateSync(dto).length === 0 };
   };
 

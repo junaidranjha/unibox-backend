@@ -57,7 +57,7 @@ enum MessageType {
 enum QuietHours {
   NEVER
   DAYS
-  CLOSED // whenever the number is closed; not offered yet, because numbers have no working hours
+  CLOSED // whenever the number is closed, see NumberHours
 }
 
 enum ConversationStatus {
@@ -161,12 +161,16 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  /// Somebody said that nobody else will join, so the first steps do not ask for a team.
+  worksAlone Boolean @default(false)
+
   memberships             Membership[]
   invites                 Invite[]
   whatsappNumbers         WhatsAppNumber[]
   conversations           Conversation[]
   messages                Message[]
   contacts                Contact[]
+  contactPermissions      ContactPermission[]
   numberAssignments       NumberAssignment[]
   conversationAssignments ConversationAssignment[]
   notes                   ConversationNote[]
@@ -179,8 +183,15 @@ model Organization {
   numberOutages           NumberOutage[]
   numberTests             NumberTest[]
   alertEmails             AlertEmail[]
+  reminders               Reminder[]
+  conversationEvents      ConversationEvent[]
   approvedAccounts        ApprovedAccount[]
+  metaAccounts            MetaAccount[]
+  qrConsents              QrConsent[]
   approvedMessages        ApprovedMessage[]
+  chatEvents              ChatEvent[]
+  customerIdChanges       CustomerIdChange[]
+  sentReactions           SentReaction[]
 }
 
 /// The newest link with which a person confirms their address. A table of its own, because "User" can be big
@@ -246,8 +257,15 @@ model User {
   numberTests             NumberTest[]
   emailLink               EmailLink?
   alertEmails             AlertEmail[]
+  reminders               Reminder[]
+  conversationEvents      ConversationEvent[]
+  conversationEventsDone  ConversationEvent[]      @relation("ConversationEventBy")
+  freeRepliesAsked        ReplyCount[]
+  qrConsents              QrConsent[]
+  contactPermissions      ContactPermission[]
   advertisingAllowed      ApprovedMessage[]        @relation("AdvertisingAllowed")
   checksOpened            ApprovedMessage[]        @relation("CheckOpened")
+  sentReactions           SentReaction[]
 }
 
 model Membership {
@@ -260,6 +278,8 @@ model Membership {
   createdAt         DateTime  @default(now())
   /// Their last click or key in the app on any device, to the minute. An open tab does not count.
   lastActiveAt      DateTime?
+  /// When they were told what approved messages are.
+  approvedSeenAt    DateTime?
   /// Of the device they used last, such as "Europe/London". For times in emails, and for their quiet hours.
   timeZone          String?
   /// Minutes a customer has waited, and this person was away, before we email them.
@@ -270,6 +290,11 @@ model Membership {
   waitingEmailAt    DateTime?
   /// The chats in that email.
   waitingEmailChats String[]  @default([])
+  /// Whether pop-ups may show names and messages.
+  popupText         Boolean   @default(true)
+
+  /// Null: joined before there were first steps, and never sees them.
+  firstSteps FirstSteps? @default(OPEN)
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -282,14 +307,24 @@ model Membership {
   @@index([userId])
 }
 
-/// What one person chose for one number. Without a row: emails, and never quiet.
+enum FirstSteps {
+  OPEN
+  HIDDEN
+  DONE
+}
+
+/// What one person chose for one number. Without a row: everything on, and never quiet.
 model NumberAlert {
   membershipId     String
   whatsappNumberId String
+  sound            Boolean    @default(true)
+  popup            Boolean    @default(true)
   email            Boolean    @default(true)
   quiet            QuietHours @default(NEVER)
   // For DAYS: [{ day: 0 to 6 from Sunday, all, until, from, to }], see quiet-hours.ts. Kept when it is not DAYS.
   quietDays        Json       @default("[]")
+  /// Since when customers wrote in quiet hours, until one alert afterwards told of them.
+  heldSince        DateTime?
 
   membership     Membership     @relation(fields: [membershipId], references: [id], onDelete: Cascade)
   whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
@@ -366,13 +401,105 @@ model WhatsAppNumber {
   hiddenNotices  HiddenNotice[]
   tests          NumberTest[]
   alerts         NumberAlert[]
+  hours          NumberHours?
+  delivered      DeliveredReply[]
+  replyCount     ReplyCount?
+  qrConsent      QrConsent?
+  idChanges      CustomerIdChange[]
+  permissions    ContactPermission[]
 
   @@index([organizationId])
   @@index([wabaId])
 }
 
+/// Who accepted that WhatsApp may block a number linked with a QR code. Stays when the number is deleted.
+model QrConsent {
+  id               String   @id @default(cuid())
+  organizationId   String
+  whatsappNumberId String?  @unique
+  userId           String?
+  acceptedAt       DateTime @default(now())
+
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber? @relation(fields: [whatsappNumberId], references: [id], onDelete: SetNull)
+  user           User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([userId])
+}
+
+/// Working hours of a number, and what it answers by itself. No row: always open, and it says nothing.
+model NumberHours {
+  whatsappNumberId String   @id
+  isOn             Boolean  @default(false)
+  timeZone         String
+  week             Json // [{ day: 0 to 6 from Sunday, open, from, to, from2, to2 }], see working-hours.ts
+  daysOff          Json     @default("[]") // [{ name, from, to }], days like "2026-12-25"
+  welcomeOn        Boolean  @default(false)
+  welcomeText      String
+  awayOn           Boolean  @default(false)
+  awayText         String
+  /// Counts the changes, so that two people who edit at once do not undo each other.
+  version          Int      @default(1)
+  updatedAt        DateTime @updatedAt
+
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+}
+
 /// A time in which a number did not work although nobody here disconnected it, and what came back later.
 /// Written in the same transaction as the link itself (see number-outages.ts). One at most is open.
+/// What Meta says a reply in our own words costs.
+enum ReplyPrice {
+  FREE /// one of the 1,000 free ones of the month
+  CHARGED
+  EXEMPT /// free without a limit, for governments and charities
+}
+
+/// One message sent from here through Meta, kept for two months to count the free replies. Meta reports the price
+/// and the delivery in events that come in any order, and more than once.
+model DeliveredReply {
+  whatsappNumberId String
+  waMessageId      String
+  price            ReplyPrice? // null: Meta has not said it, or it is not a reply in our own words
+  deliveredAt      DateTime? // null: not delivered yet
+  sentAt           DateTime // the earliest event we have about it
+  createdAt        DateTime    @default(now())
+
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([whatsappNumberId, waMessageId])
+  @@index([whatsappNumberId, deliveredAt])
+  @@index([createdAt])
+}
+
+model ReplyCount {
+  whatsappNumberId String    @id
+  countedFrom      DateTime? // null: since the number was added
+  /// The first reply that Meta did not deliver for lack of a payment method, since the last sign that it has one.
+  refusedAt        DateTime?
+  /// Somebody asked the owners and admins to look at it.
+  askedAt          DateTime?
+  askedById        String?
+
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+  askedBy        User?          @relation(fields: [askedById], references: [id], onDelete: SetNull)
+
+  @@index([askedById])
+}
+
+/// What we know about a WhatsApp Business account at Meta. Its time zone decides when a month begins.
+model MetaAccount {
+  organizationId String
+  wabaId         String
+  timeZone       String?
+  /// Since when Meta has a payment method: somebody said so, or Meta charged for a reply. Null: not known.
+  paymentAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, wabaId])
+}
+
 model NumberOutage {
   id               String        @id @default(cuid())
   organizationId   String
@@ -515,6 +642,33 @@ model EarlyReaction {
   @@index([expiresAt])
 }
 
+/// An emoji somebody gave a customer's message from here, or took back. Says who it was, because WhatsApp shows
+/// one reaction for the whole number, and what to show again if WhatsApp refuses it later.
+model SentReaction {
+  id             String    @id @default(cuid())
+  organizationId String
+  messageId      String // the message of the customer
+  waId           String? // WhatsApp's id of the reaction, once it was accepted
+  emoji          String? // null: taken back
+  userId         String?
+  isFromPhone    Boolean   @default(false) // given on the phone, and put back from here
+  askedById      String // who pressed: with an undo somebody else than userId
+  at             DateTime // as Message.ownReactionAt
+  beforeEmoji    String? // what was there until then, and since when
+  beforeAt       DateTime?
+  isRefused      Boolean   @default(false)
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  message      Message      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([messageId, createdAt])
+  @@index([waId])
+  @@index([userId])
+}
+
 model NumberAssignment {
   id               String   @id @default(cuid())
   organizationId   String
@@ -534,17 +688,42 @@ model NumberAssignment {
 model Contact {
   id             String   @id @default(cuid())
   organizationId String
-  waId           String // WhatsApp wa_id (phone without +)
+  waId           String // WhatsApp wa_id (phone without +), or a stand-in when it is hidden (see customer-identity.ts)
   name           String?
   profileName    String?
+  username       String? // chosen in WhatsApp, without the @. They can change it
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization  Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversations Conversation[]
+  permissions   ContactPermission[]
 
   @@unique([organizationId, waId])
   @@index([organizationId])
+}
+
+/// Somebody on the team said that this customer agreed to get WhatsApp messages from the business. WhatsApp requires that
+/// of whoever writes first, so there is one row for each chat in which we did.
+model ContactPermission {
+  id               String   @id @default(cuid())
+  organizationId   String
+  contactId        String
+  /// Null when their account was deleted.
+  userId           String?
+  /// For this number. Not everybody may know about chats on a QR number. Null when it was removed.
+  whatsappNumberId String?
+  at               DateTime @default(now())
+
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact        Contact         @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  user           User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  whatsappNumber WhatsAppNumber? @relation(fields: [whatsappNumberId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([contactId, at])
+  @@index([userId])
+  @@index([whatsappNumberId])
 }
 
 model Conversation {
@@ -573,6 +752,10 @@ model Conversation {
   // When we sent the newest reply that WhatsApp refused as too late, whatever customerWroteAt says. Nobody
   // can answer from here until the customer writes after it.
   replyRefusedAt     DateTime?
+  // WhatsApp's id of the customer for this number (see customer-identity.ts).
+  customerUserId     String?
+  // When somebody last asked for the customer's hidden number, unless WhatsApp refused that.
+  numberAskedAt      DateTime?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
@@ -584,16 +767,53 @@ model Conversation {
   assignment     ConversationAssignment?
   notes          ConversationNote[]
   labels         ConversationLabel[]
+  events         ChatEvent[]
   unreadMark     UnreadMark?
+  reminderEvents ConversationEvent[]
 
   @@unique([whatsappNumberId, contactId])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([organizationId, customerUserId])
   @@index([organizationId, lastMessageAt])
   @@index([organizationId, waitingSince])
   @@index([contactId])
   @@index([whatsappNumberId])
   @@index([lastMessageId])
+}
+
+/// Something that happened to a chat besides messages, shown as a line in it. `kind` is a ChatEventKind.
+model ChatEvent {
+  id             String   @id @default(cuid())
+  organizationId String
+  conversationId String
+  kind           String
+  at             DateTime
+  sourceId       String // what it is about, so that an event that comes twice is one line
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, kind, sourceId])
+  @@index([organizationId, sourceId])
+}
+
+/// Meta told us that a customer has another user id. Events can come late and in any order, so it is kept also when
+/// we do not know this person (yet). Deleted with the number, and after 30 days when no chat leads to it (see
+/// FileCleanupService).
+model CustomerIdChange {
+  organizationId   String
+  whatsappNumberId String // where the notice came
+  previousUserId   String
+  userId           String
+  at               DateTime // when it happened, in Meta's words
+  createdAt        DateTime @default(now())
+
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  whatsappNumber WhatsAppNumber @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+
+  @@id([whatsappNumberId, previousUserId, userId])
+  @@index([organizationId, previousUserId])
 }
 
 model ConversationAssignment {
@@ -605,54 +825,120 @@ model ConversationAssignment {
   assignedById   String?
   /// Somebody else gave it to the holder, who has not opened it since.
   isNew          Boolean  @default(false)
+  /// Handed out by the app, not by a person (see joined-chats.ts).
+  isAutomatic    Boolean  @default(false)
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   assignedBy   User?        @relation("ChatsGiven", fields: [assignedById], references: [id], onDelete: SetNull)
+  reminder     Reminder?
 
   @@index([organizationId])
   @@index([userId])
 }
 
+/// Whoever has a chat asked to come back to it. It hangs on their having it: with that it is gone, too.
+model Reminder {
+  conversationId String    @id
+  organizationId String
+  userId         String
+  at             DateTime
+  setAt          DateTime  @default(now())
+  /// The time has come. The row stays until they open the chat.
+  returnedAt     DateTime?
+  /// When we told them. In quiet hours that is later.
+  toldAt         DateTime?
+
+  assignment   ConversationAssignment @relation(fields: [conversationId], references: [conversationId], onDelete: Cascade)
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([at])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+/// Something that happened to a chat and that people see between its messages.
+model ConversationEvent {
+  id             String    @id @default(cuid())
+  organizationId String
+  conversationId String
+  /// REMINDER_DUE, REMINDER_EARLY or REMINDER_REMOVED. Text, so that a server of the version before can meet a new one.
+  kind           String
+  /// Who had asked, and when. Null when their account was deleted.
+  userId         String?
+  askedAt        DateTime?
+  /// Who removed the reminder of somebody else.
+  byUserId       String?
+  createdAt      DateTime  @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  by           User?        @relation("ConversationEventBy", fields: [byUserId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, createdAt])
+  @@index([organizationId])
+  @@index([userId])
+  @@index([byUserId])
+}
+
 model Message {
-  id                 String           @id @default(cuid())
+  id                 String            @id @default(cuid())
   organizationId     String
   conversationId     String
   direction          MessageDirection
-  type               MessageType      @default(TEXT)
+  type               MessageType       @default(TEXT)
   text               String?
   mediaUrl           String?
   fileName           String? // original name of a document
   waMessageId        String? // provider id; unique only within a conversation, never across tenants
-  status             MessageStatus    @default(PENDING)
+  status             MessageStatus     @default(PENDING)
   errorMessage       String? // shown to people, so plain words
   // Only true when the provider certainly refused the message, so sending again cannot duplicate it.
-  canRetry           Boolean          @default(false)
+  canRetry           Boolean           @default(false)
   clientId           String? // chosen by the sender's app, so a repeated request cannot send twice
   sentByUserId       String? // null for inbound
   metadata           Json?
   editedAt           DateTime? // when its writer last changed the text in WhatsApp
   importedAt         DateTime? // when it was copied from the phone; null once its live event was handled
-  // The phone sent it within seconds after a customer wrote, so nobody typed it. It answers nobody.
-  isAutomatic        Boolean          @default(false)
-  // Emoji under this message. One from the customer, and one this number gave it on the phone. The time says
+  // Nobody typed it, so it answers nobody. Sent by the phone within seconds after a customer wrote, or by us:
+  // then its `clientId` begins with "auto:".
+  isAutomatic        Boolean           @default(false)
+  // Ours, with WhatsApp's button that shares the customer's phone number.
+  asksForNumber      Boolean           @default(false)
+  // The WhatsApp id of the message that ours quotes. What a customer quotes is in `metadata` (see quotedIdOf).
+  quotedWaId         String?
+  // Ours, when it answered only one of several: what the customer wrote from here on still waits for a reply.
+  openFrom           DateTime?
+  // Ours, when it is an approved message: which one, what was put into its blanks, and what whoever sent it was
+  // told that it counts as.
+  approvedMessageId  String?
+  approvedValues     Json?
+  approvedCategory   ApprovedCategory?
+  // Advertising that WhatsApp did not deliver because this person gets enough of it.
+  adRefusedAt        DateTime?
+  // Emoji under this message. One from the customer, and one from this number, given here (then there is a
+  // SentReaction with the same time) or on the phone. The time says
   // when it last changed, also when it was taken back, so that an older event cannot undo a newer one.
   customerReaction   String?
   customerReactionAt DateTime?
   ownReaction        String?
   ownReactionAt      DateTime?
-  createdAt          DateTime         @default(now())
-  updatedAt          DateTime         @updatedAt
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
 
   organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation  Conversation   @relation("ConversationMessages", fields: [conversationId], references: [id], onDelete: Cascade)
   lastMessageOf Conversation[] @relation("LastMessage")
+  sentReactions SentReaction[]
   sentBy        User?          @relation(fields: [sentByUserId], references: [id], onDelete: SetNull)
 
   @@unique([conversationId, waMessageId])
   @@unique([conversationId, clientId])
   @@index([organizationId])
+  @@index([organizationId, approvedMessageId, createdAt]) // how many people were written to today
   @@index([conversationId, createdAt])
   @@index([waMessageId]) // provider status updates
   @@index([sentByUserId])
@@ -822,14 +1108,30 @@ enum ApprovedPurpose {
   ASK_NUMBER // with WhatsApp's own button that shares the customer's phone number
 }
 
+/// What Meta says about messages that were sent as the wrong, cheaper kind.
+enum ApprovedWarning {
+  WARNED
+  LIMITED // it takes only some ordinary messages a day
+  SUSPENDED // every message counts as advertising
+}
+
 /// A Meta business account in one workspace, and when to read its messages from Meta again. The same Meta
 /// account can also be in another workspace: that is another row, and neither knows of the other.
 model ApprovedAccount {
   organizationId String
   wabaId         String
-  createdAt      DateTime  @default(now())
+  createdAt      DateTime         @default(now())
   nextReadAt     DateTime
   lastReadAt     DateTime? // when Meta last gave its whole list
+  // The Meta business it belongs to, and how many people a day all numbers of that business may write to
+  // outside the 24 hours. -1: as many as they like. Null: Meta did not say.
+  businessId     String?
+  dailyLimit     Int?
+  limitReadAt    DateTime? // when we last asked for these two
+  // Its last word about messages of the wrong kind. Null: none, or it was lifted.
+  warning        ApprovedWarning?
+  warnedAt       DateTime?
+  warnedUntil    DateTime?
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 

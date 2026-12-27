@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 import { createHash } from 'node:crypto';
@@ -12,6 +12,8 @@ export interface Limit {
   windowMs: number;
   /** What to say when it is used up, if "Too many tries" is not helpful. `wait` is like "5 minutes". */
   message?: (wait: string) => string;
+  /** For what must not happen without a limit. Without Redis it is refused then. */
+  isStrict?: boolean;
 }
 
 /** Counts one try. The first one starts the window, so later tries cannot extend it. */
@@ -28,7 +30,7 @@ const redisKey = ({ name, key }: Pick<Limit, 'name' | 'key'>): string =>
 
 /**
  * Limits how often something may be tried, counted in Redis so all backend instances share it. If
- * Redis does not answer, the try is allowed: a broken Redis must not lock everybody out.
+ * Redis does not answer, the try is allowed: a broken Redis must not lock everybody out. See `isStrict`.
  */
 @Injectable()
 export class RateLimitService implements OnModuleDestroy {
@@ -60,6 +62,7 @@ export class RateLimitService implements OnModuleDestroy {
         [count, msLeft] = (await this.redis.eval(HIT, 1, redisKey(limit), limit.windowMs)) as [number, number];
       } catch (err) {
         this.logger.error(`Limit "${limit.name}" not checked: ${(err as Error).message}`);
+        if (limit.isStrict) throw new ServiceUnavailableException('That does not work right now. Try again in a minute.');
         continue;
       }
       if (count > limit.max) {

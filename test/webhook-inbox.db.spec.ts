@@ -36,6 +36,7 @@ suite('webhook inbox', () => {
   const makeDue = () => prisma.webhookEvent.updateMany({ data: { nextTryAt: new Date(0) } });
 
   // Not outside: a skipped suite still runs that code, without a database.
+  const off = { get: () => false } as never;
   beforeAll(() => {
     prisma = new PrismaClient({ datasources: { db: { url: testDatabaseUrl } } });
     queue = new Queue(name, {
@@ -44,7 +45,7 @@ suite('webhook inbox', () => {
     });
     historyQueue = new Queue(`${name}-history`, { connection });
     accountQueue = new Queue(`${name}-account`, { connection });
-    inbox = new WebhookInboxService(prisma as never, queue as never, historyQueue as never, accountQueue as never);
+    inbox = new WebhookInboxService(prisma as never, queue as never, historyQueue as never, accountQueue as never, off);
     // Only the inbox is real: `handle`, which uses the other services, is replaced below.
     const processor: WebhookProcessor = Reflect.construct(WebhookProcessor, [
       prisma,
@@ -223,7 +224,7 @@ suite('webhook inbox', () => {
     const down = new Queue<WebhookJobData>(name, { connection: noRedis });
     down.on('error', () => undefined);
     const started = Date.now();
-    await new WebhookInboxService(prisma as never, down as never, down as never, down as never).accept(event);
+    await new WebhookInboxService(prisma as never, down as never, down as never, down as never, off).accept(event);
     expect(Date.now() - started).toBeLessThan(1000);
     expect(await events()).toHaveLength(1);
     noRedis.disconnect();

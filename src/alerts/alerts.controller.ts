@@ -19,7 +19,7 @@ export class AlertsController {
   @Patch()
   @HttpCode(204)
   async update(@CurrentUser() user: AuthenticatedUser, @Body() dto: UpdateAlertsDto): Promise<void> {
-    await this.alerts.update(user, dto.emailAfter);
+    await this.alerts.update(user, dto);
   }
 
   /** One number, or many at once: the same for all, or back to what they were. */

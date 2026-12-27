@@ -5,6 +5,7 @@ import { CredentialsService } from 'src/common/credentials/credentials.service';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { Env } from 'src/config/env.schema';
 import { ConversationsService } from 'src/conversations/conversations.service';
+import { FreeRepliesService } from 'src/free-replies/free-replies.service';
 import { MessagesService } from 'src/messages/messages.service';
 import type { WebhookEventData } from 'src/queues/queue.constants';
 import { AccountProcessor } from 'src/webhooks/account.processor';
@@ -113,13 +114,15 @@ databaseSuite('numbers that are connected but do not work', () => {
     phoneApp = new PhoneAppService(config, db as never, numbers, imports, whatsapp, credentials);
     outages = new NumberOutagesService(db as never, realtime as never, { about: async () => new Map() } as never);
     tests = new NumberTestsService(db as never, realtime as never);
-    blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials);
+    blocks = new NumberBlocksService(db as never, numbers, whatsapp, credentials, new FreeRepliesService(db as never, realtime as never));
     quiet = new QuietNumbersService(db as never, realtime as never);
-    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, none, credentials, numbers, blocks);
+    messages = new MessagesService(db as never, chats, whatsapp, realtime as never, none, credentials, numbers, blocks, none, none);
     account = new AccountProcessor(db as never, phoneApp, blocks, none, { handleEvent: jest.fn() } as never);
     live = new WebhookProcessor(
       db as never, chats, new AssignmentsService(db as never, chats, realtime as never), realtime as never, config, none,
-      none, credentials, { add: jest.fn() } as never, phoneApp, numbers, blocks, none,
+      none, credentials, { add: jest.fn() } as never, phoneApp, numbers, blocks,
+      { customerWrote: jest.fn() } as never, { customerWrote: jest.fn() } as never,
+      { noteStatus: () => Promise.resolve() } as never, none, none,
     );
   });
   afterAll(async () => {
@@ -599,8 +602,15 @@ databaseSuite('numbers that are connected but do not work', () => {
       expect(await check(NOW, { isActive: false })).toBeNull();
       expect(await check(NOW, { isConnected: false })).toBeNull();
       await db.whatsAppNumber.update({ where: { id: n.id }, data: { isActive: true, isConnected: true } });
-      await blocks.noteRefusal(await row(n.id), 131031);
+      // On a holiday, but not on the day after it.
+      const hours = { timeZone: 'UTC', week: [], welcomeText: '', awayText: '', whatsappNumberId: n.id };
+      const today = NOW.toISOString().slice(0, 10);
+      await db.numberHours.create({ data: { ...hours, isOn: true, daysOff: [{ name: '', from: today, to: today }] } });
       expect(await check()).toBeNull();
+      await db.numberHours.update({ where: { whatsappNumberId: n.id }, data: { daysOff: [{ name: '', from: '2026-01-01', to: '2026-01-02' }] } });
+      expect(await check()).toEqual(last);
+      await blocks.noteRefusal(await row(n.id), 131031);
+      expect(await check(NOW, { quietSince: null })).toBeNull();
     });
 
     it('is not one because it was lost for a day, or disconnected here, and works again', async () => {

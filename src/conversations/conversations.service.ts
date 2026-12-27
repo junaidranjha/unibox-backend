@@ -1,9 +1,13 @@
 import {
+  ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
+  ApprovedCategory,
   ConversationStatus,
   MessageDirection,
   MessageStatus,
@@ -17,16 +21,26 @@ import {
   WhatsAppProvider,
   type WhatsAppNumber,
 } from '@prisma/client';
+import type { Env } from 'src/config/env.schema';
 import { MediaUrlService } from 'src/media/media-url.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
-import { OUTCOME_UNKNOWN } from 'src/whatsapp/send-error';
+import { AD_TERMS, isAdLimit, OUTCOME_UNKNOWN, wantsAdTerms } from 'src/whatsapp/send-error';
+import type { Address } from 'src/whatsapp/whatsapp.types';
 import type { AuthenticatedUser } from 'src/common/types/request.types';
 import type { PaginatedResult } from 'src/common/dto/pagination.dto';
+import { automaticKind } from 'src/number-hours/automatic';
 import { copyHeldNames } from './held-names';
 import { isInGap, missingFrom, type Missed } from 'src/whatsapp-numbers/number-outages';
 import type { HistoricalMessage } from './imported-chats.service';
-import { contactsOf, isMetaNotice, locationOf, tappedText } from './message-content';
+import { addressOf, changeNumber, findCustomer, isKnown, newerIdOf, putUnder, reveal, type CustomerIds, type NewNumber } from './customer-identity';
+import { HAS_NUMBER, isHidden, NAMELESS, shownContact, tailIn } from './hidden-number';
+import { again, againAfterDeadlock, holdStill, LONG_TX, whileNobodyMoves } from './again';
+import { checkPermission } from './contact-permission';
+import { chatJoined, JOINED, joinedInto, JOIN_LATER, joinPair, NOT_SHOWN, SECOND_CHAT, TWO_PEOPLE, type Meeting } from './joined-chats';
+import { contactsOf, isMetaNotice, locationOf, quotedIdOf, tappedText } from './message-content';
+import { oneWay, sameNumber } from './same-number';
+import { NEWEST_REACTION, reactionBy } from './sent-reactions';
 import { canViewConversation, visibleConversationsWhere } from './conversation-visibility';
 import {
   DELETED_MESSAGE,
@@ -37,14 +51,18 @@ import {
   previewOf,
   readableText,
 } from './message-label';
+import { endReminderEarly, notPutAside, REMINDER, underReminders } from './reminder';
+import { gotAnother, lockedUnanswered } from './unanswered';
 import { clearMark, LOOKS_UNREAD, markOwner, UNREAD_MARK } from './unread-mark';
 import type {
+  ChatEventDto,
   ChatGapDto,
   ConversationCountsDto,
   ConversationDto,
   ListConversationsQueryDto,
   ListMessagesQueryDto,
   MessageDto,
+  QuotedMessageDto,
   ReplyBlock,
   UpdateUnreadDto,
 } from './dto/conversation.dto';
@@ -79,14 +97,19 @@ const REPLY_WINDOW_MS = 24 * 60 * 60_000;
  */
 const KEEP_EARLY_MS = 7 * 24 * 60 * 60_000;
 
+/** More of a person's chats than this do not come back at one time. The others keep their usual place. */
+const BACK_ON_TOP = 100;
+
 const SENDER = { sentBy: { select: { name: true } } } satisfies Prisma.MessageInclude;
+/** What people see of a message. */
+const MESSAGE_INCLUDE = { ...SENDER, sentReactions: NEWEST_REACTION } satisfies Prisma.MessageInclude;
 /** `emoji` is null when it was taken back. */
 interface Reaction {
   from: 'customer' | 'own';
   emoji: string | null;
   at: Date;
 }
-type MessageRow = Message & { sentBy?: { name: string } | null };
+type MessageRow = Message & Partial<Prisma.MessageGetPayload<{ select: typeof MESSAGE_INCLUDE }>>;
 /** An older message as the gateway of a QR number has it. */
 export interface GatewayMessage {
   organizationId: string;
@@ -100,7 +123,17 @@ export interface GatewayMessage {
 }
 
 /** Storing hundreds of older messages at once can take longer than Prisma's usual 5 seconds. */
-export const IMPORT_TX = { maxWait: 10_000, timeout: 60_000 } as const;
+export const IMPORT_TX = LONG_TX;
+
+/** When the customer was last asked for their number, by a message that WhatsApp did not refuse. */
+async function noteAsked(db: Prisma.TransactionClient, conversationId: string): Promise<void> {
+  const asked = await db.message.findFirst({
+    where: { conversationId, asksForNumber: true, status: { not: MessageStatus.FAILED } },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  await db.conversation.update({ where: { id: conversationId }, data: { numberAskedAt: asked?.createdAt ?? null } });
+}
 
 /** Greetings and away messages leave a phone within seconds. Nobody types that fast. */
 const AUTOMATIC_SECONDS = 5;
@@ -121,13 +154,23 @@ const lastReply = (conversationId: string) =>
       status: { in: [MessageStatus.SENT, MessageStatus.DELIVERED, MessageStatus.READ] },
     },
     orderBy: { createdAt: 'desc' },
-    select: { createdAt: true },
+    select: { createdAt: true, openFrom: true },
   }) satisfies Prisma.MessageFindFirstArgs;
+
+/** The most in one answer when somebody goes straight to an old message. The page asks again for the rest. */
+const MESSAGES_BACK = 1000;
+
+/** The most lines about what happened to a chat. */
+const EVENTS = 200;
+
+/** An answer to one of several messages can leave the later ones open. */
+const answeredUntil = (reply: { createdAt: Date; openFrom: Date | null } | null): number =>
+  reply?.openFrom ? reply.openFrom.getTime() - 1 : reply?.createdAt.getTime() ?? 0;
 
 const CONVERSATION_INCLUDE = {
   contact: true,
   assignment: {
-    include: { user: { select: { name: true } }, assignedBy: { select: { name: true } } },
+    include: { user: { select: { name: true } }, assignedBy: { select: { name: true } }, reminder: REMINDER },
   },
   lastMessage: {
     select: {
@@ -138,11 +181,15 @@ const CONVERSATION_INCLUDE = {
       updatedAt: true,
       createdAt: true,
       sentByUserId: true,
+      isAutomatic: true,
+      clientId: true,
       ...SENDER,
     },
   },
   unreadMark: UNREAD_MARK,
   labels: { include: { label: true }, orderBy: { label: { name: 'asc' } } },
+  events: { where: { kind: { notIn: NOT_SHOWN } }, orderBy: [{ at: 'desc' }, { id: 'desc' }], take: 1, select: { id: true } },
+  _count: { select: { events: { where: { kind: SECOND_CHAT } } } },
   whatsappNumber: { select: { provider: true, onPhoneApp: true, createdAt: true, phoneImport: { select: { startedAt: true } } } },
   notes: {
     include: { author: { select: { name: true } } },
@@ -156,13 +203,47 @@ export type ConversationRow = Prisma.ConversationGetPayload<{ include: typeof CO
 export const isUniqueViolation = (err: unknown): boolean =>
   err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 
+/** A message of ours before it is sent. */
+interface Outgoing {
+  conversationId: string;
+  organizationId: string;
+  /** Null: the number says it by itself. That answers nobody, so the chat stays as it is. */
+  sentByUserId: string | null;
+  type?: MessageType;
+  text?: string;
+  mediaUrl?: string;
+  fileName?: string;
+  clientId?: string;
+  quotedWaId?: string;
+  asksForNumber?: boolean;
+  /** `afterId` and `agreed`: what whoever sends this has seen and said (see SendApprovedDto). */
+  approved?: { id: string; values: Record<string, string>; category: ApprovedCategory; afterId?: string | null; agreed?: boolean };
+}
+
+/** Somebody we write to first: a phone number, or a known customer who hides theirs, by the id WhatsApp gave this business. */
+export type NewRecipient =
+  /** `isPrivate`: the name is only for this chat. On a contact, everybody sees it who has a chat with this customer. */
+  | { waId: string; name?: string; isPrivate?: boolean }
+  | { contactId: string; userId: string };
+
+/** What has to be stored together with a new chat, such as that the customer agreed. */
+export type AlongsideFirst = (tx: Prisma.TransactionClient, chat: { conversationId: string; contactId: string }) => Promise<unknown>;
+
 @Injectable()
 export class ConversationsService {
+  private readonly logger = new Logger(ConversationsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly mediaUrls: MediaUrlService,
     private readonly realtime: RealtimeGateway,
+    private readonly config?: ConfigService<Env, true>,
   ) {}
+
+  /** Two chats of one person become one only while hidden numbers are switched on. */
+  get canJoin(): boolean {
+    return !!this.config?.get('HIDDEN_NUMBERS_ENABLED', { infer: true });
+  }
 
   // ---------- queries ----------
 
@@ -171,24 +252,39 @@ export class ConversationsService {
     query: ListConversationsQueryDto,
   ): Promise<PaginatedResult<ConversationDto>> {
     const where = this.buildListFilter(user, query);
-    const [total, rows] = await this.prisma.$transaction([
+    // This person's chats that came back stand on top until opened, wherever the time decides the order.
+    const isByTime = !query.q && !['needs-reply', 'reminders'].includes(query.scope ?? 'all');
+    const back = isByTime
+      ? await this.prisma.conversation.findMany({
+          where: { AND: [where, { assignment: { reminder: { userId: user.userId, returnedAt: { not: null } } } }] },
+          include: CONVERSATION_INCLUDE,
+          orderBy: [{ assignment: { reminder: { returnedAt: 'desc' } } }, { id: 'desc' }],
+          take: BACK_ON_TOP,
+        })
+      : [];
+    const from = (query.page - 1) * query.limit;
+    const onTop = back.slice(from, from + query.limit);
+    const [total, others] = await this.prisma.$transaction([
       this.prisma.conversation.count({ where }),
       this.prisma.conversation.findMany({
-        where,
+        where: back.length > 0 ? { AND: [where, { id: { notIn: back.map((c) => c.id) } }] } : where,
         include: CONVERSATION_INCLUDE,
         orderBy:
           query.scope === 'needs-reply'
             ? [{ waitingSince: 'asc' }, { id: 'asc' }]
-            : [
+            : query.scope === 'reminders'
+              ? [{ assignment: { reminder: { at: 'asc' } } }, { id: 'asc' }]
+              : [
                 // A chat somebody gave you may be old, and must not wait unseen below the others.
                 ...(query.scope === 'mine' ? [{ assignment: { isNew: 'desc' as const } }] : []),
                 { lastMessageAt: { sort: 'desc', nulls: 'last' } },
                 { id: 'desc' },
               ],
-        skip: (query.page - 1) * query.limit,
-        take: query.limit,
+        skip: Math.max(0, from - back.length),
+        take: query.limit - onTop.length,
       }),
     ]);
+    const rows = [...onTop, ...others];
     const matches = await this.matchedTexts(rows.map((c) => c.id), query.q);
     return {
       data: rows.map((c) => ({ ...this.toDto(c), matchedText: matches.get(c.id) })),
@@ -201,8 +297,9 @@ export class ConversationsService {
     };
   }
 
+  /** A chat that was joined to another one leads there, for old links. The answer then has another id. */
   async get(user: AuthenticatedUser, id: string): Promise<ConversationDto> {
-    return this.toDto(await this.loadAccessible(user, id));
+    return this.toDto(await this.loadCurrent(user, id));
   }
 
   /** The same customer's chats on other numbers, as far as this user may see them. */
@@ -218,11 +315,11 @@ export class ConversationsService {
   }
 
   async counts(user: AuthenticatedUser): Promise<ConversationCountsDto> {
-    const visible = visibleConversationsWhere(user);
+    const visible: Prisma.ConversationWhereInput = { AND: [visibleConversationsWhere(user), notPutAside(user.userId)] };
     const given: Prisma.ConversationWhereInput = {
       assignment: { userId: user.userId, isNew: true },
     };
-    const [unread, needsReply, givenToYou, givenAndRead, mentions] = await Promise.all([
+    const [unread, needsReply, givenToYou, givenAndRead, mentions, reminders] = await Promise.all([
       this.prisma.conversation.groupBy({
         by: ['whatsappNumberId'],
         where: { AND: [visible, LOOKS_UNREAD] },
@@ -245,6 +342,11 @@ export class ConversationsService {
         distinct: ['conversationId'],
         take: 500,
       }),
+      this.prisma.conversation.groupBy({
+        by: ['whatsappNumberId'],
+        where: { AND: [visibleConversationsWhere(user), underReminders(new Date())] },
+        _count: { _all: true },
+      }),
     ]);
     const unreadChats = unread.reduce((sum, n) => sum + n._count._all, 0);
     return {
@@ -254,6 +356,7 @@ export class ConversationsService {
       givenByNumber: Object.fromEntries(givenToYou.map((n) => [n.whatsappNumberId, n._count._all])),
       attention: unreadChats + givenAndRead,
       mentions: mentions.map((m) => m.conversationId),
+      remindersByNumber: Object.fromEntries(reminders.map((n) => [n.whatsappNumberId, n._count._all])),
     };
   }
 
@@ -270,27 +373,44 @@ export class ConversationsService {
           select: { createdAt: true, id: true },
         })
       : null;
+    const start = query.from
+      ? await this.prisma.message.findFirst({
+          where: { id: query.from, conversationId },
+          select: { createdAt: true, id: true },
+        })
+      : null;
+    if (query.from && !start) throw new NotFoundException('This message is no longer available.');
 
     const messages = await this.prisma.message.findMany({
       where: {
         conversationId,
         organizationId: user.organizationId,
         // Imported messages often share a second, so the id breaks ties.
-        ...(cursor
-          ? {
-              OR: [
-                { createdAt: { lt: cursor.createdAt } },
-                { createdAt: cursor.createdAt, id: { lt: cursor.id } },
-              ],
-            }
-          : {}),
+        AND: [
+          cursor
+            ? {
+                OR: [
+                  { createdAt: { lt: cursor.createdAt } },
+                  { createdAt: cursor.createdAt, id: { lt: cursor.id } },
+                ],
+              }
+            : {},
+          start
+            ? {
+                OR: [
+                  { createdAt: { gt: start.createdAt } },
+                  { createdAt: start.createdAt, id: { gte: start.id } },
+                ],
+              }
+            : {},
+        ],
       },
-      include: SENDER,
+      include: MESSAGE_INCLUDE,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: query.limit,
+      take: start ? MESSAGES_BACK : query.limit,
     });
 
-    return messages.reverse().map((m) => this.messageToDto(m));
+    return this.messagesToDto(messages.reverse());
   }
 
   /**
@@ -324,7 +444,7 @@ export class ConversationsService {
 
   /**
    * This user opened the chat. Clears the unread count for the whole team, and what was only for this user:
-   * mentions, a chat they were given and their own mark. A colleague's mark stays.
+   * mentions, a chat they were given, one that came back for them and their own mark. A colleague's mark stays.
    */
   async markRead(user: AuthenticatedUser, conversationId: string): Promise<void> {
     const conv = await this.loadAccessible(user, conversationId);
@@ -341,7 +461,10 @@ export class ConversationsService {
       data: { unreadCount: 0 },
     });
     const { count: unmarked } = await this.removeMark(user, conv);
-    if (count + seen + unmarked > 0) await this.publish(conversationId);
+    const { count: back } = await this.prisma.reminder.deleteMany({
+      where: { conversationId, userId: user.userId, returnedAt: { not: null } },
+    });
+    if (count + seen + unmarked + back > 0) await this.publish(conversationId);
   }
 
   /** Mark a chat as unread or read without opening it, and undo either. */
@@ -392,7 +515,10 @@ export class ConversationsService {
     await this.loadAccessible(user, conversationId);
     // `handledUntil` stays as it is, so reopening by hand (or undoing "Resolve") brings back exactly
     // the waiting time there was before. A new message moves it instead (see reopen).
-    await this.prisma.conversation.update({ where: { id: conversationId }, data: { status } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.conversation.update({ where: { id: conversationId }, data: { status } });
+      if (status === ConversationStatus.RESOLVED) await tx.reminder.deleteMany({ where: { conversationId } });
+    });
     await this.refreshWaiting(conversationId);
     return this.publish(conversationId);
   }
@@ -432,7 +558,7 @@ export class ConversationsService {
       let since: Date | null = null;
       if (conv.status !== ConversationStatus.RESOLVED) {
         const reply = await tx.message.findFirst(lastReply(conversationId));
-        const from = Math.max(reply?.createdAt.getTime() ?? 0, conv.handledUntil?.getTime() ?? 0);
+        const from = Math.max(answeredUntil(reply), conv.handledUntil?.getTime() ?? 0);
         const inbound = await tx.message.findMany({
           where: {
             conversationId,
@@ -448,6 +574,85 @@ export class ConversationsService {
       if (since?.getTime() === conv.waitingSince?.getTime()) return;
       await tx.conversation.update({ where: { id: conversationId }, data: { waitingSince: since } });
     });
+  }
+
+  /**
+   * One message of several was answered, and somebody wants the others to stay in "Needs reply". Stays with the
+   * answer, so that it still holds when something is counted again, and ends with the next answer.
+   */
+  async keepWaiting(user: AuthenticatedUser, conversationId: string, messageId: string): Promise<ConversationDto> {
+    await this.loadAccessible(user, conversationId);
+    const answer = await this.prisma.message.findFirst({
+      where: { id: messageId, conversationId, direction: MessageDirection.OUTBOUND },
+    });
+    if (!answer) throw new NotFoundException();
+    const [first] = await this.stillOpen(answer);
+    if (first) {
+      // Only the newest answer counts, and more can have gone out since. Those to one message leave the others
+      // open too, also while they are on their way. One without a quote was for everything.
+      const since = await this.prisma.message.findMany({
+        where: {
+          ...lastReply(conversationId).where,
+          id: { not: messageId },
+          status: { not: MessageStatus.FAILED },
+          createdAt: { gte: answer.createdAt },
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, quotedWaId: true },
+      });
+      const end = since.findIndex((m) => !m.quotedWaId);
+      const ids = (end < 0 ? since : since.slice(0, end)).map((m) => m.id);
+      await this.prisma.message.updateMany({ where: { id: { in: [messageId, ...ids] } }, data: { openFrom: first.createdAt } });
+      await this.refreshWaiting(conversationId);
+    }
+    return this.publish(conversationId);
+  }
+
+  /**
+   * What still waits after an answer that quotes one message: what the customer wrote after that one, was not
+   * answered before, and that no message of ours quotes.
+   */
+  async stillOpen({ id, conversationId, quotedWaId, createdAt }: Message): Promise<{ createdAt: Date }[]> {
+    if (!quotedWaId) return [];
+    const { where, ...newest } = lastReply(conversationId);
+    const [original, before, chat] = await Promise.all([
+      this.prisma.message.findFirst({ where: { conversationId, waMessageId: quotedWaId } }),
+      this.prisma.message.findFirst({ ...newest, where: { ...where, id: { not: id }, createdAt: { lt: createdAt } } }),
+      this.prisma.conversation.findUnique({ where: { id: conversationId }, select: { handledUntil: true } }),
+    ]);
+    if (!original || !chat) return []; // joined to another one just now: the message has gone out, so this is no failure
+    const from = new Date(Math.max(answeredUntil(before), chat.handledUntil?.getTime() ?? 0));
+    const later = await this.prisma.message.findMany({
+      where: {
+        conversationId,
+        direction: MessageDirection.INBOUND,
+        createdAt: { gt: from, lt: createdAt },
+        // As the chat shows them: several can have the same second.
+        OR: [{ createdAt: { gt: original.createdAt } }, { createdAt: original.createdAt, id: { gt: original.id } }],
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const quoted = await this.prisma.message.findMany({
+      where: {
+        conversationId,
+        direction: MessageDirection.OUTBOUND,
+        status: { not: MessageStatus.FAILED },
+        quotedWaId: { in: later.flatMap((m) => m.waMessageId ?? []) },
+      },
+      select: { quotedWaId: true },
+    });
+    return later.filter((m) => expectsReply(m.type, m.metadata) && !quoted.some((q) => q.quotedWaId === m.waMessageId));
+  }
+
+  withReactions(conversationId: string, messageId: string): Promise<MessageRow | null> {
+    return this.prisma.message.findFirst({ where: { id: messageId, conversationId }, include: MESSAGE_INCLUDE });
+  }
+
+  /** The WhatsApp id of a message somebody wants to quote. Null when that is not possible (any more). */
+  async quotableId(conversationId: string, messageId: string): Promise<string | null> {
+    const m = await this.prisma.message.findFirst({ where: { id: messageId, conversationId } });
+    if (!m || isDeleted(m.type, m.metadata) || m.status === MessageStatus.FAILED) return null;
+    return m.waMessageId;
   }
 
   // ---------- access-control helpers ----------
@@ -476,6 +681,21 @@ export class ConversationsService {
       assigneeId: conv.assignment?.userId ?? null,
       isNumberStaff: !!numberAssignment,
     });
+  }
+
+  /**
+   * The same, but a chat that was joined to another one leads there. Go on with the id of the answer. Whoever
+   * had only the one that is gone has no access, so nothing they wrote for it can go out.
+   */
+  async loadCurrent(user: AuthenticatedUser, id: string): Promise<ConversationRow> {
+    try {
+      return await this.loadAccessible(user, id);
+    } catch (err) {
+      // It can also have been joined while we read it.
+      const joined = err instanceof ForbiddenException ? null : await joinedInto(this.prisma, user.organizationId, id);
+      if (!joined) throw err;
+      return this.loadAccessible(user, joined);
+    }
   }
 
   async loadAccessible(user: AuthenticatedUser, id: string): Promise<ConversationRow> {
@@ -512,7 +732,9 @@ export class ConversationsService {
         break;
     }
     const search = searchFilter(user.organizationId, query.q);
-    return search ? { AND: [base, search] } : base;
+    if (query.scope === 'reminders') return { AND: [base, underReminders(new Date()), search ?? {}] };
+    // Whoever searches finds every chat.
+    return { AND: [base, search ?? notPutAside(user.userId)] };
   }
 
   /** For each found chat, the newest message containing the search words, so the list can show it. */
@@ -527,6 +749,7 @@ export class ConversationsService {
       FROM "Message"
       WHERE "conversationId" IN (${Prisma.join(ids)})
         AND "type" <> 'SYSTEM'
+        AND NOT "isAutomatic"
         AND "text" ILIKE ${`%${contains}%`}
       ORDER BY "conversationId", "createdAt" DESC`;
     const word = cleanSearch(q).toLowerCase();
@@ -549,19 +772,46 @@ export class ConversationsService {
   async upsertFromInbound(params: {
     organizationId: string;
     whatsappNumberId: string;
-    waId: string;
     profileName?: string;
-  }): Promise<{ conversation: Conversation; contact: Contact; created: boolean }> {
-    const contact = await this.prisma.contact.upsert({
-      where: { organizationId_waId: { organizationId: params.organizationId, waId: params.waId } },
-      create: {
-        organizationId: params.organizationId,
-        waId: params.waId,
-        profileName: params.profileName,
-      },
-      update: { profileName: params.profileName ?? undefined },
-    });
+    /** Null when WhatsApp says there is none. Undefined when it says nothing about it. */
+    username?: string | null;
+  } & CustomerIds): Promise<{ conversation: Conversation; contact: Contact; created: boolean }> {
+    const { waId, userId } = params;
+    return whileNobodyMoves(this.prisma, params.organizationId, [userId, waId && oneWay(waId)].filter((key) => !!key) as string[], () => this.findOrOpen(params));
+  }
 
+  private async findOrOpen(
+    params: { organizationId: string; whatsappNumberId: string; profileName?: string; username?: string | null } & CustomerIds,
+  ): Promise<{ conversation: Conversation; contact: Contact; created: boolean }> {
+    const { profileName, username } = params;
+    // The notice can have come since the event was looked at (see customerOf in webhooks.processor.ts).
+    const newer = params.userId && (await newerIdOf(this.prisma, params, params.userId));
+    if (newer && (this.canJoin || (await isKnown(this.prisma, params.organizationId, newer)))) params = { ...params, waId: undefined, userId: newer };
+    const { userId } = params;
+    const { contact, meeting } = await findCustomer(this.prisma, { ...params, canJoin: this.canJoin }, params, { profileName, username });
+    const found = await this.chatWith(params, contact);
+    await this.announceMeeting(params.organizationId, meeting);
+    if (userId && found.conversation.customerUserId !== userId) {
+      const { id: conversationId, organizationId, customerUserId: before } = found.conversation;
+      if (before) {
+        const line = { organizationId, conversationId, kind: TWO_PEOPLE, sourceId: userId, at: new Date() };
+        await this.prisma.chatEvent.createMany({ data: [line], skipDuplicates: true });
+      }
+      await this.prisma.conversation.update({ where: { id: conversationId }, data: { customerUserId: userId } });
+      found.conversation.customerUserId = userId;
+    }
+    if (meeting) return found;
+    // Who works on this number can have changed since the two were left apart.
+    const id = await this.joinIfWaiting(params.organizationId, found.conversation.id);
+    if (id === found.conversation.id) return found;
+    const { contact: both, ...conversation } = await this.prisma.conversation.findUniqueOrThrow({ where: { id }, include: { contact: true } });
+    return { conversation, contact: both, created: false };
+  }
+
+  private async chatWith(
+    params: { organizationId: string; whatsappNumberId: string },
+    contact: Contact,
+  ): Promise<{ conversation: Conversation; contact: Contact; created: boolean }> {
     const existing = await this.prisma.conversation.findUnique({
       where: {
         whatsappNumberId_contactId: {
@@ -662,6 +912,7 @@ export class ConversationsService {
           where: { id: params.conversationId },
           data: { unreadCount: { increment: 1 }, status: ConversationStatus.OPEN },
         });
+        await endReminderEarly(tx, message);
       }
       if (!isMetaNotice(message.metadata)) {
         await tx.conversation.updateMany({
@@ -689,7 +940,10 @@ export class ConversationsService {
       // The phone's greeting may have come before the message that caused it.
       const near = (ms: number): Date => new Date(message.createdAt.getTime() + ms);
       const marked = await markAutomatic(tx, message.conversationId, near(-ARRIVAL_MS), near(ARRIVAL_MS));
-      if (marked.some((m) => m.isNew)) await recountUnread(tx, message.conversationId);
+      if (marked.some((m) => m.isNew)) {
+        await recountUnread(tx, message.conversationId);
+        await showWhatSomebodyWrote(tx, message.conversationId);
+      }
       return { message, created: true };
     });
     // Also for a repeated event: the first attempt may have failed right after storing the message.
@@ -729,6 +983,7 @@ export class ConversationsService {
           data: lastMessageData(last),
         });
         await this.markMissed(tx, added, missed);
+        await showWhatSomebodyWrote(tx, conversationId);
       }
       return added;
     }, IMPORT_TX);
@@ -760,9 +1015,10 @@ export class ConversationsService {
             AND (m."createdAt" = c."waitingSince"
               OR (w."onPhoneApp" AND m."importedAt" IS NULL AND m."createdAt" > COALESCE(c."handledUntil", '-infinity')))
             AND m."createdAt" > COALESCE((
-              SELECT MAX(r."createdAt") FROM "Message" r
+              SELECT COALESCE(r."openFrom" - interval '1 millisecond', r."createdAt") FROM "Message" r -- see answeredUntil
               WHERE r."conversationId" = c."id" AND r."direction" = 'OUTBOUND' AND r."type" <> 'SYSTEM' AND NOT r."isAutomatic"
-                AND r."status" IN ('SENT', 'DELIVERED', 'READ')), '-infinity')
+                AND r."status" IN ('SENT', 'DELIVERED', 'READ')
+              ORDER BY r."createdAt" DESC LIMIT 1), '-infinity')
         )) AS "until"
         FROM "Conversation" c JOIN "WhatsAppNumber" w ON w."id" = c."whatsappNumberId"
         WHERE c."id" IN (${Prisma.join(conversationIds)})
@@ -801,6 +1057,7 @@ export class ConversationsService {
           where: { id: conversationId },
           data: { unreadCount: { increment: unanswered.length } },
         });
+        await endReminderEarly(tx, { conversationId, createdAt: new Date(first) });
       }
       if (reply && messages.some((m) => m.direction === MessageDirection.OUTBOUND)) {
         // Whoever answered on the phone has read what came before.
@@ -972,11 +1229,11 @@ export class ConversationsService {
             data: { ownReaction: emoji, ownReactionAt: at },
           });
     if (count === 0) return null;
-    return this.prisma.message.findUnique({ where: { id: stored.id }, include: SENDER });
+    return this.prisma.message.findUnique({ where: { id: stored.id }, include: MESSAGE_INCLUDE });
   }
 
   private async rewrite(id: string, data: Prisma.MessageUncheckedUpdateInput): Promise<MessageRow> {
-    const message = await this.prisma.message.update({ where: { id }, data, include: SENDER });
+    const message = await this.prisma.message.update({ where: { id }, data, include: MESSAGE_INCLUDE });
     await this.prisma.conversation.updateMany({
       where: { id: message.conversationId, lastMessageId: id },
       data: { lastMessagePreview: previewOf(message.type, message.text, message.metadata) },
@@ -1062,12 +1319,13 @@ export class ConversationsService {
     const { conversationId, createdAt } = message;
     await this.prisma.$transaction(async (tx) => {
       const isAutomatic = (await markAutomatic(tx, conversationId, createdAt, createdAt)).some((m) => m.id === message.id);
+      // A phone that greets by itself has not read the chat, and must not hide in the list what the customer asked.
+      if (isAutomatic) return;
       await tx.conversation.updateMany({
         where: { id: conversationId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lte: createdAt } }] },
-        // Whoever answered on the phone has read the chat. A phone that greets by itself has not.
-        data: { ...lastMessageData(message), ...(isAutomatic ? {} : { unreadCount: 0 }) },
+        data: { ...lastMessageData(message), unreadCount: 0 },
       });
-      if (!isAutomatic) await clearMark(tx, conversationId, createdAt);
+      await clearMark(tx, conversationId, createdAt);
     });
     await this.refreshWaiting(conversationId);
     return { message, created: true };
@@ -1077,63 +1335,136 @@ export class ConversationsService {
    * Store an outgoing message before it is sent. With a `clientId` seen before in this conversation
    * it returns that message instead, so a repeated request does not send twice.
    */
-  async recordOutboundPlaceholder(params: {
-    conversationId: string;
-    organizationId: string;
-    sentByUserId: string;
-    type?: MessageType;
-    text?: string;
-    mediaUrl?: string;
-    fileName?: string;
-    clientId?: string;
-  }): Promise<{ message: MessageRow; created: boolean }> {
+  async recordOutboundPlaceholder(params: Outgoing): Promise<{ message: MessageRow; created: boolean }> {
     const { conversationId, clientId } = params;
-    const type = params.type ?? MessageType.TEXT;
     try {
-      const message = await this.prisma.$transaction(async (tx) => {
-        const created = await tx.message.create({
-          data: {
-            organizationId: params.organizationId,
-            conversationId,
-            direction: MessageDirection.OUTBOUND,
-            type,
-            text: params.text || null,
-            mediaUrl: params.mediaUrl,
-            fileName: params.fileName,
-            clientId,
-            status: MessageStatus.PENDING,
-            sentByUserId: params.sentByUserId,
-          },
-          include: SENDER,
-        });
-        await reopen(tx, created);
-        await tx.conversation.update({
-          where: { id: conversationId },
-          data: {
-            ...lastMessageData(created),
-            unreadCount: 0,
-            status: ConversationStatus.OPEN,
-          },
-        });
-        return created;
-      });
-      return { message, created: true };
+      return { message: await againAfterDeadlock(() => this.prisma.$transaction((tx) => this.storeOutgoing(tx, params))), created: true };
     } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && ['P2003', 'P2025'].includes(err.code)) {
+        throw chatJoined();
+      }
       if (!clientId || !isUniqueViolation(err)) throw err;
-      const message = await this.prisma.message.findUniqueOrThrow({
+      const message = await this.prisma.message.findUnique({
         where: { conversationId_clientId: { conversationId, clientId } },
-        include: SENDER,
+        include: MESSAGE_INCLUDE,
       });
+      if (!message) throw chatJoined(); // it moved on with the others just now
       return { message, created: false };
     }
   }
 
+  private async storeOutgoing(tx: Prisma.TransactionClient, params: Outgoing): Promise<MessageRow> {
+    const { conversationId, clientId, approved } = params;
+    if (approved) {
+      const other = await lockedUnanswered(tx, conversationId);
+      if (other && other.id !== approved.afterId && other.clientId !== clientId) throw gotAnother(other);
+      await checkPermission(tx, conversationId, { agreed: approved.agreed, userId: params.sentByUserId });
+    }
+    const created = await tx.message.create({
+      data: {
+        organizationId: params.organizationId,
+        conversationId,
+        direction: MessageDirection.OUTBOUND,
+        type: params.type ?? MessageType.TEXT,
+        text: params.text || null,
+        mediaUrl: params.mediaUrl,
+        fileName: params.fileName,
+        clientId,
+        quotedWaId: params.quotedWaId,
+        asksForNumber: params.asksForNumber,
+        approvedMessageId: approved?.id,
+        approvedValues: approved?.values,
+        approvedCategory: approved?.category,
+        status: MessageStatus.PENDING,
+        sentByUserId: params.sentByUserId,
+        isAutomatic: !params.sentByUserId,
+      },
+      include: MESSAGE_INCLUDE,
+    });
+    if (created.isAutomatic) return created; // in the list, the customer's question stays
+    await reopen(tx, created);
+    if (params.asksForNumber) {
+      const { count } = await tx.conversation.updateMany({
+        where: { id: conversationId, numberAskedAt: null },
+        data: { numberAskedAt: created.createdAt },
+      });
+      if (count === 0) throw new ConflictException('Somebody already asked this customer for their number.');
+    }
+    await tx.conversation.update({
+      where: { id: conversationId },
+      data: {
+        ...lastMessageData(created),
+        unreadCount: 0,
+        status: ConversationStatus.OPEN,
+      },
+    });
+    return created;
+  }
+
+  /**
+   * Open a chat with somebody who has none on this number, for whoever writes first, together with that message:
+   * both or nothing. `alongside` belongs to the same step. Null when there is a chat by now: only one can be first.
+   */
+  async openWith({ to, ...params }: Omit<Outgoing, 'conversationId' | 'sentByUserId'> & {
+    whatsappNumberId: string;
+    sentByUserId: string;
+    to: NewRecipient;
+    alongside: AlongsideFirst;
+  }): Promise<MessageRow | null> {
+    const { organizationId, whatsappNumberId, sentByUserId: userId, alongside, ...message } = params;
+    return again(() => this.prisma.$transaction(async (tx) => {
+      await holdStill(tx, organizationId, ['userId' in to ? to.userId : oneWay(to.waId)]);
+      if ('waId' in to && (await tx.conversation.count({ where: { whatsappNumberId, contact: { waId: { in: sameNumber(to.waId) } } } }))) return null;
+      const known = 'waId' in to && (await tx.contact.findUnique({ where: { organizationId_waId: { organizationId, waId: to.waId } }, select: { id: true } }));
+      // Others may know them by another name, or are not to learn this one.
+      const nameHere = 'waId' in to && (to.isPrivate || known) ? to.name : undefined;
+      const contact = 'waId' in to
+        ? await tx.contact.upsert({ where: { organizationId_waId: { organizationId, waId: to.waId } }, create: { organizationId, waId: to.waId, name: nameHere ? undefined : to.name }, update: {} })
+        : await tx.contact.findFirst({ where: { organizationId, id: to.contactId, conversations: { some: { customerUserId: to.userId } } } });
+      // Until the chat is stored, nobody may take this contact for unused.
+      const isThere = contact && (await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Contact" WHERE "id" = ${contact.id} FOR KEY SHARE`).length > 0;
+      if (!isThere || ('userId' in to && !isHidden(contact))) throw new ConflictException('Nothing was sent, because something about this customer has just changed. Look for them again.');
+      const customerUserId = 'userId' in to ? to.userId : null;
+      const [chat] = await tx.conversation.createManyAndReturn({
+        data: [{ organizationId, whatsappNumberId, contactId: contact.id, customerUserId, phoneBookName: nameHere }],
+        skipDuplicates: true,
+      });
+      if (!chat) return null;
+      const conversationId = chat.id;
+      await copyHeldNames(tx, whatsappNumberId, [conversationId]);
+      await tx.conversationAssignment.create({ data: { organizationId, conversationId, userId, assignedById: userId } });
+      await alongside(tx, { conversationId, contactId: contact.id });
+      return this.storeOutgoing(tx, { ...message, organizationId, conversationId, sentByUserId: userId });
+    }, LONG_TX));
+  }
+
+  /**
+   * WhatsApp answered our first message with the customer's own id, which can differ from the number we wrote to.
+   * Their answers come under that id, so this chat has to be found by it (see putUnder).
+   */
+  async learnWaId({ id, organizationId, whatsappNumberId }: Pick<Conversation, 'id' | 'organizationId' | 'whatsappNumberId'>, waId: string): Promise<void> {
+    await again(() => this.prisma.$transaction(async (tx) => {
+      await holdStill(tx, organizationId, [oneWay(waId)]);
+      const conv = await tx.conversation.findFirst({ where: { id, organizationId, whatsappNumberId }, include: { contact: true } });
+      if (conv && !isHidden(conv.contact)) await putUnder(tx, conv, waId);
+    }, LONG_TX));
+  }
+
   /**
    * Take a failed message for another attempt. Only one caller can win, and only while the provider
-   * is known to have refused it. Returns null otherwise.
+   * is known to have refused it. Returns null otherwise. An approved one is not taken when the customer got another
+   * one since.
    */
   async claimForRetry(conversationId: string, messageId: string): Promise<MessageRow | null> {
-    return this.prisma.$transaction(async (tx) => {
+    return againAfterDeadlock(() => this.prisma.$transaction(async (tx) => {
+      const before = await tx.message.findFirst({ where: { id: messageId, conversationId }, select: { approvedMessageId: true, createdAt: true } });
+      if (before?.approvedMessageId) {
+        const other = await lockedUnanswered(tx, conversationId);
+        // What stood in another chat until the two were joined was not there for whoever sent this one.
+        const isNew = other && (other.createdAt > before.createdAt || (await tx.chatEvent.count({ where: { conversationId, kind: JOINED, at: { gt: before.createdAt } } })) > 0);
+        if (isNew) throw gotAnother(other);
+        await checkPermission(tx, conversationId); // noted with the first try
+      }
       const { count } = await tx.message.updateMany({
         where: {
           id: messageId,
@@ -1141,6 +1472,7 @@ export class ConversationsService {
           direction: MessageDirection.OUTBOUND,
           status: MessageStatus.FAILED,
           canRetry: true,
+          isAutomatic: false, // by then it would say the wrong thing
         },
         // It is sent now, so it belongs after anything the customer wrote in between.
         data: {
@@ -1148,17 +1480,19 @@ export class ConversationsService {
           canRetry: false,
           errorMessage: null,
           waMessageId: null,
+          openFrom: null, // somebody can have answered the rest since, so it is asked again
           createdAt: new Date(),
         },
       });
       if (count === 0) return null;
       const message = await tx.message.findUniqueOrThrow({
         where: { id: messageId },
-        include: SENDER,
+        include: MESSAGE_INCLUDE,
       });
       await tx.conversation.update({ where: { id: conversationId }, data: lastMessageData(message) });
+      if (message.asksForNumber) await noteAsked(tx, conversationId);
       return message;
-    });
+    }));
   }
 
   async markMessageSent(messageId: string, waMessageId: string): Promise<MessageRow> {
@@ -1168,7 +1502,7 @@ export class ConversationsService {
       message = await this.prisma.message.update({
         where: { id: messageId },
         data: { ...accepted, waMessageId },
-        include: SENDER,
+        include: MESSAGE_INCLUDE,
       });
     } catch (err) {
       if (!isUniqueViolation(err)) throw err;
@@ -1181,7 +1515,7 @@ export class ConversationsService {
     });
     if (count > 0) message = { ...message, status: MessageStatus.SENT };
     // Only now has the chat an answer. One that WhatsApp refuses leaves the mark.
-    await clearMark(this.prisma, message.conversationId, message.createdAt);
+    if (!message.isAutomatic) await clearMark(this.prisma, message.conversationId, message.createdAt);
     await this.refreshWaiting(message.conversationId);
     // A customer can be faster with a reaction than the provider with its answer.
     const { conversationId } = message;
@@ -1228,7 +1562,7 @@ export class ConversationsService {
           canRetry: false,
           ...(holder ? { status: holder.status } : {}),
         },
-        include: SENDER,
+        include: MESSAGE_INCLUDE,
       });
       // Deleting the holder cleared the pointer if it was the newest message.
       await tx.conversation.updateMany({
@@ -1241,7 +1575,7 @@ export class ConversationsService {
 
   async markMessageFailed(
     messageId: string,
-    failure: { reason: string; canRetry: boolean },
+    failure: { reason: string; canRetry: boolean; code?: number },
   ): Promise<MessageRow> {
     await this.prisma.message.updateMany({
       // An event may have confirmed the message while we were still waiting for an answer.
@@ -1250,13 +1584,15 @@ export class ConversationsService {
         status: MessageStatus.FAILED,
         errorMessage: failure.reason.slice(0, 500),
         canRetry: failure.canRetry,
+        ...(isAdLimit(failure.code) && { adRefusedAt: new Date() }),
       },
     });
     const message = await this.prisma.message.findUniqueOrThrow({
       where: { id: messageId },
-      include: SENDER,
+      include: MESSAGE_INCLUDE,
     });
     await this.refreshWaiting(message.conversationId);
+    if (message.asksForNumber) await noteAsked(this.prisma, message.conversationId);
     return message;
   }
 
@@ -1267,7 +1603,7 @@ export class ConversationsService {
       data: { mediaUrl },
     });
     if (count === 0) return null;
-    return this.prisma.message.findUnique({ where: { id: messageId }, include: SENDER });
+    return this.prisma.message.findUnique({ where: { id: messageId }, include: MESSAGE_INCLUDE });
   }
 
   /**
@@ -1279,34 +1615,150 @@ export class ConversationsService {
     whatsappNumberId: string,
     waMessageId: string,
     status: MessageStatus,
-    failure?: { reason: string; canRetry: boolean },
+    failure?: { reason: string; canRetry: boolean; code?: number },
   ): Promise<MessageRow | null> {
     const replaceable = { status: { in: REPLACEABLE_STATUSES[status] } };
     const target = await this.prisma.message.findFirst({
       where: { waMessageId, conversation: { whatsappNumberId }, ...replaceable },
-      select: { id: true, status: true },
+      select: { id: true, status: true, approvedCategory: true },
     });
     if (!target) return null;
+    const why = failure && wantsAdTerms(failure.code, target.approvedCategory) ? AD_TERMS : failure;
     // Re-check the status in the write itself, in case another worker changed it since the read.
     const { count } = await this.prisma.message.updateMany({
       where: { id: target.id, ...replaceable },
       data: {
         status,
-        errorMessage: failure?.reason ?? null,
-        canRetry: failure?.canRetry ?? false,
+        errorMessage: why?.reason ?? null,
+        canRetry: why?.canRetry ?? false,
+        ...(isAdLimit(failure?.code) && { adRefusedAt: new Date() }),
       },
     });
     if (count === 0) return null;
     const message = await this.prisma.message.findUnique({
       where: { id: target.id },
-      include: SENDER,
+      include: MESSAGE_INCLUDE,
     });
     // A late failure means the customer is still waiting; a receipt after a failure means they are not.
     if (message && [status, target.status].includes(MessageStatus.FAILED)) {
       await this.refreshWaiting(message.conversationId);
+      if (message.asksForNumber) await noteAsked(this.prisma, message.conversationId);
       await this.publish(message.conversationId);
     }
     return message;
+  }
+
+  /**
+   * WhatsApp says who took a message of ours. Keep their id for a chat that has none yet, and the number of
+   * somebody who hid it. An older receipt must not bring back an id that has changed, so it replaces nothing.
+   */
+  async noteRecipient(organizationId: string, conversationId: string, { waId, userId }: CustomerIds): Promise<void> {
+    if (userId) await whileNobodyMoves(this.prisma, organizationId, [userId, ...(waId ? [oneWay(waId)] : [])], () => this.noteId(conversationId, { waId, userId }));
+  }
+
+  private async noteId(conversationId: string, { waId, userId }: CustomerIds & { userId: string }): Promise<void> {
+    // A chat that has neither a number nor an id lost both by a change, so an id for it can only be the old one.
+    const chat = await this.prisma.conversation.findFirst({ where: { id: conversationId, customerUserId: null, contact: HAS_NUMBER }, include: { contact: true } });
+    if (chat) {
+      // The chat has moved on to another number since that message.
+      if (waId && !sameNumber(chat.contact.waId).includes(waId)) return;
+      if (await newerIdOf(this.prisma, chat, userId)) return;
+      // They have a chat of their own here. One id in two chats would let their messages land in either.
+      const { organizationId, whatsappNumberId } = chat;
+      const own = await this.prisma.conversation.findFirst({ where: { organizationId, whatsappNumberId, customerUserId: userId }, select: { id: true } });
+      if (own) return waId ? this.learnNumber(own.id, { waId, userId }) : undefined;
+      await this.prisma.conversation.updateMany({ where: { id: conversationId, customerUserId: null, contact: HAS_NUMBER }, data: { customerUserId: userId } });
+    }
+    if (waId) await this.learnNumber(conversationId, { waId, userId });
+  }
+
+  /** The number of a customer who had none here. `userId` proves that it is theirs (see reveal). */
+  async learnNumber(conversationId: string, { waId, userId }: Required<CustomerIds>): Promise<void> {
+    const conv = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, customerUserId: userId },
+      include: { contact: true },
+    });
+    if (!conv || !isHidden(conv.contact)) return;
+    const { contact, meeting } = await reveal(this.prisma, { ...conv, canJoin: this.canJoin }, conv.contact, waId, userId);
+    await this.announceMeeting(conv.organizationId, meeting);
+    if (!meeting && !isHidden(contact)) await this.publish(conversationId);
+  }
+
+  /** Meta says that a customer has another phone number. */
+  async changeNumber(number: Pick<WhatsAppNumber, 'id' | 'organizationId'>, notice: NewNumber): Promise<void> {
+    const at = { organizationId: number.organizationId, whatsappNumberId: number.id, canJoin: this.canJoin };
+    const changed = await changeNumber(this.prisma, at, notice);
+    for (const meeting of changed?.meetings ?? []) await this.announceMeeting(number.organizationId, meeting);
+    for (const id of changed?.chats ?? []) await this.publish(id);
+  }
+
+  /**
+   * The customer has a second chat with this number, and somebody was given a chat, or the customer wrote again.
+   * The two may become one now. Returns the id of the chat afterwards.
+   */
+  async joinIfWaiting(organizationId: string, conversationId: string, isByHand = false): Promise<string> {
+    if (!this.canJoin) return conversationId;
+    const waiting = await this.prisma.chatEvent.findFirst({ where: { organizationId, conversationId, kind: SECOND_CHAT } });
+    if (!waiting) return conversationId;
+    try {
+      const meeting = await joinPair(this.prisma, organizationId, [conversationId, waiting.sourceId], isByHand);
+      await this.announceMeeting(organizationId, meeting);
+      return meeting?.result === 'joined' ? meeting.kept : conversationId;
+    } catch (err) {
+      // Whatever was to be done with the chat is done all the same. The customer's next message tries again.
+      this.logger.error(`Two chats not joined: ${(err as Error).message}`);
+      return conversationId;
+    }
+  }
+
+  private async announceMeeting(organizationId: string, meeting: Meeting | null | undefined): Promise<void> {
+    if (meeting?.result === 'joined') {
+      this.realtime.emitChatsJoined(organizationId, meeting);
+      await this.publish(meeting.kept);
+    } else if (meeting?.result === 'waits' && meeting.isNew) {
+      for (const id of meeting.chats) await this.publish(id);
+    } else if (meeting?.result === 'contradiction') {
+      this.logger.warn('Two chats not joined: they can be with two people');
+    }
+  }
+
+  /** Where an answer goes right now. By a message of the chat, because that stays the same when chats are joined. */
+  async addressOf(messageId: string): Promise<Address> {
+    const { conversation } = await this.prisma.message.findUniqueOrThrow({
+      where: { id: messageId },
+      select: { conversation: { select: { customerUserId: true, contact: { select: { waId: true } } } } },
+    });
+    return addressOf(conversation);
+  }
+
+  /** What happened to a chat besides messages: to its customer, and its reminders. Newest last. */
+  async events(user: AuthenticatedUser, conversationId: string): Promise<ChatEventDto[]> {
+    await this.loadAccessible(user, conversationId);
+    const where = { organizationId: user.organizationId, conversationId };
+    const [ofCustomer, ofReminders] = await Promise.all([
+      this.prisma.chatEvent.findMany({ where: { ...where, kind: { notIn: NOT_SHOWN } }, orderBy: { at: 'desc' }, take: EVENTS }),
+      this.prisma.conversationEvent.findMany({
+        where,
+        include: { user: { select: { name: true } }, by: { select: { name: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: EVENTS,
+      }),
+    ]);
+    // Nobody can do anything about a second chat that only takes too long to join.
+    const later = ofCustomer.some((e) => e.kind === SECOND_CHAT)
+      ? await this.prisma.chatEvent.findMany({ where: { ...where, kind: JOIN_LATER }, select: { sourceId: true } })
+      : [];
+    const isLater = (e: (typeof ofCustomer)[number]): boolean => e.kind === SECOND_CHAT && later.some((l) => l.sourceId === e.sourceId);
+    const all: ChatEventDto[] = [
+      ...ofCustomer.map((e) => ({ id: e.id, kind: isLater(e) ? JOIN_LATER : e.kind, at: e.at })),
+      ...ofReminders.map(({ id, kind, createdAt, userId, user: person, askedAt, byUserId, by }) => ({
+        id,
+        kind,
+        at: createdAt,
+        reminder: { userId, userName: person?.name ?? null, askedAt, byUserId, byUserName: by?.name ?? null },
+      })),
+    ];
+    return all.sort((a, b) => a.at.getTime() - b.at.getTime()).slice(-EVENTS);
   }
 
   /**
@@ -1327,6 +1779,7 @@ export class ConversationsService {
     const [note] = notes;
     const given = !!assignment?.assignedById && assignment.assignedById !== assignment.userId;
     const { limit, block } = replyLimit(conv);
+    const reminder = assignment?.reminder;
     const marker = markOwner(conv);
     return {
       id: conv.id,
@@ -1334,6 +1787,7 @@ export class ConversationsService {
       status: conv.status,
       lastMessageAt: conv.lastMessageAt,
       lastMessagePreview: conv.lastMessagePreview,
+      lastEventId: conv.events[0]?.id ?? null,
       lastMessage: last
         ? {
             id: last.id,
@@ -1342,6 +1796,7 @@ export class ConversationsService {
             unconfirmed: isUnconfirmed(last),
             sentByUserId: last.sentByUserId,
             senderName: last.sentBy?.name ?? null,
+            automatic: automaticKind(last),
           }
         : null,
       lastNote:
@@ -1360,13 +1815,7 @@ export class ConversationsService {
       canReplyUntil: block ? null : limit,
       replyBlock: block,
       labels: labels.map(({ label }) => ({ id: label.id, name: label.name })),
-      contact: {
-        id: contact.id,
-        waId: contact.waId,
-        name: contact.name,
-        phoneBookName: conv.phoneBookName,
-        profileName: contact.profileName,
-      },
+      contact: shownContact(conv, conv._count.events > 0),
       assignment: assignment
         ? {
             userId: assignment.userId,
@@ -1377,12 +1826,48 @@ export class ConversationsService {
             isNew: assignment.isNew,
           }
         : null,
+      // An older version of this server could give the chat to somebody else and leave it.
+      reminder:
+        reminder && reminder.userId === assignment?.userId
+          ? { userId: reminder.userId, userName: reminder.user.name, at: reminder.at, setAt: reminder.setAt, returnedAt: reminder.returnedAt }
+          : null,
       createdAt: conv.createdAt,
       updatedAt: conv.updatedAt,
     };
   }
 
-  messageToDto(m: MessageRow): MessageDto {
+  async messageToDto(message: MessageRow): Promise<MessageDto> {
+    const [dto] = await this.messagesToDto([message]);
+    return dto!;
+  }
+
+  /** All of one chat. With what they quote, which can be older than all of them. */
+  private async messagesToDto(messages: MessageRow[]): Promise<MessageDto[]> {
+    const quotedBy = new Map(
+      messages.flatMap((m) => {
+        const id = isDeleted(m.type, m.metadata) ? null : m.quotedWaId ?? quotedIdOf(m.metadata);
+        return id ? [[m.id, id] as const] : [];
+      }),
+    );
+    const originals = quotedBy.size
+      ? await this.prisma.message.findMany({
+          where: { conversationId: messages[0]!.conversationId, waMessageId: { in: [...new Set(quotedBy.values())] } },
+          include: SENDER,
+        })
+      : [];
+    return messages.map((m) => {
+      const id = quotedBy.get(m.id);
+      return { ...this.plainDto(m), quote: id ? { message: this.quoted(originals.find((o) => o.waMessageId === id)) } : null };
+    });
+  }
+
+  private quoted(m: MessageRow | undefined): QuotedMessageDto | null {
+    if (!m || isDeleted(m.type, m.metadata)) return null;
+    const { id, direction, type, text, label, mediaUrl, sentByUserId, senderName, automatic, createdAt } = this.plainDto(m);
+    return { id, direction, type, text, label, mediaUrl, sentByUserId, senderName, automatic, createdAt };
+  }
+
+  private plainDto(m: MessageRow): MessageDto {
     const interrupted = isInterrupted(m);
     const deleted = isDeleted(m.type, m.metadata);
     // Before buttons were read, a tap was stored without its text.
@@ -1399,15 +1884,21 @@ export class ConversationsService {
       contacts: m.type === MessageType.SYSTEM ? contactsOf(m.metadata, m.text) : [],
       customerReaction: deleted ? null : m.customerReaction,
       ownReaction: deleted ? null : m.ownReaction,
+      ownReactionBy: deleted ? null : reactionBy(m),
       mediaUrl: this.mediaUrls.toClientUrl(m.id, m.mediaUrl),
       fileName: m.fileName,
       status: interrupted ? MessageStatus.FAILED : m.status,
       errorMessage: interrupted ? OUTCOME_UNKNOWN : m.errorMessage,
       unconfirmed: isUnconfirmed(m),
-      canRetry: m.canRetry,
+      asksForNumber: m.asksForNumber || undefined,
+      approved: m.approvedMessageId
+        ? { id: m.approvedMessageId, values: (m.approvedValues ?? {}) as Record<string, string>, isAdvertising: m.approvedCategory === ApprovedCategory.MARKETING }
+        : undefined,
+      canRetry: m.canRetry && !m.isAutomatic,
       clientId: m.clientId,
       sentByUserId: m.sentByUserId,
       senderName: m.sentBy?.name ?? null,
+      automatic: automaticKind(m),
       editedAt: m.editedAt,
       createdAt: m.createdAt,
     };
@@ -1510,6 +2001,19 @@ async function recountUnread(tx: Prisma.TransactionClient, conversationId: strin
 }
 
 /**
+ * What a phone sent by itself was taken for an answer first, so it can stand in the list. Show the newest message that
+ * somebody wrote instead, with its time. When there is no other, it stays.
+ */
+async function showWhatSomebodyWrote(tx: Prisma.TransactionClient, conversationId: string): Promise<void> {
+  if (!(await tx.conversation.count({ where: { id: conversationId, lastMessage: { isAutomatic: true } } }))) return;
+  const written = await tx.message.findFirst({
+    where: { conversationId, isAutomatic: false },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  if (written) await tx.conversation.update({ where: { id: conversationId }, data: lastMessageData(written) });
+}
+
+/**
  * The live event of a message that was copied from the phone first. For the team it is new only now, so
  * only the first such event gets it, and the message then counts as any other. Null when somebody else
  * was first, or its writer deleted it.
@@ -1575,6 +2079,25 @@ function likePattern(q: string | undefined): string | undefined {
   return words ? words.replace(/[\\%_]/g, '\\$&') : undefined;
 }
 
+/** Chats with a customer of this name, username or number. */
+export function personFilter(q: string): Prisma.ConversationWhereInput | null {
+  const contains = likePattern(q);
+  return contains ? { OR: isAbout(q, { contains, mode: 'insensitive' }) } : null;
+}
+
+function isAbout(q: string, text: { contains: string; mode: 'insensitive' }): Prisma.ConversationWhereInput[] {
+  const isPhone = /^[+\d\s().-]+$/.test(q);
+  const digits = q.replace(/\D/g, '');
+  const username = likePattern(q.trim().replace(/^@/, ''));
+  const tail = tailIn(q);
+  return [
+    { contact: { OR: [{ name: text }, { profileName: text }, ...(username ? [{ username: { ...text, contains: username } }] : [])] } },
+    { phoneBookName: text },
+    ...(isPhone && digits.length >= 3 ? [{ contact: { waId: { contains: digits } } }] : []),
+    ...(tail ? [{ customerUserId: { endsWith: tail, mode: 'insensitive' as const }, contact: NAMELESS }] : []),
+  ];
+}
+
 function searchFilter(
   organizationId: string,
   q: string | undefined,
@@ -1582,17 +2105,14 @@ function searchFilter(
   const contains = likePattern(q);
   if (!contains) return null;
   const text = { contains, mode: 'insensitive' } as const;
-  const isPhone = /^[+\d\s().-]+$/.test(q!);
-  const digits = q!.replace(/\D/g, '');
   return {
     OR: [
-      { contact: { OR: [{ name: text }, { profileName: text }] } },
-      { phoneBookName: text },
-      ...(isPhone && digits.length >= 3 ? [{ contact: { waId: { contains: digits } } }] : []),
+      ...isAbout(q!, text),
       { labels: { some: { label: { name: text } } } },
       ...(searchesText(q)
         ? [
-            { messages: { some: { organizationId, type: { not: MessageType.SYSTEM }, text } } },
+            // Without what numbers say by themselves: every chat of an evening has the same words.
+            { messages: { some: { organizationId, type: { not: MessageType.SYSTEM }, isAutomatic: false, text } } },
             { notes: { some: { text } } },
           ]
         : []),

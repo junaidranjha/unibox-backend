@@ -13,8 +13,10 @@ import { MetaLimitedError, MetaRefusedError } from 'src/whatsapp/providers/meta-
 import { WhatsAppService } from 'src/whatsapp/whatsapp.service';
 import type { ApprovedMessageDto, ApprovedMessagesDto, CreateApprovedMessageDto, SendApprovedMessageDto } from './approved-message.dto';
 import { ApprovedSyncService, lacksRight } from './approved-sync.service';
+import { DailyLimitService } from './daily-limit.service';
 import { afterLateAnswer, afterSending, askedCategoryOf, FRESH, isAdvertising, mayUse, newCheck, stateOf } from './state';
 import { blanksOf, preparedMessages, problemWith, sameWords, templateName, toTemplate } from './text';
+import { activeWarning } from './warnings';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -45,6 +47,7 @@ export class ApprovedMessagesService {
     private readonly prisma: PrismaService,
     private readonly whatsapp: WhatsAppService,
     private readonly sync: ApprovedSyncService,
+    private readonly dailyLimit: DailyLimitService,
   ) {}
 
   /** Owners and admins see everything, agents only what they may use on a number they see. */
@@ -88,7 +91,7 @@ export class ApprovedMessagesService {
     }
     return {
       managers: managers.map((m) => m.user.name),
-      accounts: wabaIds.map((wabaId) => {
+      accounts: await Promise.all(wabaIds.map(async (wabaId) => {
         const own = messages.filter((m) => m.wabaId === wabaId);
         const account = accounts.find((a) => a.wabaId === wabaId);
         const askedAt = account?.lastReadAt ?? account?.createdAt;
@@ -98,9 +101,20 @@ export class ApprovedMessagesService {
           wabaId,
           messages: own.map((m) => toDto(m, now, isManager)).filter((m) => isManager || mayUse(m.state)),
           unknownSince: isManager && isLongAgo ? askedAt : null,
+          warning: isManager && account ? activeWarning(account, now) : null,
+          limit: isManager && account ? await this.dailyLimit.of(account) : null,
         };
-      }),
+      })),
     };
+  }
+
+  async isKnownTo({ organizationId, userId }: AuthenticatedUser): Promise<boolean> {
+    return !!(await this.prisma.membership.findFirst({ where: { organizationId, userId, approvedSeenAt: { not: null } }, select: { id: true } }));
+  }
+
+  /** This person was told what approved messages are, so the app need not say it again. */
+  async seen({ organizationId, userId }: AuthenticatedUser): Promise<void> {
+    await this.prisma.membership.updateMany({ where: { organizationId, userId, approvedSeenAt: null }, data: { approvedSeenAt: new Date() } });
   }
 
   /** Make a message and send it to be approved. */

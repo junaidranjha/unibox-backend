@@ -7,6 +7,7 @@ import { WebhookProcessor } from './webhooks.processor';
 function setup(provider: WhatsAppProvider, isActive = true) {
   const number = { id: 'n1', organizationId: 'org1', provider, isActive, phoneNumberId: 'p1' };
   const prisma = {
+    sentReaction: { findFirst: jest.fn().mockResolvedValue(null) },
     whatsAppNumber: {
       findUnique: jest.fn().mockResolvedValue(number),
       findMany: jest.fn().mockResolvedValue([number]),
@@ -22,7 +23,7 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     upsertFromInbound: jest
       .fn()
       .mockResolvedValue({ conversation: { id: 'c1' }, contact: {}, created: true }),
-    recordInboundMessage: jest.fn().mockResolvedValue({ message: { id: 'm1' }, created: true }),
+    recordInboundMessage: jest.fn().mockResolvedValue({ message: { id: 'm1', conversationId: 'c1' }, created: true }),
     recordSentElsewhere: jest.fn().mockResolvedValue({ message: { id: 'm2' }, created: true }),
     attachMedia: jest.fn(),
     updateMessageStatus: jest.fn().mockResolvedValue(null),
@@ -44,6 +45,7 @@ function setup(provider: WhatsAppProvider, isActive = true) {
   const config = { get: jest.fn().mockReturnValue('') };
   const phoneApp = { handleAccountEvent: jest.fn(), isUnwanted: jest.fn().mockReturnValue(false) };
   const credentials = { decrypt: jest.fn((token: string) => token) };
+  const alerts = { customerWrote: jest.fn() }; // also stands in for automatic messages
   const processor = new WebhookProcessor(
     prisma as never,
     conversations as never,
@@ -57,11 +59,15 @@ function setup(provider: WhatsAppProvider, isActive = true) {
     phoneApp as never,
     { confirmReceiving: jest.fn(), noteInbound: jest.fn(), noteArrival: jest.fn() } as never,
     { noteRefusal: jest.fn() } as never,
+    alerts as never,
+    alerts as never,
+    { noteStatus: jest.fn() } as never,
+    {} as never,
     inbox as never,
   );
   const run = (data: object, attemptsMade = 0) =>
     processor.process({ data, attemptsMade, opts: { attempts: 5 } } as Job<WebhookJobData>);
-  return { number, prisma, conversations, assignments, realtime, unofficial, storage, mediaQueue, config, credentials, phoneApp, inbox, run };
+  return { number, prisma, conversations, assignments, realtime, alerts, unofficial, storage, mediaQueue, config, credentials, phoneApp, inbox, run };
 }
 
 const cloudJob = (source?: WebhookSource, value: object = {}) =>
@@ -132,7 +138,7 @@ describe('WebhookProcessor', () => {
     it('finishes a message that an earlier try stored', async () => {
       const { inbox, conversations, run } = setup('META');
       inbox.load.mockResolvedValue({ data: cloudJob('META'), failures: 0 });
-      conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
+      conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1', conversationId: 'c1' }, created: false });
       await run(job);
       expect(conversations.publish).not.toHaveBeenCalled(); // the provider sent it twice
       await run({ ...job, again: true });
@@ -193,11 +199,11 @@ describe('WebhookProcessor', () => {
     ['META', cloudJob('META')],
     ['UNOFFICIAL', gatewayJob('message.received', inbound)],
   ] as const)('ignores a redelivered %s message', async (provider, job) => {
-    const { run, conversations, assignments, realtime } = setup(provider);
-    conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
+    const { run, conversations, assignments, realtime, alerts } = setup(provider);
+    conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1', conversationId: 'c1' }, created: false });
     await run(job);
     expect(assignments.pickRoundRobin).not.toHaveBeenCalled();
-    for (const emit of [conversations.publish, ...Object.values(realtime)]) expect(emit).not.toHaveBeenCalled();
+    for (const emit of [conversations.publish, alerts.customerWrote, ...Object.values(realtime)]) expect(emit).not.toHaveBeenCalled();
   });
 
   it('still assigns when a retry finds the conversation but its first message is new', async () => {
@@ -214,7 +220,7 @@ describe('WebhookProcessor', () => {
 
   it('finishes on a retry what the first attempt could not', async () => {
     const { run, conversations, realtime } = setup('META');
-    conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1' }, created: false });
+    conversations.recordInboundMessage.mockResolvedValue({ message: { id: 'm1', conversationId: 'c1' }, created: false });
     await run(cloudJob('META'), 1);
     expect(conversations.publish).toHaveBeenCalledTimes(1);
     expect(realtime.emitMessageCreated).toHaveBeenCalledTimes(1);
@@ -245,6 +251,13 @@ describe('WebhookProcessor', () => {
     const { run, conversations } = setup('UNOFFICIAL');
     await run(gatewayJob('message.ack', { id: 'x1', status: 'failed' }));
     expect(conversations.updateMessageStatus.mock.calls[0][3]).toMatchObject({ canRetry: false });
+  });
+
+  it('alerts people after the chat was given to somebody', async () => {
+    const { run, prisma, alerts } = setup('META');
+    alerts.customerWrote.mockImplementation(async () => expect(prisma.conversationAssignment.createMany).toHaveBeenCalled());
+    await run(cloudJob('META'));
+    expect(alerts.customerWrote).toHaveBeenCalledWith('org1', { id: 'm1', conversationId: 'c1' });
   });
 
   it('still announces the message when auto-assignment fails', async () => {

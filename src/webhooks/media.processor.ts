@@ -55,7 +55,7 @@ export class MediaProcessor extends WorkerHost {
     }
     this.realtime.emitMessageUpdated(organizationId, number.id, {
       conversationId,
-      message: this.conversations.messageToDto(updated),
+      message: await this.conversations.messageToDto(updated),
     });
   }
 }

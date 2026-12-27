@@ -78,6 +78,12 @@ export function messageLabel(type: MessageType, metadata: unknown): string | nul
   }
 }
 
+/**
+ * It reached us long after the customer wrote it, for example because our server or WhatsApp was down. Then the
+ * chat is unread and waits since that time, but nothing makes a noise or answers by itself.
+ */
+export const cameLate = (writtenAt: Date, now = new Date()): boolean => now.getTime() - writtenAt.getTime() > 5 * 60_000;
+
 /** Whether a customer's message normally needs an answer: not finished calls or deleted messages. */
 export function expectsReply(type: MessageType, metadata: unknown): boolean {
   if (type !== MessageType.SYSTEM) return true;

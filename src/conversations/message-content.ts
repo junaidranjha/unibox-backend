@@ -143,6 +143,12 @@ export function tappedText(metadata: unknown): string | null {
   return [line(entry?.title, MAX_TEXT), line(entry?.description, MAX_TEXT)].filter(Boolean).join('\n') || null;
 }
 
+/** The WhatsApp id of the message that this one quotes, or whose button was tapped. */
+export function quotedIdOf(metadata: unknown): string | null {
+  const id = asRecord(providerMessage(metadata).context)?.id;
+  return typeof id === 'string' && id.length > 0 && id.length <= 512 ? id : null;
+}
+
 const EMOJI = /^(?=.*(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3))[\p{Emoji}\p{Emoji_Component}\u200d\ufe0f\u20e3]{1,40}$/u;
 
 /** The emoji of a reaction, null when it was taken back, or undefined when it is not an emoji at all. */

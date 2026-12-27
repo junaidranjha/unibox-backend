@@ -14,13 +14,26 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
+import { AsSent } from 'src/common/as-sent.decorator';
 import { PaginationQueryDto } from 'src/common/dto/pagination.dto';
 import { APP_NAME } from 'src/common/brand';
+import type { Automatic } from 'src/number-hours/automatic';
+
+export class HiddenNumberDto {
+  @ApiProperty({ description: "The end of WhatsApp's id, to tell apart customers without any name" }) tail!: string;
+  @ApiProperty({ nullable: true, type: Date, description: 'When somebody asked for the number' }) askedAt!: Date | null;
+  @ApiProperty({ description: 'Sharing it changes nothing now: it belongs to their other chat, which waits to be joined with this one' }) waits!: boolean;
+}
 
 export class ConversationContactDto {
   @ApiProperty() id!: string;
-  @ApiProperty() waId!: string;
+  @ApiProperty({ description: 'Phone number without the +. Empty when `hidden` is set' }) waId!: string;
+  @ApiPropertyOptional({ type: HiddenNumberDto, description: 'Set for a customer who hides their phone number' })
+  hidden?: HiddenNumberDto | null;
+  @ApiPropertyOptional({ description: 'Chosen by the customer, without the @' }) username?: string | null;
+  @ApiPropertyOptional({ description: 'They hid the number, somebody asked for it, and we have it now' }) numberShared?: boolean;
   @ApiPropertyOptional({ description: 'Set by the team' }) name?: string | null;
   @ApiPropertyOptional({ description: 'Saved in the contact list of the phone behind this number' })
   phoneBookName?: string | null;
@@ -35,6 +48,15 @@ export class ConversationAssignmentDto {
   givenById?: string | null;
   @ApiPropertyOptional() givenByName?: string | null;
   @ApiProperty({ description: 'Given to them, and they have not opened it since' }) isNew!: boolean;
+}
+
+export class ReminderDto {
+  @ApiProperty({ description: 'Always whoever has the chat' }) userId!: string;
+  @ApiProperty() userName!: string;
+  @ApiProperty() at!: Date;
+  @ApiProperty() setAt!: Date;
+  @ApiProperty({ nullable: true, type: Date, description: 'The time has come, and they have not opened the chat since' })
+  returnedAt!: Date | null;
 }
 
 export class LabelDto {
@@ -60,6 +82,8 @@ export class UnreadMarkDto {
   @ApiPropertyOptional() userName?: string | null;
 }
 
+const AUTOMATIC: Automatic[] = ['WELCOME', 'AWAY', 'PHONE'];
+
 export class LastMessageDto {
   @ApiProperty() id!: string;
   @ApiProperty({ enum: ['INBOUND', 'OUTBOUND'] }) direction!: 'INBOUND' | 'OUTBOUND';
@@ -67,6 +91,7 @@ export class LastMessageDto {
   @ApiProperty({ description: 'FAILED, but it may have reached the customer' }) unconfirmed!: boolean;
   @ApiPropertyOptional() sentByUserId?: string | null;
   @ApiPropertyOptional() senderName?: string | null;
+  @ApiProperty({ enum: AUTOMATIC, nullable: true, description: 'Nobody typed it' }) automatic!: Automatic | null;
 }
 
 export class LastNoteDto {
@@ -89,7 +114,29 @@ export class ChatGapDto {
   @ApiProperty({ nullable: true, type: String }) checkedByName!: string | null;
 }
 
+export class ReminderEventDto {
+  @ApiProperty({ nullable: true, type: String, description: 'Who had set it. Null when their account is gone' }) userId!: string | null;
+  @ApiProperty({ nullable: true, type: String }) userName!: string | null;
+  @ApiProperty({ nullable: true, type: Date, description: 'When they had set it' }) askedAt!: Date | null;
+  @ApiProperty({ nullable: true, type: String, description: 'Who removed it, for REMINDER_REMOVED' }) byUserId!: string | null;
+  @ApiProperty({ nullable: true, type: String }) byUserName!: string | null;
+}
+
+/** Something that happened to a chat besides messages. */
+export class ChatEventDto {
+  @ApiProperty() id!: string;
+  @ApiProperty({
+    description:
+      'About the customer: NUMBER_HIDDEN, NUMBER_CHANGED, SECOND_CHAT, JOIN_LATER, JOINED. About a reminder: REMINDER_DUE (its time came), ' +
+      'REMINDER_EARLY (the customer wrote before), REMINDER_REMOVED (somebody else removed it). Or one that this version does not know yet',
+  })
+  kind!: string;
+  @ApiProperty() at!: Date;
+  @ApiPropertyOptional({ type: ReminderEventDto, description: 'Only about a reminder' }) reminder?: ReminderEventDto;
+}
+
 export class ConversationDto {
+  @ApiPropertyOptional({ description: 'Changes when something new happened to the chat (see its events)' }) lastEventId?: string | null;
   @ApiProperty() id!: string;
   @ApiProperty() whatsappNumberId!: string;
   @ApiProperty({ enum: ConversationStatus }) status!: ConversationStatus;
@@ -120,6 +167,8 @@ export class ConversationDto {
   @ApiProperty({ type: ConversationContactDto }) contact!: ConversationContactDto;
   @ApiPropertyOptional({ type: ConversationAssignmentDto })
   assignment?: ConversationAssignmentDto | null;
+  @ApiPropertyOptional({ type: ReminderDto, description: 'Until then the chat is only in the list of reminders, unless waitingSince is set' })
+  reminder?: ReminderDto | null;
   @ApiProperty() createdAt!: Date;
   @ApiProperty() updatedAt!: Date;
   @ApiPropertyOptional({ description: 'Search only: the newest message text that matched' })
@@ -136,9 +185,12 @@ export class ConversationCountsDto {
   attention!: number;
   @ApiProperty({ type: [String], description: 'Chats with a note that mentions you, not yet opened' })
   mentions!: string[];
+  @ApiProperty({ description: 'Chats with a reminder that is still to come, per number id' })
+  remindersByNumber!: Record<string, number>;
 }
 
-export const CONVERSATION_SCOPES = ['all', 'mine', 'unassigned', 'needs-reply'] as const;
+/** `reminders`: chats that come back later, the next one first. The other lists and counts leave those out. */
+export const CONVERSATION_SCOPES = ['all', 'mine', 'unassigned', 'needs-reply', 'reminders'] as const;
 
 export class ListConversationsQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional() @IsOptional() @IsString() whatsappNumberId?: string;
@@ -177,6 +229,36 @@ export class SharedContactDto {
   origin!: 'contact_request' | 'other' | null;
 }
 
+export class QuotedMessageDto {
+  @ApiProperty() id!: string;
+  @ApiProperty({ enum: ['INBOUND', 'OUTBOUND'] }) direction!: 'INBOUND' | 'OUTBOUND';
+  @ApiProperty() type!: string;
+  @ApiPropertyOptional() text?: string | null;
+  @ApiPropertyOptional() label?: string | null;
+  @ApiPropertyOptional() mediaUrl?: string | null;
+  @ApiPropertyOptional() sentByUserId?: string | null;
+  @ApiPropertyOptional() senderName?: string | null;
+  @ApiProperty({ enum: AUTOMATIC, nullable: true, description: 'Nobody typed it' }) automatic!: Automatic | null;
+  @ApiProperty() createdAt!: Date;
+}
+
+export class QuoteDto {
+  @ApiProperty({ nullable: true, type: QuotedMessageDto, description: 'Null when it was deleted, or never reached us' })
+  message!: QuotedMessageDto | null;
+}
+
+export class ReactionByDto {
+  @ApiProperty({ nullable: true, type: String }) userId!: string | null;
+  @ApiProperty({ nullable: true, type: String }) name!: string | null;
+}
+
+/** An approved message, as it was sent. */
+export class SentApprovedDto {
+  @ApiProperty() id!: string;
+  @ApiProperty({ description: 'What was put into each blank, by its name' }) values!: Record<string, string>;
+  @ApiProperty({ description: 'What the person who sent it was told: Meta charges it as advertising' }) isAdvertising!: boolean;
+}
+
 export class MessageDto {
   @ApiProperty() id!: string;
   @ApiProperty() conversationId!: string;
@@ -189,7 +271,14 @@ export class MessageDto {
   @ApiPropertyOptional({ type: SharedLocationDto }) location?: SharedLocationDto | null;
   @ApiProperty({ type: [SharedContactDto], description: 'Contact cards' }) contacts!: SharedContactDto[];
   @ApiPropertyOptional({ description: 'Emoji the customer gave this message' }) customerReaction?: string | null;
-  @ApiPropertyOptional({ description: 'Emoji this number gave it, on the phone' }) ownReaction?: string | null;
+  @ApiPropertyOptional({ description: 'Emoji this number gave it, here or on the phone' }) ownReaction?: string | null;
+  @ApiPropertyOptional({ type: ReactionByDto, description: 'Who gave ownReaction. Null when it was made on the phone' })
+  ownReactionBy?: ReactionByDto | null;
+  @ApiPropertyOptional({ description: "Ours, with WhatsApp's button that shares the customer's phone number" }) asksForNumber?: boolean;
+  @ApiPropertyOptional({ type: SentApprovedDto, description: 'Ours, from the approved messages' }) approved?: SentApprovedDto;
+  @ApiPropertyOptional({ type: QuoteDto, description: 'The message this one answers' }) quote?: QuoteDto | null;
+  @ApiPropertyOptional({ description: 'Only when sending an answer to one message: how many newer ones have no answer yet' })
+  stillWaiting?: number;
   @ApiPropertyOptional() mediaUrl?: string | null;
   @ApiPropertyOptional() fileName?: string | null;
   @ApiProperty() status!: string;
@@ -200,6 +289,8 @@ export class MessageDto {
   @ApiPropertyOptional() sentByUserId?: string | null;
   @ApiPropertyOptional({ description: `Null when it was sent outside ${APP_NAME}, e.g. from the phone` })
   senderName?: string | null;
+  @ApiProperty({ enum: AUTOMATIC, nullable: true, description: 'Nobody typed it, so the customer still waits. PHONE: probably, going by the time' })
+  automatic!: Automatic | null;
   @ApiPropertyOptional({ description: 'When the text was last changed in WhatsApp' }) editedAt?: Date | null;
   @ApiProperty() createdAt!: Date;
 }
@@ -217,9 +308,16 @@ export class ListMessagesQueryDto {
   @IsOptional()
   @IsString()
   before?: string;
+
+  @ApiPropertyOptional({
+    description: 'Go straight back to this message: everything from it on, up to `before`. At most the newest 1000 of it, and `limit` does not count.',
+  })
+  @IsOptional()
+  @IsString()
+  from?: string;
 }
 
-const CLIENT_ID = /^[\w-]{8,64}$/;
+export const CLIENT_ID = /^[\w-]{8,64}$/;
 
 export class SendMessageDto {
   @ApiProperty({ example: 'Hello 👋' })
@@ -231,6 +329,18 @@ export class SendMessageDto {
   @IsOptional()
   @Matches(CLIENT_ID)
   clientId?: string;
+
+  @ApiPropertyOptional({ description: 'Id of the message in this chat to quote' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  replyTo?: string;
+
+  @ApiPropertyOptional({ description: "With WhatsApp's button that shares the customer's phone number. Once per chat" })
+  @IsOptional()
+  @AsSent()
+  @IsBoolean()
+  asksForNumber?: boolean;
 }
 
 export class SendMediaDto {
@@ -244,6 +354,25 @@ export class SendMediaDto {
   @IsOptional()
   @Matches(CLIENT_ID)
   clientId?: string;
+
+  @ApiPropertyOptional({ description: 'Id of the message in this chat to quote' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  replyTo?: string;
+}
+
+export class ReactDto {
+  @ApiProperty({ nullable: true, type: String, description: 'One emoji, or null to take the reaction back' })
+  @ValidateIf((dto: ReactDto) => dto.emoji !== null)
+  @IsString()
+  @MaxLength(64)
+  emoji!: string | null;
+
+  @ApiPropertyOptional({ description: 'Give back the reaction that yours replaced or took away. `emoji` is that one' })
+  @IsOptional()
+  @IsBoolean()
+  undo?: boolean;
 }
 
 export class UpdateUnreadDto {
